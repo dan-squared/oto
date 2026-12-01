@@ -426,7 +426,7 @@
 				INFOPLIST_KEY_CFBundleLocalizations = (
 					en,
 				);
-				OTO_FEED_URL = "https://example.com/appcast.xml";
+				OTO_FEED_URL = "https://oto.dani.et/appcast.xml";
 				INFOPLIST_KEY_SUFeedURL = "$(OTO_FEED_URL)";
 				INFOPLIST_KEY_SUPublicEDKey = "2VhZbBhuDkrI34qLKTAPK+LSWDIdKbR04KyCKC/6bJg=";
 				INFOPLIST_KEY_SUEnableAutomaticChecks = YES;
@@ -470,7 +470,7 @@
 				INFOPLIST_KEY_CFBundleLocalizations = (
 					en,
 				);
-				OTO_FEED_URL = "https://example.com/appcast.xml";
+				OTO_FEED_URL = "https://oto.dani.et/appcast.xml";
 				INFOPLIST_KEY_SUFeedURL = "$(OTO_FEED_URL)";
 				INFOPLIST_KEY_SUPublicEDKey = "2VhZbBhuDkrI34qLKTAPK+LSWDIdKbR04KyCKC/6bJg=";
 				INFOPLIST_KEY_SUEnableAutomaticChecks = YES;

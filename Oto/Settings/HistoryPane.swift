@@ -166,56 +166,85 @@ struct HistoryPane: View {
                             self.row(for: entry)
                         }
                     }
-
-                    Section {
-                        HStack(spacing: 12) {
-                            Button("Clear all…") { showClearConfirm = true }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .tint(.red)
-                            Spacer(minLength: 0)
-                        }
-                        if pageCount > 1 {
-                            let slots = HistoryPage.visibleSlots(current: historyPage, totalPages: pageCount)
-                            HStack(spacing: 6) {
-                                Button("Previous") {
-                                    if historyPage > 1 { historyPage -= 1 }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(historyPage <= 1)
-                                ForEach(Array(slots.enumerated()), id: \.offset) { _, slot in
-                                    switch slot {
-                                    case .page(let number):
-                                        self.pageButton(number: number, isCurrent: number == historyPage)
-                                    case .ellipsis:
-                                        Text("…")
-                                            .font(.footnote)
-                                            .foregroundStyle(.secondary)
-                                            .padding(.horizontal, 2)
-                                    }
-                                }
-                                Button("Next") {
-                                    if historyPage < pageCount { historyPage += 1 }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(historyPage >= pageCount)
-                                Spacer(minLength: 0)
-                                Text("Page \(historyPage) of \(pageCount)")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        if let feedback {
-                            Text(feedback)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
                 }
+
+                Divider()
+                    .opacity(0.5)
+
+                self.footerBar(filteredCount: filtered.count, pageCount: pageCount)
             }
         }
+        .background(OtoPalette.settingsGround)
+    }
+
+    private func footerBar(filteredCount: Int, pageCount: Int) -> some View {
+        HStack(spacing: 10) {
+            Button("Clear All…", role: .destructive) {
+                showClearConfirm = true
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 12))
+            .foregroundStyle(.red)
+
+            if let feedback {
+                Text(feedback)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+            }
+
+            Spacer(minLength: 0)
+
+            if pageCount > 1 {
+                let slots = HistoryPage.visibleSlots(current: historyPage, totalPages: pageCount)
+                HStack(spacing: 2) {
+                    Button {
+                        if historyPage > 1 { historyPage -= 1 }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(historyPage <= 1 ? .quaternary : .secondary)
+                    .disabled(historyPage <= 1)
+                    .accessibilityLabel("Previous page")
+
+                    ForEach(Array(slots.enumerated()), id: \.offset) { _, slot in
+                        switch slot {
+                        case .page(let number):
+                            self.pageButton(number: number, isCurrent: number == historyPage)
+                        case .ellipsis:
+                            Text("…")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 18, height: 22)
+                        }
+                    }
+
+                    Button {
+                        if historyPage < pageCount { historyPage += 1 }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(historyPage >= pageCount ? .quaternary : .secondary)
+                    .disabled(historyPage >= pageCount)
+                    .accessibilityLabel("Next page")
+                }
+            } else {
+                Text("\(filteredCount) \(filteredCount == 1 ? "entry" : "entries")")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
         .background(OtoPalette.settingsGround)
     }
 
@@ -294,17 +323,26 @@ struct HistoryPane: View {
         )
     }
 
-    /// Split the conditional button style so the compiler doesn't choke on
-    /// ternary `ButtonStyle` inference inside the deeply-nested `ForEach`.
     @ViewBuilder
     private func pageButton(number: Int, isCurrent: Bool) -> some View {
-        let button = Button("\(number)") { historyPage = number }
-            .controlSize(.small)
-        if isCurrent {
-            button.buttonStyle(.borderedProminent)
-        } else {
-            button.buttonStyle(.bordered)
+        Button {
+            historyPage = number
+        } label: {
+            Text("\(number)")
+                .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
+                .monospacedDigit()
+                .frame(minWidth: 24, minHeight: 22)
+                .padding(.horizontal, 4)
+                .foregroundStyle(isCurrent ? Color.white : .secondary)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isCurrent ? Color.accentColor : Color.clear)
+                )
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Page \(number)")
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
     // MARK: - Plumbing

@@ -9,5 +9,9 @@
 	     Resource Access → Audio Input checkbox writes this exact key. -->
 	<key>com.apple.security.device.audio-input</key>
 	<true/>
+	<!-- Ad-hoc signed builds with Hardened Runtime need Library Validation
+	     disabled so dyld can load embedded Sparkle.framework cleanly. -->
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
 </dict>
 </plist>

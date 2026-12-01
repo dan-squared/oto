@@ -65,7 +65,12 @@ nonisolated enum IssueReporter {
         ].joined(separator: "\n")
         do {
             let fm = FileManager.default
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
             let url = dir.appendingPathComponent("Crash-\(safeStamp).txt")
             try text.write(to: url, atomically: true, encoding: .utf8)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)

@@ -23,20 +23,30 @@ jobs:
     if: ${{ startsWith(github.ref, 'refs/tags/') }}
     runs-on: xcode-27
     env:
-      OTO_FEED_URL: ${{ vars.OTO_FEED_URL }}
-      SPARKLE_KEY_FILE: ${{ secrets.SPARKLE_KEY_FILE }}
+      OTO_FEED_URL: ${{ vars.OTO_FEED_URL || 'https://oto.dani.et/appcast.xml' }}
     steps:
       - uses: actions/checkout@v4
       - name: Check Xcode version
         run: xcodebuild -version
       - name: Resolve packages
         run: xcodebuild -resolvePackageDependencies -scheme Oto
-      - name: Build ad-hoc release + signed appcast
-        run: ./scripts/release.sh
+      - name: Build ad-hoc release, DMG, and signed appcast
+        env:
+          SPARKLE_KEY_CONTENTS: ${{ secrets.SPARKLE_KEY_FILE }}
+        run: |
+          if [[ -n "${SPARKLE_KEY_CONTENTS:-}" ]]; then
+            KEY_TMP="$(mktemp)"
+            trap 'rm -f "$KEY_TMP"' EXIT
+            chmod 600 "$KEY_TMP"
+            printf '%s' "$SPARKLE_KEY_CONTENTS" > "$KEY_TMP"
+            export SPARKLE_KEY_FILE="$KEY_TMP"
+          fi
+          ./Scripts/release.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: oto-beta
+          name: oto-release
           path: |
+            build/release/Oto-*.dmg
             build/release/Oto.app
             updates/*.zip
             site/public/appcast.xml

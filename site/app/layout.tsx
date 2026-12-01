@@ -10,14 +10,38 @@ const inter = Inter({
 });
 
 export const metadata: Metadata = {
-  title: "Oto — Offline dictation for macOS",
+  metadataBase: new URL("https://oto.dani.et"),
+  title: "Oto: Mac dictation without the subscription",
   description:
-    "Hold a key, speak naturally, and land clean text anywhere on Mac. 100% on-device Apple Speech with optional local AI cleanup.",
+    "Hold Right Option, speak naturally, and let go. Native Apple Speech and local AI cleanup on Apple Silicon. Free, open source, and never touches the cloud.",
+  applicationName: "Oto",
+  alternates: {
+    canonical: "/",
+  },
   openGraph: {
-    title: "Oto — Offline dictation for macOS",
+    url: "/",
+    title: "Oto: Mac dictation without the subscription",
     description:
-      "Hold a key, speak naturally, and land clean text anywhere on Mac. 100% on-device Apple Speech with optional local AI cleanup.",
+      "Hold Right Option, speak naturally, and let go. Native Apple Speech and local AI cleanup on Apple Silicon. Free, open source, and never touches the cloud.",
+    siteName: "Oto",
     type: "website",
+    locale: "en_US",
+    images: [
+      {
+        url: "/og.png",
+        width: 1200,
+        height: 630,
+        alt: "Oto for Mac",
+        type: "image/png",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Oto: Mac dictation without the subscription",
+    description:
+      "Hold Right Option, speak naturally, and let go. Native Apple Speech and local AI cleanup on Apple Silicon. Free, open source, and never touches the cloud.",
+    images: ["/og.png"],
   },
 };
 
@@ -26,7 +50,7 @@ export default function RootLayout({
 }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en" className={inter.variable}>
-      <body className="font-sans bg-white text-[#111111] antialiased selection:bg-[#111111] selection:text-white">
+      <body className="font-sans bg-white text-[#111111] text-[15px] antialiased selection:bg-[#111111] selection:text-white">
         {children}
       </body>
     </html>

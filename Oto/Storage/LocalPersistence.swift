@@ -251,9 +251,14 @@ actor LocalPersistence {
         )
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: homeDir.path)
         for file in old {
-            let destination = homeDir.appendingPathComponent(file.lastPathComponent)
+            var destination = homeDir.appendingPathComponent(file.lastPathComponent)
             try? fm.copyItem(at: file, to: destination)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+            if file.lastPathComponent == "history.v1.json" {
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try? destination.setResourceValues(values)
+            }
         }
     }
 }

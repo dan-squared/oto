@@ -42,9 +42,6 @@ struct OtoMenuBarView: View {
         // Undo AI edit + Copy is the single raw-recovery path.
         if let lastError {
             Text(lastError)
-            Button("Open Settings…") {
-                settings.show()
-            }
             Divider()
         }
         let hasQuickActions = lastTranscript != nil

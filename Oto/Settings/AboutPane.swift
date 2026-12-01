@@ -63,8 +63,7 @@ struct AboutPane: View {
     private static var versionLine: String {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "—"
-        let build = info?["CFBundleVersion"] as? String ?? "—"
-        return "Version \(version) (\(build))"
+        return "Version \(version)"
     }
 
     private static var sourceURL: URL? {

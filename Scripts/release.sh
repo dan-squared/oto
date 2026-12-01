@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build an ad-hoc-signed Oto release, zip it, and generate a signed appcast.
-# No notarization: testers right-click the zip's app → Open.
+# Build an ad-hoc-signed Oto release (.app, clean .dmg, Sparkle .zip, and signed appcast).
+# Unsigned/ad-hoc distribution: users drag Oto.app to Applications and run
+# `xattr -cr /Applications/Oto.app` (or Open Anyway in Privacy & Security).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,10 +15,10 @@ mkdir -p "$BUILD" "$UPDATES"
 FEED_URL="${OTO_FEED_URL:-$(awk '/OTO_FEED_URL = / {gsub(/[;"]/, "", $3); print $3; exit}' Oto.xcodeproj/project.pbxproj)}"
 if [[ -z "$FEED_URL" || "$FEED_URL" == *example.com* ]]; then
   echo "ERROR: set OTO_FEED_URL to your real HTTPS appcast URL before releasing." >&2
-  echo "  export OTO_FEED_URL='https://YOUR_DOMAIN/appcast.xml'" >&2
+  echo "  export OTO_FEED_URL='https://oto.dani.et/appcast.xml'" >&2
   exit 1
 fi
-if grep -q 'REPLACE_WITH_SPARKLE_PUBLIC_KEY' Oto.xcodeproj/project.pbxproj; then
+if grep -q 'REPLACE_WITH_SPARKLE_PUBLIC_KEY' Oto/Info.plist Oto.xcodeproj/project.pbxproj; then
   echo "ERROR: SUPublicEDKey is a placeholder." >&2
   exit 1
 fi
@@ -25,53 +26,129 @@ fi
 VERSION="$(awk '/MARKETING_VERSION = / {gsub(/;/, "", $3); print $3; exit}' Oto.xcodeproj/project.pbxproj)"
 BUILD_NUMBER="$(awk '/CURRENT_PROJECT_VERSION = / {gsub(/;/, "", $3); print $3; exit}' Oto.xcodeproj/project.pbxproj)"
 ARCHIVE="$BUILD/Oto-$VERSION-$BUILD_NUMBER.xcarchive"
+APP="$BUILD/Oto.app"
+ZIP="$UPDATES/Oto-$VERSION-$BUILD_NUMBER.zip"
+DMG="$BUILD/Oto-$VERSION.dmg"
 
-echo "==> archive (ad-hoc signed, hardened runtime)"
+echo "==> archive (ad-hoc signed, hardened runtime, feed: $FEED_URL)"
+rm -rf "$ARCHIVE"
 xcodebuild archive \
   -project Oto.xcodeproj -scheme Oto -configuration Release \
   -archivePath "$ARCHIVE" \
-  CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES
+  OTO_FEED_URL="$FEED_URL" \
+  DEVELOPMENT_TEAM="" \
+  CODE_SIGN_STYLE=Manual \
+  CODE_SIGN_IDENTITY=- \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGNING_ALLOWED=YES
 
-echo "==> zip"
-rm -rf "$BUILD/Oto.app"
-cp -R "$ARCHIVE/Products/Applications/Oto.app" "$BUILD/Oto.app"
-ZIP="$UPDATES/Oto-$VERSION-$BUILD_NUMBER.zip"
+rm -rf "$APP"
+cp -R "$ARCHIVE/Products/Applications/Oto.app" "$APP"
+
+# Verify Info.plist baked in the real feed URL
+BAKED_FEED="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$APP/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "$BAKED_FEED" != "$FEED_URL" ]]; then
+  echo "ERROR: Info.plist SUFeedURL is '$BAKED_FEED', expected '$FEED_URL'." >&2
+  exit 1
+fi
+
+echo "==> verify ad-hoc signature"
+codesign --verify --deep --strict "$APP"
+
+echo "==> build Sparkle zip"
 rm -f "$ZIP"
-ditto -c -k --keepParent "$BUILD/Oto.app" "$ZIP"
+ditto -c -k --keepParent "$APP" "$ZIP"
 
-# Sparkle tools: XPM artifacts first, then a downloaded distribution in SPARKLE_BIN.
+echo "==> build clean DMG (600x360, well-spaced left & right)"
+DMG_STAGE="$BUILD/dmg-stage"
+RW_DMG="$BUILD/Oto-$VERSION-rw.dmg"
+rm -rf "$DMG_STAGE" "$RW_DMG" "$DMG"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP" "$DMG_STAGE/Oto.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+
+hdiutil create \
+  -volname "Oto" \
+  -srcfolder "$DMG_STAGE" \
+  -ov -format UDRW \
+  "$RW_DMG" >/dev/null
+
+MOUNT_DIR="/Volumes/Oto"
+if [[ -d "$MOUNT_DIR" ]]; then
+  hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+fi
+
+DEVICE="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG" | awk '/\/Volumes\/Oto/ {print $1; exit}')"
+sleep 1
+
+# Apply clean Finder window geometry (600x360, symmetric left/right spacing)
+# Falls back gracefully on headless CI where Finder UI is unavailable.
+if osascript <<'EOF' 2>/dev/null; then
+tell application "Finder"
+  tell disk "Oto"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set the bounds of container window to {240, 180, 840, 540}
+    set viewOptions to the icon view options of container window
+    set arrangement of viewOptions to not arranged
+    set icon size of viewOptions to 112
+    set text size of viewOptions to 13
+    set background color of viewOptions to {65535, 65535, 65535}
+    set position of item "Oto.app" of container window to {175, 165}
+    set position of item "Applications" of container window to {425, 165}
+    close
+    open
+    update without registering applications
+    delay 1
+    close
+  end tell
+end tell
+EOF
+  echo "    Finder layout applied (600x360, icons at 175 / 425)"
+else
+  echo "    (headless environment: skipped Finder window layout)"
+fi
+
+sync
+hdiutil detach "$DEVICE" >/dev/null
+hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null
+rm -rf "$DMG_STAGE" "$RW_DMG"
+
+# Sparkle appcast generation (if generate_appcast is available and not skipped)
 GEN="${SPARKLE_BIN:-}/generate_appcast"
 if [[ ! -x "$GEN" ]]; then
   GEN="$(find "$HOME/Library/Developer/Xcode/DerivedData" -path '*/artifacts/sparkle/Sparkle/bin/generate_appcast' -type f -print -quit 2>/dev/null || true)"
 fi
-if [[ ! -x "$GEN" ]]; then
-  echo "ERROR: generate_appcast not found. Set SPARKLE_BIN to Sparkle's bin folder." >&2
-  exit 1
-fi
 
-# Keychain is the default. For CI/headless, export the seed with
-# generate_keys -x and point SPARKLE_KEY_FILE at it.
-KEY_ARGS=()
-if [[ -n "${SPARKLE_KEY_FILE:-}" ]]; then
-  KEY_ARGS=(--ed-key-file "$SPARKLE_KEY_FILE")
+if [[ "${SKIP_APPCAST:-0}" == "1" ]]; then
+  echo "==> skipped appcast generation (SKIP_APPCAST=1)"
+elif [[ -x "$GEN" ]]; then
+  KEY_ARGS=()
+  if [[ -n "${SPARKLE_KEY_FILE:-}" ]]; then
+    KEY_ARGS=(--ed-key-file "$SPARKLE_KEY_FILE")
+  fi
+  cp "$SITE_APPCAST" "$UPDATES/appcast.xml" 2>/dev/null || true
+  echo "==> generate signed appcast"
+  if "$GEN" "$UPDATES" \
+    --download-url-prefix "${OTO_DOWNLOAD_PREFIX:-https://github.com/dan-squared/Oto/releases/download/v$VERSION/}" \
+    --link "https://oto.dani.et" \
+    -o "$SITE_APPCAST" \
+    ${KEY_ARGS[@]+"${KEY_ARGS[@]}"}; then
+    echo "    signed appcast written to $SITE_APPCAST"
+  else
+    echo "WARNING: generate_appcast failed (EdDSA private key missing from Keychain/SPARKLE_KEY_FILE)." >&2
+    echo "         DMG and zip are still ready; re-run with SPARKLE_KEY_FILE once your key is available." >&2
+  fi
+else
+  echo "WARNING: generate_appcast not found. Set SPARKLE_BIN or build in Xcode first." >&2
 fi
-
-# The appcast in the updates folder is the source of truth; the site copy is
-# generated from it so a release never hand-edits the feed.
-cp "$SITE_APPCAST" "$UPDATES/appcast.xml" 2>/dev/null || true
-echo "==> generate signed appcast"
-"$GEN" "$UPDATES" \
-  --download-url-prefix "${OTO_DOWNLOAD_PREFIX:-https://github.com/dan-squared/Oto/releases/download/v$VERSION/}" \
-  --link "https://github.com/dan-squared/Oto" \
-  -o "$SITE_APPCAST" \
-  ${KEY_ARGS[@]+"${KEY_ARGS[@]}"}
 
 echo
 echo "Release artifacts:"
-echo "  app:     $BUILD/Oto.app"
+echo "  app:     $APP"
+echo "  dmg:     $DMG"
 echo "  zip:     $ZIP"
 echo "  appcast: $SITE_APPCAST"
 echo "  feed:    $FEED_URL"
-echo
-echo "Upload the zip to the matching GitHub release and commit site/public/appcast.xml,"
-echo "then deploy the site. Keep the EdDSA private key safe."

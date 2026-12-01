@@ -47,22 +47,42 @@ It runs 100% on your Apple Silicon chip, meaning your thoughts never get sent to
 
 ## Requirements
 
-- macOS 15.0 or later
-- Apple Silicon Mac (M1/M2/M3/M4) recommended for the optional AI cleanup
+- macOS 27.0 or later
+- Apple Silicon Mac (M1/M2/M3/M4)
 
 ---
 
-## Building
+## Installing (Unsigned Build)
+
+Oto is free, open source, and currently distributed without a paid Apple Developer ID certificate.
+
+1. Download the latest `Oto-*.dmg` from [GitHub Releases](https://github.com/dan-squared/Oto/releases/latest).
+2. Open the `.dmg` and drag **Oto** into **Applications**.
+3. Remove the macOS download quarantine attribute so Gatekeeper allows it to open:
+   ```bash
+   xattr -cr /Applications/Oto.app
+   ```
+   *(Or try opening Oto, then go to **System Settings → Privacy & Security** and click **Open Anyway**.)*
+4. Grant **Microphone** and **Accessibility** permissions when prompted.
+
+> **Note on updates:** Because unsigned builds do not have a Developer ID signature, macOS may require you to remove (`−`) and re-add Oto under **System Settings → Privacy & Security → Accessibility** after installing a new version.
+
+---
+
+## Building from source
 
 ```bash
-git clone https://github.com/dan-squared/oto.git
-cd oto
+git clone https://github.com/dan-squared/Oto.git
+cd Oto
 
 # Build in Xcode
 xcodebuild -scheme Oto -destination 'platform=macOS' build
 
-# Run tests
+# Run unit tests
 xcodebuild test -scheme Oto -destination 'platform=macOS' -only-testing:OtoTests
+
+# Package release DMG + Sparkle zip
+./Scripts/release.sh
 ```
 
 ---

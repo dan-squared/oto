@@ -1,187 +1,216 @@
-import { FaqSection } from "@/components/FaqSection";
-import { FeatureTabsCard } from "@/components/FeatureTabsCard";
-import { HeroShowcase } from "@/components/HeroShowcase";
 import { OtoLogo } from "@/components/OtoLogo";
-import { TopBar } from "@/components/TopBar";
 import { SITE } from "@/lib/links";
 
-interface Highlight {
-  title: string;
-  subtitle: string;
-  icon: React.ReactNode;
-}
+const ICON_PROPS = {
+  width: 17,
+  height: 17,
+  viewBox: "0 0 16 16",
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.4,
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
+  "aria-hidden": true,
+};
 
-const HIGHLIGHTS: Highlight[] = [
+const FEATURES = [
   {
-    title: "Local-first",
-    subtitle: "100% private",
+    title: "Hold to talk",
+    description: "Speak into any Mac app.",
     icon: (
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <rect x="5" y="11" width="14" height="9" rx="2" />
-        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+      <svg {...ICON_PROPS}>
+        <rect x="2" y="4.5" width="12" height="7" rx="2" />
+        <path d="M5 8h6" />
       </svg>
     ),
   },
   {
-    title: "Works offline",
-    subtitle: "No cloud ever",
+    title: "Local AI cleanup",
+    description: "Strips filler words on-device.",
     icon: (
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M2 2l20 20" />
-        <path d="M8.5 16.5a5 5 0 0 1 7 0" />
-        <path d="M5 12.85a10 10 0 0 1 5.17-2.69" />
-        <path d="M10.71 5.05A16 16 0 0 1 22.58 9" />
-        <path d="M1.42 9a15.9 15.9 0 0 1 4.7-2.88" />
-        <circle cx="12" cy="19.5" r="0.8" fill="currentColor" stroke="none" />
+      <svg {...ICON_PROPS}>
+        <path d="M8 2.2l1.2 3.4 3.4 1.2-3.4 1.2L8 11.4 6.8 8 3.4 6.8l3.4-1.2L8 2.2z" />
+        <path d="M12.5 10.5l.5 1.4 1.4.5-1.4.5-.5 1.4-.5-1.4-1.4-.5 1.4-.5.5-1.4z" />
       </svg>
     ),
   },
   {
-    title: "One shortcut",
-    subtitle: "Hold or hands-free",
+    title: "100% offline",
+    description: "Zero cloud. Zero subscriptions.",
     icon: (
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <rect x="3" y="6" width="18" height="12" rx="3" />
-        <path d="M7 10h2m3 0h2m3 0h0M8 14h8" />
-      </svg>
-    ),
-  },
-  {
-    title: "Talk 3× faster",
-    subtitle: "Than typing",
-    icon: (
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M4 12v0m4-5v10m4-13v16m4-11v6m4-3v0" />
-      </svg>
-    ),
-  },
-  {
-    title: "Auto cleanup",
-    subtitle: "Per-app rules",
-    icon: (
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z" />
-        <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z" />
+      <svg {...ICON_PROPS}>
+        <rect x="3.5" y="7.5" width="9" height="6" rx="1.5" />
+        <path d="M5.5 7.5V5.3a2.5 2.5 0 0 1 5 0v2.2" />
       </svg>
     ),
   },
   {
     title: "Never loses words",
-    subtitle: "Recovery card",
+    description: "Catches text with no box focused.",
     icon: (
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <rect x="4" y="4" width="16" height="16" rx="3" />
-        <path d="M8.5 12.2l2.3 2.3 4.7-5" />
+      <svg {...ICON_PROPS}>
+        <rect x="3" y="2.5" width="10" height="11" rx="1.8" />
+        <path d="M5.5 6h5M5.5 8.5h5M5.5 11h3" />
+      </svg>
+    ),
+  },
+  {
+    title: "Custom dictionary",
+    description: "Exact spelling for your terms.",
+    icon: (
+      <svg {...ICON_PROPS}>
+        <path d="M3.5 3h7.5a1.5 1.5 0 0 1 1.5 1.5v8.5H5a1.5 1.5 0 0 0-1.5 1.5V3z" />
+        <path d="M3.5 11.5h9" />
       </svg>
     ),
   },
   {
     title: "Audio ducking",
-    subtitle: "Lowers music",
+    description: "Lowers music while you speak.",
     icon: (
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M11 5L6 9H3v6h3l5 4V5Z" />
-        <path d="M15.5 9.5a3.5 3.5 0 0 1 0 5" />
+      <svg {...ICON_PROPS}>
+        <path d="M3 6.5h2.4l3.1-2.5v8l-3.1-2.5H3v-3z" />
+        <path d="M11 6.2a2.6 2.6 0 0 1 0 3.6" />
+        <path d="M12.8 4.6a4.8 4.8 0 0 1 0 6.8" />
       </svg>
     ),
   },
-  {
-    title: "Multi-language",
-    subtitle: "Apple Speech",
-    icon: (
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="9" />
-        <path d="M3.5 9h17M3.5 15h17M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
-      </svg>
-    ),
-  },
-];
+] as const;
 
 export default function Home() {
   return (
-    <div id="top" className="min-h-screen bg-white text-[#111111]">
-      <TopBar />
-
-      <main>
-        {/* Full-viewport centered hero with live typewriter dictation & cleanup */}
-        <HeroShowcase />
-
-        {/* Dedicated 3-tab interactive feature card */}
-        <FeatureTabsCard />
-
-        {/* Minimal 4x2 "Under the hood" icon grid */}
-        <section className="mx-auto max-w-[760px] px-5 py-20 sm:px-6 sm:py-28">
-          <div className="text-center">
-            <p className="text-[12px] font-medium tracking-[0.12em] uppercase text-[#888888]">
-              And more
-            </p>
-            <h2 className="mt-2.5 text-[30px] font-semibold leading-[1.15] tracking-[-0.025em] text-[#111111] sm:text-[36px]">
-              Under the hood
-            </h2>
-          </div>
-
-          <div className="mt-12 grid grid-cols-2 gap-x-6 gap-y-10 sm:mt-16 sm:grid-cols-4 sm:gap-y-12">
-            {HIGHLIGHTS.map((item) => (
-              <div
-                key={item.title}
-                className="flex flex-col items-center text-center"
-              >
-                <div className="mb-3 flex size-10 items-center justify-center text-[#111111]">
-                  {item.icon}
-                </div>
-                <div className="text-[13.5px] font-medium leading-[1.35] text-[#111111]">
-                  {item.title}
-                </div>
-                <div className="mt-0.5 text-[13px] leading-[1.35] text-[#6B7280]">
-                  {item.subtitle}
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* Centered single-card FAQ */}
-        <FaqSection />
-      </main>
-
-      {/* Ultra-minimal centered footer (no personal name) */}
-      <footer className="px-5 pt-4 pb-14 text-center sm:pb-16">
-        <div className="inline-flex items-center justify-center gap-2 text-[12px] text-[#9CA3AF]">
-          <span>© 2026</span>
+    <div
+      id="top"
+      className="flex min-h-[100dvh] flex-col justify-between bg-white text-[#111111]"
+    >
+      {/* Header + Hero */}
+      <div className="mx-auto w-full max-w-[1280px] px-6 pt-8 sm:px-8 sm:pt-10">
+        <header className="flex items-center">
           <a
             href="#top"
-            aria-label="Back to top"
-            className="inline-flex items-center gap-1.5 font-medium text-[#111111] transition-opacity hover:opacity-80"
+            className="inline-flex items-center gap-2.5 text-[#111111] transition-opacity duration-150 hover:opacity-70"
+            aria-label="Oto home"
           >
-            <OtoLogo size={18} />
+            <OtoLogo size={32} />
+            <span className="text-[16px] font-medium tracking-[-0.015em]">
+              {SITE.name}
+            </span>
+          </a>
+        </header>
+
+        <section
+          aria-labelledby="landing-title"
+          className="mt-16 max-w-[460px] sm:mt-20"
+        >
+          <h1
+            id="landing-title"
+            className="text-balance text-[22px] font-medium leading-[1.2] tracking-[-0.02em] text-[#111111]"
+          >
+            Mac dictation without the subscription or cloud.
+          </h1>
+          <p className="mt-2 text-pretty text-[22px] font-normal leading-[1.2] tracking-[-0.02em] text-[#767676]">
+            Native Apple Speech and local AI cleanup, built for Apple Silicon.
+          </p>
+
+          <nav
+            aria-label="Get Oto"
+            className="mt-[38px] flex flex-wrap items-center gap-3"
+          >
+            <a
+              href={SITE.downloadUrl}
+              className="inline-flex h-10 items-center gap-2 rounded-full bg-[#111111] px-5 text-[14px] font-medium leading-none text-white transition-all duration-150 ease-out hover:bg-[#262629] active:scale-[0.97]"
+            >
+              <svg
+                width="13"
+                height="15"
+                viewBox="0 0 14 17"
+                fill="currentColor"
+                aria-hidden="true"
+                className="-translate-y-[1px]"
+              >
+                <path d="M11.6 9.02c-.02-1.93 1.58-2.86 1.65-2.9-.9-1.32-2.3-1.5-2.8-1.52-1.19-.12-2.33.7-2.94.7-.61 0-1.54-.68-2.54-.66-1.3.02-2.5.76-3.17 1.93-1.36 2.35-.35 5.83.97 7.74.65.93 1.41 1.98 2.42 1.94.97-.04 1.34-.63 2.52-.63 1.17 0 1.51.63 2.53.61 1.05-.02 1.71-.95 2.35-1.89.74-1.08 1.05-2.13 1.06-2.19-.02-.01-2.03-.78-2.05-3.13zM9.67 3.33c.54-.65.9-1.56.8-2.46-.77.03-1.71.51-2.26 1.16-.49.57-.93 1.49-.81 2.37.86.07 1.74-.43 2.27-1.07z" />
+              </svg>
+              <span>Download for Mac</span>
+            </a>
+
+            <a
+              href={SITE.githubUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-10 items-center rounded-full bg-[#F0F0F0] px-4.5 text-[14px] font-medium leading-none text-[#111111] transition-all duration-150 ease-out hover:bg-[#E6E6E6] active:scale-[0.97]"
+            >
+              GitHub
+            </a>
+          </nav>
+        </section>
+      </div>
+
+      {/* Borderless 3x2 Feature Grid */}
+      <main
+        id="features"
+        className="mx-auto w-full max-w-[1280px] px-6 py-16 sm:px-8 sm:py-20"
+      >
+        <div className="grid grid-cols-1 gap-x-10 gap-y-12 sm:grid-cols-2 sm:gap-y-14 lg:grid-cols-3 lg:gap-x-14">
+          {FEATURES.map((feature) => (
+            <article key={feature.title}>
+              <div className="text-[#111111]">{feature.icon}</div>
+              <h2 className="mt-3 text-[15px] font-medium leading-[1.35] tracking-[-0.01em] text-[#111111]">
+                {feature.title}
+              </h2>
+              <p className="mt-1 text-[14px] leading-[1.45] text-[#767676]">
+                {feature.description}
+              </p>
+            </article>
+          ))}
+        </div>
+      </main>
+
+      {/* Pure Single-Line Footer */}
+      <footer
+        aria-label="Site footer"
+        className="mx-auto w-full max-w-[1280px] px-6 py-8 sm:px-8"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <a
+            href="#top"
+            className="inline-flex items-center gap-2 text-[14px] font-medium text-[#111111] transition-opacity duration-150 hover:opacity-75"
+          >
+            <OtoLogo size={20} />
             <span>{SITE.name}</span>
           </a>
-        </div>
-        <div className="mt-2.5 flex items-center justify-center gap-4 text-[11px] tracking-[0.08em] uppercase text-[#9CA3AF]">
-          <a
-            href={SITE.githubUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="transition-colors hover:text-[#111111]"
-          >
-            GitHub
-          </a>
-          <a
-            href={SITE.releasesUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="transition-colors hover:text-[#111111]"
-          >
-            Releases
-          </a>
-          <a
-            href={SITE.issuesUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="transition-colors hover:text-[#111111]"
-          >
-            Feedback
-          </a>
+
+          <nav aria-label="Footer links" className="flex flex-wrap items-center gap-6">
+            <a
+              href={SITE.downloadUrl}
+              className="text-[13.5px] leading-[1.4] text-[#767676] transition-colors duration-150 hover:text-[#111111]"
+            >
+              Download
+            </a>
+            <a
+              href={SITE.githubUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[13.5px] leading-[1.4] text-[#767676] transition-colors duration-150 hover:text-[#111111]"
+            >
+              GitHub
+            </a>
+            <a
+              href={SITE.releasesUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[13.5px] leading-[1.4] text-[#767676] transition-colors duration-150 hover:text-[#111111]"
+            >
+              Releases
+            </a>
+            <a
+              href={SITE.issuesUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[13.5px] leading-[1.4] text-[#767676] transition-colors duration-150 hover:text-[#111111]"
+            >
+              Feedback
+            </a>
+          </nav>
         </div>
       </footer>
     </div>

@@ -1,10 +1,19 @@
-<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <!-- Placeholder. Scripts/release.sh regenerates this file with a signed entry. -->
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
-  <channel>
-    <title>Oto updates</title>
-    <link>https://github.com/dan-squared/Oto</link>
-    <description>Beta updates for Oto.</description>
-    <language>en</language>
-  </channel>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Oto updates</title>
+        <link>https://github.com/dan-squared/Oto</link>
+        <description>Beta updates for Oto.</description>
+        <language>en</language>
+        <item>
+            <title>1.0</title>
+            <pubDate>Wed, 02 Dec 2026 02:26:42 +0300</pubDate>
+            <link>https://oto.dani.et</link>
+            <sparkle:version>2</sparkle:version>
+            <sparkle:shortVersionString>1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/dan-squared/Oto/releases/download/v1.0/Oto-1.0-2.zip" length="4032054" type="application/octet-stream" sparkle:edSignature="uO0rSErD0NquSOvjFX0uuEOncqBw602PYJg/Yn1GDXAqR7ALBuCmlZfLlIB/33mIGDP+DkN2HbcEzYFmvKeoDg=="/>
+        </item>
+    </channel>
 </rss>

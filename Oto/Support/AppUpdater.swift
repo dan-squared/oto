@@ -121,12 +121,18 @@ final class AppUpdater: NSObject {
     private let controller: SPUStandardUpdaterController
     private let disabled: Bool
 
-    init(
-        disabled: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    private static var defaultDisabled: Bool {
+#if DEBUG
+        return ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || ProcessInfo.processInfo.environment["OTO_SHOT"] != nil
             || ProcessInfo.processInfo.environment["OTO_SETTINGS_SHOT"] != nil
             || ProcessInfo.processInfo.arguments.contains("-OtoUITest")
-    ) {
+#else
+        return false
+#endif
+    }
+
+    init(disabled: Bool = AppUpdater.defaultDisabled) {
         self.disabled = disabled
         let delegate = UpdaterDelegate(status: self.status)
         self.updaterDelegate = delegate
