@@ -55,9 +55,9 @@ fi
 echo "==> verify ad-hoc signature"
 codesign --verify --deep --strict "$APP"
 
-echo "==> build Sparkle zip"
+echo "==> build Sparkle zip (no __MACOSX)"
 rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
 
 echo "==> build clean DMG (600x360, well-spaced left & right)"
 DMG_STAGE="$BUILD/dmg-stage"
@@ -143,11 +143,12 @@ elif [[ -x "$GEN" ]]; then
   cp "$SITE_APPCAST" "$UPDATES/appcast.xml" 2>/dev/null || true
   echo "==> generate signed appcast"
   if "$GEN" "$UPDATES" \
-    --download-url-prefix "${OTO_DOWNLOAD_PREFIX:-https://github.com/dan-squared/Oto/releases/download/v$VERSION/}" \
+    --download-url-prefix "${OTO_DOWNLOAD_PREFIX:-https://oto.dani.et/updates/}" \
     --link "https://oto.dani.et" \
     -o "$SITE_APPCAST" \
     ${KEY_ARGS[@]+"${KEY_ARGS[@]}"}; then
     echo "    signed appcast written to $SITE_APPCAST"
+    cp "$SITE_APPCAST" "$UPDATES/appcast.xml"
   else
     echo "WARNING: generate_appcast failed (EdDSA private key missing from Keychain/SPARKLE_KEY_FILE)." >&2
     echo "         DMG and zip are still ready; re-run with SPARKLE_KEY_FILE once your key is available." >&2
@@ -155,6 +156,16 @@ elif [[ -x "$GEN" ]]; then
 else
   echo "WARNING: generate_appcast not found. Set SPARKLE_BIN or build in Xcode first." >&2
 fi
+
+SITE_UPDATES="$ROOT/site/public/updates"
+rm -rf "$SITE_UPDATES"
+mkdir -p "$SITE_UPDATES"
+cp "$ZIP" "$SITE_UPDATES/"
+for delta in "$UPDATES"/Oto"${BUILD_NUMBER}"-*.delta; do
+  if [[ -f "$delta" ]]; then
+    cp "$delta" "$SITE_UPDATES/"
+  fi
+done
 
 echo
 echo "Release artifacts:"

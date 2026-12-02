@@ -13,7 +13,7 @@
             <sparkle:version>2</sparkle:version>
             <sparkle:shortVersionString>1.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/dan-squared/Oto/releases/download/v1.0/Oto-1.0-2.zip" length="4032054" type="application/octet-stream" sparkle:edSignature="uO0rSErD0NquSOvjFX0uuEOncqBw602PYJg/Yn1GDXAqR7ALBuCmlZfLlIB/33mIGDP+DkN2HbcEzYFmvKeoDg=="/>
+            <enclosure url="https://oto.dani.et/updates/Oto-1.0-2.zip" length="4032054" type="application/octet-stream" sparkle:edSignature="uO0rSErD0NquSOvjFX0uuEOncqBw602PYJg/Yn1GDXAqR7ALBuCmlZfLlIB/33mIGDP+DkN2HbcEzYFmvKeoDg=="/>
         </item>
     </channel>
 </rss>
