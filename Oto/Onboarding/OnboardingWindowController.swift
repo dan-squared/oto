@@ -55,7 +55,26 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     func showIfNeeded() {
         guard NSClassFromString("XCTestCase") == nil else { return }
         guard OnboardingStore.shouldShow() else { return }
+        // Returning users who already have local Oto data (history, rules,
+        // snippets, or downloaded models) shouldn't be ambushed by onboarding
+        // after an update even if defaults were cleared or previously closed.
+        if Self.hasExistingUserData() {
+            OnboardingStore.markSeen()
+            return
+        }
         self.show(activating: true)
+    }
+
+    private static func hasExistingUserData() -> Bool {
+        guard let dir = try? LocalPersistence.defaultDirectory() else { return false }
+        let fm = FileManager.default
+        let markers = [
+            "history.v1.json",
+            "dictionary.v1.json",
+            "snippets.v1.json",
+            "Models/\(CohereModelManifest.modelDirectoryName)/\(CohereModelManifest.readyMarkerFilename)",
+        ]
+        return markers.contains { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
     }
 
     /// Menu-bar re-run entry: always shows, with the flow rebuilt from the
@@ -146,11 +165,14 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         )
     }
 
-    /// Finish: the mark leaves the header for the menu bar, then the window
-    /// goes and the gate is marked seen.
+    /// Finish: mark seen immediately (so a quit or close during the handoff
+    /// animation can never re-trigger onboarding), then fly the mark to the
+    /// menu bar and tear down.
     func finish() {
         guard self.isPresented, !self.finishing else { return }
         self.finishing = true
+        OnboardingStore.markSeen()
+        OnboardingStore.clearProgress()
         OnboardingStage.shared.advance(to: .handoff)
         let ticket = self.generation
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -194,6 +216,11 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === self.window else { return }
+        // Dismissing onboarding via Escape or window close marks it seen so
+        // it never re-appears on every launch/update (re-run remains available
+        // explicitly or after a clean reset).
+        OnboardingStore.markSeen()
+        OnboardingStore.clearProgress()
         self.tearDown(closeNative: false)
         self.onClose?()
     }
