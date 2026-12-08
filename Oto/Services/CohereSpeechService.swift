@@ -1,0 +1,321 @@
+//
+//  CohereSpeechService.swift
+//  Oto
+//
+//  `SpeechServing` implementation backed by Cohere Transcribe 2 Nano on
+//  Apple Neural Engine (CoreML, q8 encoder + fp16 4-layer GQA decoder).
+//
+//  Memory & performance discipline:
+//  - `prepare()` never blocks on CoreML model loading — it verifies disk
+//    readiness synchronously, attaches the 16 kHz collector to `AudioBufferRelay`
+//    in <1 ms, and pre-warms the CoreML models asynchronously while the user speaks.
+//  - Pins both encoder and decoder to `.cpuAndNeuralEngine` (0% Metal GPU usage).
+//  - Releases `CoherePipeline` automatically after 5 minutes of inactivity and
+//    under macOS memory pressure so idle footprint returns to baseline with
+//    zero memory leaks.
+//  - Always transcribes in `.verbatim` mode so Oto's `TranscriptPipeline` and
+//    `WritingPolishService` (Auto Cleanup / Transforms) behave identically across
+//    Apple Speech and Cohere.
+//
+
+import AVFoundation
+import CoreML
+import Foundation
+import Synchronization
+import os
+
+/// Realtime-safe 16 kHz mono Float32 collector touched by the audio tap thread.
+nonisolated final class CohereAudioCollector: Sendable {
+    /// 10-minute ceiling at 16 kHz (~38 MB max) so a forgotten hands-free session
+    /// can never exhaust RAM.
+    static let maximumSamples = 16_000 * 60 * 10
+
+    private static let targetFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: Double(CohereAsrConfig.sampleRate),
+        channels: 1,
+        interleaved: false
+    )!
+
+    private struct State {
+        var active = false
+        var samples: [Float] = []
+        var conversionFailures = 0
+        let converter = BufferConverter()
+    }
+
+    private struct BufferBox: @unchecked Sendable {
+        let buffer: AVAudioPCMBuffer
+    }
+
+    private let state = Mutex(State())
+
+    init() {}
+
+    func begin() {
+        state.withLock { s in
+            s.converter.reset()
+            s.samples.removeAll(keepingCapacity: false)
+            s.samples.reserveCapacity(16_000 * 10) // 10 s initial reservation
+            s.conversionFailures = 0
+            s.active = true
+        }
+    }
+
+    func feed(_ buffer: AVAudioPCMBuffer) {
+        let boxed = BufferBox(buffer: buffer)
+        state.withLock { s in
+            guard s.active else { return }
+            let converted: AVAudioPCMBuffer
+            do {
+                converted = try s.converter.convertBuffer(boxed.buffer, to: Self.targetFormat)
+            } catch {
+                s.conversionFailures += 1
+                return
+            }
+            Self.append(converted, to: &s.samples)
+        }
+    }
+
+    func finishAndDrain() -> (samples: [Float], conversionFailures: Int) {
+        state.withLock { s in
+            if s.active, let trailing = try? s.converter.flush(to: Self.targetFormat) {
+                Self.append(trailing, to: &s.samples)
+            }
+            s.active = false
+            s.converter.reset()
+            let out = s.samples
+            s.samples.removeAll(keepingCapacity: false)
+            let failures = s.conversionFailures
+            s.conversionFailures = 0
+            return (out, failures)
+        }
+    }
+
+    func cancelAndDiscard() {
+        state.withLock { s in
+            s.active = false
+            s.converter.reset()
+            s.samples.removeAll(keepingCapacity: false)
+            s.conversionFailures = 0
+        }
+    }
+
+    private static func append(_ buffer: AVAudioPCMBuffer, to samples: inout [Float]) {
+        let count = Int(buffer.frameLength)
+        guard count > 0, let channel = buffer.floatChannelData?[0] else { return }
+        let remaining = maximumSamples - samples.count
+        guard remaining > 0 else { return }
+        let take = min(count, remaining)
+        samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: take))
+    }
+}
+
+actor CohereSpeechService: SpeechServing {
+    /// Release loaded CoreML models after 5 minutes without a dictation so
+    /// idle app memory returns to baseline.
+    static let idleUnloadInterval: Duration = .seconds(300)
+
+    private let relay: AudioBufferRelay
+    private let modelManager: CohereModelManager
+    private let permissions: PermissionsManager
+    private let languageProvider: @Sendable () -> CohereLanguagePreference
+    private let collector = CohereAudioCollector()
+    private let log = Logger(subsystem: "app.Oto", category: "cohere-speech")
+
+    private let pipeline = CoherePipeline()
+    private var loadedModels: CoherePipeline.LoadedModels?
+    private var loadedDirectory: URL?
+    private var loadTask: Task<CoherePipeline.LoadedModels, Error>?
+    private var idleUnloadTask: Task<Void, Never>?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+
+    init(
+        relay: AudioBufferRelay,
+        modelManager: CohereModelManager,
+        permissions: PermissionsManager = PermissionsManager(),
+        languageProvider: @escaping @Sendable () -> CohereLanguagePreference = { CohereLanguagePreference.current() }
+    ) {
+        self.relay = relay
+        self.modelManager = modelManager
+        self.permissions = permissions
+        self.languageProvider = languageProvider
+    }
+
+    func startMemoryPressureObserver() {
+        guard memoryPressureSource == nil else { return }
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            Task { await self.unloadModels(reason: "memory pressure") }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    /// Inspects mic permission and local model availability ONLY (never downloads),
+    /// attaches the audio collector in <1 ms, and pre-warms CoreML while the user speaks.
+    func prepare() async throws {
+        startMemoryPressureObserver()
+        cancelIdleUnload()
+
+        guard await permissions.ensureMicrophone() else {
+            throw SpeechReadiness.microphoneDenied
+        }
+
+        guard let modelDir = modelManager.installedModelDirectoryIfReady() else {
+            throw SpeechReadiness.assetsNotPrepared
+        }
+
+        collector.begin()
+        let collector = self.collector
+        relay.attach { buffer in
+            collector.feed(buffer)
+        }
+
+        // Warm CoreML on ANE asynchronously while the user speaks ("free seconds").
+        ensureLoading(from: modelDir)
+        log.info("cohere speech prepared (press->ready instant, ANE warming in background)")
+    }
+
+    func finish() async throws -> String {
+        let (samples, convFail) = collector.finishAndDrain()
+        let dropped = relay.droppedBufferCount()
+        let delivered = relay.deliveredBufferCount()
+        relay.reset()
+
+        defer { scheduleIdleUnload() }
+
+        if delivered == 0 {
+            throw SpeechSessionError.noAudioCaptured
+        }
+        if dropped > AudioBufferRelay.maximumDroppedBeforeFailure {
+            throw SpeechSessionError.excessiveAudioLoss(dropped: dropped)
+        }
+        // Cohere rejects clips shorter than 20 ms (320 samples at 16 kHz).
+        guard samples.count >= 320 else {
+            log.info("cohere audio shorter than 20ms (\(samples.count, privacy: .public) samples); returning empty")
+            return ""
+        }
+
+        let tFinal = PerfTrace.begin(.finalizeAwait)
+        defer { PerfTrace.end(.finalizeAwait, tFinal) }
+
+        let models: CoherePipeline.LoadedModels
+        do {
+            models = try await resolveModels()
+        } catch {
+            throw SpeechSessionError.engineFailure(error.localizedDescription)
+        }
+
+        let language: CohereAsrConfig.Language? = languageProvider().cohereCode.flatMap {
+            CohereAsrConfig.Language(rawValue: $0)
+        }
+        do {
+            let result = try await pipeline.transcribeLong(
+                audio: samples,
+                models: models,
+                language: language,
+                transcriptMode: .verbatim
+            )
+
+            let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            log.info("cohere finished delivered=\(delivered, privacy: .public) dropped=\(dropped, privacy: .public) convFail=\(convFail, privacy: .public) samples=\(samples.count, privacy: .public) chars=\(trimmed.count, privacy: .public) encMs=\(Int(result.encoderSeconds * 1000), privacy: .public) decMs=\(Int(result.decoderSeconds * 1000), privacy: .public) totalMs=\(Int(result.totalSeconds * 1000), privacy: .public)")
+            return trimmed
+        } catch {
+            log.error("cohere transcription failed: \(error.localizedDescription, privacy: .public)")
+            throw SpeechSessionError.engineFailure(error.localizedDescription)
+        }
+    }
+
+    func cancel() async {
+        collector.cancelAndDiscard()
+        relay.reset()
+        scheduleIdleUnload()
+        log.info("cohere speech cancelled")
+    }
+
+    func unloadModels(reason: String = "manual") {
+        cancelIdleUnload()
+        loadTask?.cancel()
+        loadTask = nil
+        if loadedModels != nil {
+            loadedModels = nil
+            loadedDirectory = nil
+            log.info("cohere CoreML models unloaded (\(reason, privacy: .public))")
+        }
+    }
+
+    // MARK: - Private
+
+    private func ensureLoading(from modelDir: URL) {
+        if loadedModels != nil, loadedDirectory == modelDir {
+            return
+        }
+        if loadTask != nil, loadedDirectory == modelDir {
+            return
+        }
+        loadedModels = nil
+        loadedDirectory = modelDir
+        loadTask?.cancel()
+
+        loadTask = Task(priority: .userInitiated) {
+            try await CoherePipeline.loadModels(
+                encoderDir: modelDir,
+                decoderDir: modelDir,
+                vocabDir: modelDir,
+                model: .transcribe2Nano,
+                encoderComputeUnits: .cpuAndNeuralEngine,
+                decoderComputeUnits: .cpuAndNeuralEngine
+            )
+        }
+    }
+
+    private func resolveModels() async throws -> CoherePipeline.LoadedModels {
+        if let loadedModels {
+            return loadedModels
+        }
+        if let loadTask {
+            do {
+                let models = try await loadTask.value
+                self.loadedModels = models
+                self.loadTask = nil
+                return models
+            } catch {
+                self.loadTask = nil
+                throw error
+            }
+        }
+        guard let modelDir = modelManager.installedModelDirectoryIfReady() else {
+            throw SpeechReadiness.assetsNotPrepared
+        }
+        ensureLoading(from: modelDir)
+        guard let task = loadTask else {
+            throw SpeechSessionError.engineFailure("Could not initialize Cohere model loader.")
+        }
+        let models = try await task.value
+        self.loadedModels = models
+        self.loadTask = nil
+        return models
+    }
+
+    private func cancelIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+    }
+
+    private func scheduleIdleUnload() {
+        cancelIdleUnload()
+        idleUnloadTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: Self.idleUnloadInterval)
+            } catch {
+                return
+            }
+            await self?.unloadModels(reason: "idle timeout")
+        }
+    }
+}

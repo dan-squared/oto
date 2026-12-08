@@ -58,7 +58,7 @@ enum SettingsPane: String, Hashable, CaseIterable, Identifiable {
         case .general:
             terms = "launch login dock flow bar position catcher media mute"
         case .dictation:
-            terms = "speech shortcut microphone permissions offline"
+            terms = "speech engine cohere model download shortcut microphone permissions offline"
         case .dictionary:
             terms = "spoken words replacements rules apps"
         case .snippets:

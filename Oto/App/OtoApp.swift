@@ -73,6 +73,7 @@ struct OtoApp: App {
     /// the press path would cost ~105 ms.
     private let feedbackSounds: FeedbackSoundPlayer
     private let preparer = SpeechAssetPreparer()
+    private let cohereModels = CohereModelManager()
     private let permissions = PermissionsManager()
     private let login: any LoginItemManaging = LiveLoginItemManager()
     // One instance shared by the coordinator pipeline and the menu Retry
@@ -148,14 +149,22 @@ struct OtoApp: App {
                 relay.receive(buffer)
                 levelBox.offer(buffer)
             })
-            speech = AppleSpeechService(relay: relay)
+            let appleSpeech = AppleSpeechService(relay: relay)
+            let cohereSpeech = CohereSpeechService(relay: relay, modelManager: cohereModels)
+            let models = cohereModels
+            Task { await models.setWillDeleteHandler { await cohereSpeech.unloadModels(reason: "model deleted") } }
+            speech = RoutingSpeechService(apple: appleSpeech, cohere: cohereSpeech)
         }
 #else
         audio = AppleAudioCapture(bufferHandler: { buffer in
             relay.receive(buffer)
             levelBox.offer(buffer)
         })
-        speech = AppleSpeechService(relay: relay)
+        let appleSpeech = AppleSpeechService(relay: relay)
+        let cohereSpeech = CohereSpeechService(relay: relay, modelManager: cohereModels)
+        let models = cohereModels
+        Task { await models.setWillDeleteHandler { await cohereSpeech.unloadModels(reason: "model deleted") } }
+        speech = RoutingSpeechService(apple: appleSpeech, cohere: cohereSpeech)
 #endif
         // Insertion experiment (8b Slice 3): hidden A/B seam, read once
         // here. Defaults reproduce today's behavior exactly — the matrix
@@ -276,7 +285,11 @@ struct OtoApp: App {
         }
         // Hoisted UI state first: onboarding shares it (permissions/speech
         // render from one model, never duplicated per surface).
-        self.settingsUIState = SettingsUIState(preparer: preparer, permissions: permissions)
+        self.settingsUIState = SettingsUIState(
+            preparer: preparer,
+            permissions: permissions,
+            cohereModels: cohereModels
+        )
         let settingsRoot = SettingsRoot(
             dispatch: dispatch,
             uiState: settingsUIState,

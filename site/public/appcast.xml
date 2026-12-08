@@ -7,6 +7,15 @@
         <description>Beta updates for Oto.</description>
         <language>en</language>
         <item>
+            <title>1.1</title>
+            <pubDate>Tue, 08 Dec 2026 22:47:27 +0300</pubDate>
+            <link>https://oto.dani.et</link>
+            <sparkle:version>3</sparkle:version>
+            <sparkle:shortVersionString>1.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://oto.dani.et/updates/Oto-1.1-3.zip" length="4166158" type="application/octet-stream" sparkle:edSignature="UfCIStiCgspB2lwTELQ+3Dnqznrbw11kYqY/Q1GDXzaot0IHqg3slizheYff7giKFCjsSfn2f5k0vePZGgz0AQ=="/>
+        </item>
+        <item>
             <title>1.0</title>
             <pubDate>Wed, 02 Dec 2026 02:26:42 +0300</pubDate>
             <link>https://oto.dani.et</link>

@@ -51,51 +51,73 @@ struct DictationPane: View {
             // No "Dictation" header — the sidebar already says it.
 
             Section {
-                let localeNames = SpeechLocalePreference.displayNames(for: pickerLocales.map(\.locale))
-                let systemLabel: String = {
-                    if let resolved = SpeechLocaleMatching.bestMatch(for: .current, in: uiState.supportedLocales) {
-                        let name = localeNames[resolved.identifier(.bcp47)]
-                            ?? SpeechLocalePreference.displayName(for: resolved)
-                        return "System (\(name))"
-                    }
-                    return "System"
-                }()
-
-                Picker("Language", selection: languageSelection) {
-                    Text(systemLabel)
-                        .tag(SpeechLocalePreference.systemTag)
-                    if !pickerLocales.isEmpty {
-                        Divider()
-                        ForEach(pickerLocales, id: \.tag) { option in
-                            Text(localeNames[option.tag] ?? SpeechLocalePreference.displayName(for: option.locale))
-                                .tag(option.tag)
-                        }
+                Picker("Engine", selection: engineSelection) {
+                    ForEach(SpeechEngine.allCases) { engine in
+                        Text(engine.displayName).tag(engine)
                     }
                 }
-                .disabled(uiState.isPreparing)
+                .help("Choose the on-device speech recognition engine")
 
-                LabeledContent("Readiness") {
-                    if uiState.isPreparing {
-                        OtoProgressStatus(progress: uiState.prepareProgress) {
-                            uiState.cancelPrepare()
+                switch uiState.selectedEngine {
+                case .appleSpeech:
+                    let localeNames = SpeechLocalePreference.displayNames(for: pickerLocales.map(\.locale))
+                    let systemLabel: String = {
+                        if let resolved = SpeechLocaleMatching.bestMatch(for: .current, in: uiState.supportedLocales) {
+                            let name = localeNames[resolved.identifier(.bcp47)]
+                                ?? SpeechLocalePreference.displayName(for: resolved)
+                            return "System (\(name))"
                         }
-                    } else if uiState.speechReady {
-                        OtoStatus(text: "Ready", tone: .ok)
-                    } else if uiState.speechReadiness == nil {
-                        OtoStatus(text: "Checking…", tone: .idle)
-                    } else {
-                        // The state is the button: one control, no second
-                        // "Prepare" button under a "Not prepared" pill.
-                        OtoStatusAction(
-                            text: "Not prepared",
-                            tone: .warn,
-                            help: "Download the on-device speech model for this language"
-                        ) {
-                            Task { await uiState.runPrepare() }
+                        return "System"
+                    }()
+
+                    Picker("Language", selection: languageSelection) {
+                        Text(systemLabel)
+                            .tag(SpeechLocalePreference.systemTag)
+                        if !pickerLocales.isEmpty {
+                            Divider()
+                            ForEach(pickerLocales, id: \.tag) { option in
+                                Text(localeNames[option.tag] ?? SpeechLocalePreference.displayName(for: option.locale))
+                                    .tag(option.tag)
+                            }
                         }
                     }
+                    .disabled(uiState.isPreparing)
+
+                    LabeledContent("Readiness") {
+                        if uiState.isPreparing {
+                            OtoProgressStatus(progress: uiState.prepareProgress) {
+                                uiState.cancelPrepare()
+                            }
+                        } else if uiState.speechReady {
+                            OtoStatus(text: "Ready", tone: .ok)
+                        } else if uiState.speechReadiness == nil {
+                            OtoStatus(text: "Checking…", tone: .idle)
+                        } else {
+                            // The state is the button: one control, no second
+                            // "Prepare" button under a "Not prepared" pill.
+                            OtoStatusAction(
+                                text: "Not prepared",
+                                tone: .warn,
+                                help: "Download the on-device speech model for this language"
+                            ) {
+                                Task { await uiState.runPrepare() }
+                            }
+                        }
+                    }
+                    OtoPanelNote(uiState.speechReady ? uiState.languageText : (uiState.prepareFeedback ?? uiState.readinessText))
+
+                case .cohereNano:
+                    Picker("Language", selection: cohereLanguageSelection) {
+                        ForEach(CohereLanguagePreference.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                    .help("Explicit language gives best accuracy on short clips under 4 seconds")
+
+                    cohereModelRow
+
+                    OtoPanelNote(cohereFootnote)
                 }
-                OtoPanelNote(uiState.speechReady ? uiState.languageText : (uiState.prepareFeedback ?? uiState.readinessText))
             } header: {
                 Text("Speech")
             }
@@ -113,6 +135,7 @@ struct DictationPane: View {
                 syncFromDispatch()
                 uiState.refreshPermissions()
                 uiState.refreshMicrophones()
+                uiState.refreshCohereModelState()
                 fnUsage = SystemFnUsage.read()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -293,6 +316,129 @@ struct DictationPane: View {
                 uiState.selectLocale(tag.isEmpty ? nil : tag)
             }
         )
+    }
+
+    private var engineSelection: Binding<SpeechEngine> {
+        Binding(
+            get: { uiState.selectedEngine },
+            set: { uiState.setSpeechEngine($0) }
+        )
+    }
+
+    private var cohereLanguageSelection: Binding<CohereLanguagePreference> {
+        Binding(
+            get: { uiState.cohereLanguage },
+            set: { uiState.setCohereLanguage($0) }
+        )
+    }
+
+    @ViewBuilder
+    private var cohereModelRow: some View {
+        switch uiState.cohereModelState {
+        case .notInstalled:
+            LabeledContent("Model") {
+                OtoStatusAction(
+                    text: "Download (\(Self.formatBytes(CohereModelManifest.totalExpectedBytes)))",
+                    tone: .warn,
+                    help: "Download Cohere Transcribe 2 Nano for offline Apple Neural Engine transcription"
+                ) {
+                    uiState.startOrResumeCohereDownload()
+                }
+            }
+
+        case .downloading(let done, let total):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Model")
+                    Spacer(minLength: 8)
+                    Text("\(Self.formatBytes(done)) of \(Self.formatBytes(total)) · \(Int((uiState.cohereModelState.progressFraction * 100).rounded()))%")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Button("Cancel") {
+                        uiState.cancelCohereDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                ProgressView(value: uiState.cohereModelState.progressFraction)
+                    .progressViewStyle(.linear)
+            }
+
+        case .interrupted(let done, let total, _):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Model")
+                    Spacer(minLength: 8)
+                    Text("Paused · \(Self.formatBytes(done)) of \(Self.formatBytes(total))")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Button("Resume") {
+                        uiState.startOrResumeCohereDownload()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button("Cancel") {
+                        uiState.cancelCohereDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                ProgressView(value: uiState.cohereModelState.progressFraction)
+                    .progressViewStyle(.linear)
+            }
+
+        case .verifying:
+            LabeledContent("Model") {
+                OtoStatusAction(text: "Verifying…", tone: .idle, busy: true) {}
+            }
+
+        case .installed(let diskBytes):
+            LabeledContent("Model") {
+                HStack(spacing: 8) {
+                    OtoStatus(text: "Ready · \(Self.formatBytes(diskBytes))", tone: .ok)
+                    Button("Remove", role: .destructive) {
+                        uiState.deleteCohereModel()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Delete the downloaded Cohere model files from disk")
+                }
+            }
+
+        case .failed:
+            LabeledContent("Model") {
+                OtoStatusAction(
+                    text: "Retry download",
+                    tone: .warn,
+                    help: "Retry downloading the Cohere Transcribe 2 Nano model"
+                ) {
+                    uiState.startOrResumeCohereDownload()
+                }
+            }
+        }
+    }
+
+    private var cohereFootnote: String {
+        switch uiState.cohereModelState {
+        case .interrupted(_, _, let reason):
+            return reason
+        case .failed(let reason):
+            return "Download failed: \(reason)"
+        case .downloading:
+            return "Downloading on-device Core ML weights. You can close Settings — progress continues in the background."
+        case .verifying:
+            return "Checking downloaded files before enabling offline transcription."
+        case .installed:
+            return "Runs locally on the Apple Neural Engine (0% GPU). Automatically unloads after 5 minutes idle and works with Auto Cleanup and Dictionary rules."
+        case .notInstalled:
+            return "On-device 14-language model for Apple Neural Engine (~530 MB). Downloads never start automatically on shortcut press."
+        }
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private var microphoneSelection: Binding<String> {

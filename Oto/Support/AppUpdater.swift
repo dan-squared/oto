@@ -15,7 +15,9 @@
 
 import Foundation
 import Observation
+#if canImport(Sparkle)
 import Sparkle
+#endif
 
 /// Observable state, separate from the controller because Sparkle requires
 /// its delegate at controller-init time.
@@ -48,7 +50,7 @@ final class UpdaterStatus {
 
 /// Sparkle calls the delegate from its own queue; mark methods `nonisolated`
 /// and hop to the main actor before touching observable state.
-final class UpdaterDelegate: NSObject, SPUUpdaterDelegate, Sendable {
+final class UpdaterDelegate: NSObject, Sendable {
     let status: UpdaterStatus
 
     nonisolated init(status: UpdaterStatus) {
@@ -81,8 +83,11 @@ final class UpdaterDelegate: NSObject, SPUUpdaterDelegate, Sendable {
         }
     }
 
-    // MARK: SPUUpdaterDelegate
+}
 
+#if canImport(Sparkle)
+extension UpdaterDelegate: SPUUpdaterDelegate {
+    // MARK: SPUUpdaterDelegate
     nonisolated func updaterDidNotFindUpdate(_ updater: SPUUpdater) { markUpToDate() }
 
     nonisolated func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
@@ -113,12 +118,15 @@ final class UpdaterDelegate: NSObject, SPUUpdaterDelegate, Sendable {
         finishCheck(errorMessage: error?.localizedDescription)
     }
 }
+#endif
 
 @MainActor
 final class AppUpdater: NSObject {
     let status = UpdaterStatus()
     private let updaterDelegate: UpdaterDelegate
+#if canImport(Sparkle)
     private let controller: SPUStandardUpdaterController
+#endif
     private let disabled: Bool
 
     private static var defaultDisabled: Bool {
@@ -136,6 +144,7 @@ final class AppUpdater: NSObject {
         self.disabled = disabled
         let delegate = UpdaterDelegate(status: self.status)
         self.updaterDelegate = delegate
+#if canImport(Sparkle)
         self.controller = SPUStandardUpdaterController(
             startingUpdater: !disabled,
             updaterDelegate: delegate,
@@ -145,6 +154,9 @@ final class AppUpdater: NSObject {
         if disabled {
             self.controller.updater.automaticallyChecksForUpdates = false
         }
+#else
+        super.init()
+#endif
     }
 
     /// The button itself carries the state: "Checking for Updates…" while
@@ -168,12 +180,18 @@ final class AppUpdater: NSObject {
     var isBusy: Bool { status.isBusy }
 
     var canCheckForUpdates: Bool {
+#if canImport(Sparkle)
         !disabled && controller.updater.canCheckForUpdates && !isBusy
+#else
+        false
+#endif
     }
 
     func checkForUpdates() {
+#if canImport(Sparkle)
         guard !disabled, controller.updater.canCheckForUpdates, !isBusy else { return }
         status.set("Checking for Updates…", busy: true)
         controller.updater.checkForUpdates()
+#endif
     }
 }

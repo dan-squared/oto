@@ -47,15 +47,23 @@ final class SettingsUIState {
     // Mic devices (moved verbatim from DictationPane).
     var inputDevices: [AudioInputDevice] = []
     var defaultInputUID: String?
+    // Speech engine & Cohere Transcribe 2 Nano model lifecycle (hoisted so
+    // downloads and progress survive rail navigation and window close).
+    var selectedEngine: SpeechEngine = SpeechEngine.current()
+    var cohereLanguage: CohereLanguagePreference = CohereLanguagePreference.current()
+    var cohereModelState: CohereModelState = .notInstalled
+
     typealias PrepareHandler = @Sendable (@escaping @Sendable (Double?) -> Void) async -> PrepareOutcome
     typealias NetworkConditionProvider = @Sendable () async -> NetworkPathCondition
 
     private let preparer: SpeechAssetPreparer
     private let permissions: PermissionsManager
+    private let cohereModels: CohereModelManager?
     private let prepareHandler: PrepareHandler
     private let networkConditionProvider: NetworkConditionProvider
     private let stallHintDelayNanoseconds: UInt64
     private var speechRefreshTask: Task<Void, Never>?
+    private var cohereObserveTask: Task<Void, Never>?
     private var speechRefreshGeneration = 0
     private var prepareTask: Task<Void, Never>?
     private var prepareStallTask: Task<Void, Never>?
@@ -65,12 +73,14 @@ final class SettingsUIState {
     init(
         preparer: SpeechAssetPreparer,
         permissions: PermissionsManager,
+        cohereModels: CohereModelManager? = nil,
         prepareHandler: PrepareHandler? = nil,
         networkConditionProvider: NetworkConditionProvider? = nil,
         stallHintDelayNanoseconds: UInt64 = 15_000_000_000
     ) {
         self.preparer = preparer
         self.permissions = permissions
+        self.cohereModels = cohereModels
         self.prepareHandler = prepareHandler ?? { onProgress in
             await preparer.prepareDefaultWithOutcome(onProgress: onProgress)
         }
@@ -78,15 +88,60 @@ final class SettingsUIState {
             await preparer.currentNetworkCondition()
         }
         self.stallHintDelayNanoseconds = stallHintDelayNanoseconds
+        if let cohereModels {
+            self.cohereObserveTask = Task { [weak self] in
+                let stream = await cohereModels.stateUpdates()
+                for await newState in stream {
+                    guard !Task.isCancelled, let self else { break }
+                    self.cohereModelState = newState
+                }
+            }
+        }
     }
 
     /// Refreshes permissions, microphones, and speech readiness without
     /// resetting existing values to `nil` (so revisiting never flashes
     /// "Checking…" while reopened/activated windows stay live).
     func ensureLoaded() {
+        selectedEngine = SpeechEngine.current()
+        cohereLanguage = CohereLanguagePreference.current()
         refreshPermissions()
         refreshMicrophones()
         refreshSpeechInBackground()
+        refreshCohereModelState()
+    }
+
+    func setSpeechEngine(_ engine: SpeechEngine) {
+        selectedEngine = engine
+        SpeechEngine.set(engine)
+    }
+
+    func setCohereLanguage(_ preference: CohereLanguagePreference) {
+        cohereLanguage = preference
+        CohereLanguagePreference.set(preference)
+    }
+
+    func refreshCohereModelState() {
+        guard let cohereModels else { return }
+        Task {
+            let state = await cohereModels.refreshStateFromDisk()
+            self.cohereModelState = state
+        }
+    }
+
+    func startOrResumeCohereDownload() {
+        guard let cohereModels else { return }
+        Task { await cohereModels.startOrResumeDownload() }
+    }
+
+    func cancelCohereDownload() {
+        guard let cohereModels else { return }
+        Task { await cohereModels.cancelDownload() }
+    }
+
+    func deleteCohereModel() {
+        guard let cohereModels else { return }
+        Task { await cohereModels.deleteModel() }
     }
 
     func refreshSpeechInBackground() {
