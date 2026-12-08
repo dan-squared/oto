@@ -74,6 +74,7 @@ struct OtoApp: App {
     private let feedbackSounds: FeedbackSoundPlayer
     private let preparer = SpeechAssetPreparer()
     private let cohereModels = CohereModelManager()
+    private let cohereSpeech: CohereSpeechService?
     private let permissions = PermissionsManager()
     private let login: any LoginItemManaging = LiveLoginItemManager()
     // One instance shared by the coordinator pipeline and the menu Retry
@@ -144,6 +145,7 @@ struct OtoApp: App {
             let demo = DemoDriver.makeServices()
             audio = demo.audio
             speech = demo.speech
+            self.cohereSpeech = nil
         } else {
             audio = AppleAudioCapture(bufferHandler: { buffer in
                 relay.receive(buffer)
@@ -152,8 +154,15 @@ struct OtoApp: App {
             let appleSpeech = AppleSpeechService(relay: relay)
             let cohereSpeech = CohereSpeechService(relay: relay, modelManager: cohereModels)
             let models = cohereModels
-            Task { await models.setWillDeleteHandler { await cohereSpeech.unloadModels(reason: "model deleted") } }
+            Task {
+                await models.setWillDeleteHandler { await cohereSpeech.unloadModels(reason: "model deleted") }
+                await models.setOptimizeHandler { dir in await cohereSpeech.optimizeAndWarm(modelDir: dir) }
+                if SpeechEngine.current() == .cohereNano {
+                    await cohereSpeech.prewarmIfInstalled()
+                }
+            }
             speech = RoutingSpeechService(apple: appleSpeech, cohere: cohereSpeech)
+            self.cohereSpeech = cohereSpeech
         }
 #else
         audio = AppleAudioCapture(bufferHandler: { buffer in
@@ -163,8 +172,15 @@ struct OtoApp: App {
         let appleSpeech = AppleSpeechService(relay: relay)
         let cohereSpeech = CohereSpeechService(relay: relay, modelManager: cohereModels)
         let models = cohereModels
-        Task { await models.setWillDeleteHandler { await cohereSpeech.unloadModels(reason: "model deleted") } }
+        Task {
+            await models.setWillDeleteHandler { await cohereSpeech.unloadModels(reason: "model deleted") }
+            await models.setOptimizeHandler { dir in await cohereSpeech.optimizeAndWarm(modelDir: dir) }
+            if SpeechEngine.current() == .cohereNano {
+                await cohereSpeech.prewarmIfInstalled()
+            }
+        }
         speech = RoutingSpeechService(apple: appleSpeech, cohere: cohereSpeech)
+        self.cohereSpeech = cohereSpeech
 #endif
         // Insertion experiment (8b Slice 3): hidden A/B seam, read once
         // here. Defaults reproduce today's behavior exactly — the matrix
@@ -285,10 +301,21 @@ struct OtoApp: App {
         }
         // Hoisted UI state first: onboarding shares it (permissions/speech
         // render from one model, never duplicated per surface).
+        let cohereRef = self.cohereSpeech
         self.settingsUIState = SettingsUIState(
             preparer: preparer,
             permissions: permissions,
-            cohereModels: cohereModels
+            cohereModels: cohereModels,
+            onSpeechEngineChanged: { engine in
+                guard let cohereRef else { return }
+                Task {
+                    if engine == .cohereNano {
+                        await cohereRef.prewarmIfInstalled()
+                    } else {
+                        await cohereRef.unloadModels(reason: "switched to Apple Speech")
+                    }
+                }
+            }
         )
         let settingsRoot = SettingsRoot(
             dispatch: dispatch,

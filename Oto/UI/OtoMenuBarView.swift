@@ -37,6 +37,13 @@ struct OtoMenuBarView: View {
         )
     }
 
+    private var cohereLanguageSelection: Binding<CohereLanguagePreference> {
+        Binding(
+            get: { uiState.cohereLanguage },
+            set: { uiState.setCohereLanguage($0) }
+        )
+    }
+
     var body: some View {
         // Slice B undo: REMOVED (2026-10-06) — the OS owns undo; History's
         // Undo AI edit + Copy is the single raw-recovery path.
@@ -44,15 +51,30 @@ struct OtoMenuBarView: View {
             Text(lastError)
             Divider()
         }
-        let hasQuickActions = lastTranscript != nil
+        let showLanguageMenu = uiState.selectedEngine == .cohereNano
             || uiState.installedLocales.count >= 2
+        let hasQuickActions = lastTranscript != nil
+            || showLanguageMenu
             || !snippets.snippets.isEmpty
         if let lastTranscript {
             Button("Copy Last Dictation") {
                 ClipboardWrite.text(lastTranscript)
             }
         }
-        if uiState.installedLocales.count >= 2 {
+        if uiState.selectedEngine == .cohereNano {
+            Menu("Language") {
+                Picker("Language", selection: cohereLanguageSelection) {
+                    Text(CohereLanguagePreference.auto.displayName)
+                        .tag(CohereLanguagePreference.auto)
+                    Divider()
+                    ForEach(CohereLanguagePreference.allCases.filter { $0 != .auto }) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+        } else if uiState.installedLocales.count >= 2 {
             let nameSource = uiState.supportedLocales.isEmpty
                 ? uiState.installedLocales
                 : uiState.supportedLocales

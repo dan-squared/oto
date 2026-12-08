@@ -78,6 +78,9 @@ actor CohereModelManager {
     /// Optional callback invoked before deleting the installed model so an active
     /// `CohereSpeechService` releases its `MLModel` handles cleanly first.
     private var onWillDeleteModel: (@Sendable () async -> Void)?
+    /// Optional callback invoked right after atomic install to run a one-time
+    /// Core ML / ANE compilation pass so the user's very first dictation is instant.
+    private var onOptimizeModel: (@Sendable (URL) async -> Void)?
 
     init(
         modelsRoot: URL? = nil,
@@ -110,6 +113,10 @@ actor CohereModelManager {
         onWillDeleteModel = handler
     }
 
+    func setOptimizeHandler(_ handler: (@Sendable (URL) async -> Void)?) {
+        onOptimizeModel = handler
+    }
+
     nonisolated var finalModelDirectory: URL {
         modelsRoot.appendingPathComponent(CohereModelManifest.modelDirectoryName, isDirectory: true)
     }
@@ -119,6 +126,10 @@ actor CohereModelManager {
     }
 
     /// Synchronous disk readiness check (safe from any context; never touches network).
+    nonisolated func currentDiskState() -> CohereModelState {
+        Self.inspectDiskState(modelsRoot: modelsRoot, manifest: manifest)
+    }
+
     nonisolated func installedModelDirectoryIfReady() -> URL? {
         if case .installed = Self.inspectDiskState(modelsRoot: modelsRoot, manifest: manifest) {
             return finalModelDirectory
@@ -266,8 +277,12 @@ actor CohereModelManager {
         do {
             try verifyAndPromoteStaging()
             let installedBytes = Self.verifiedInstalledBytes(in: finalModelDirectory, manifest: manifest)
+            if let onOptimizeModel {
+                state = .optimizing
+                await onOptimizeModel(finalModelDirectory)
+            }
             state = .installed(diskBytes: installedBytes)
-            log.info("cohere model verified and installed (\(installedBytes, privacy: .public) bytes)")
+            log.info("cohere model verified, optimized, and installed (\(installedBytes, privacy: .public) bytes)")
         } catch {
             Self.removeDirectoryIfExists(stagingDirectory)
             state = .failed(reason: "Verification failed: \(error.localizedDescription)")

@@ -38,6 +38,7 @@ struct DictationPane: View {
     @AppStorage(SmartSpacing.defaultsKey) private var smartSpacingEnabled = true
 
     @State private var trialText = ""
+    @State private var confirmDeleteCohere = false
 
     init(dispatch: ShortcutDispatch, uiState: SettingsUIState) {
         self.dispatch = dispatch
@@ -88,19 +89,28 @@ struct DictationPane: View {
                             OtoProgressStatus(progress: uiState.prepareProgress) {
                                 uiState.cancelPrepare()
                             }
-                        } else if uiState.speechReady {
-                            OtoStatus(text: "Ready", tone: .ok)
-                        } else if uiState.speechReadiness == nil {
-                            OtoStatus(text: "Checking…", tone: .idle)
                         } else {
-                            // The state is the button: one control, no second
-                            // "Prepare" button under a "Not prepared" pill.
-                            OtoStatusAction(
-                                text: "Not prepared",
-                                tone: .warn,
-                                help: "Download the on-device speech model for this language"
-                            ) {
-                                Task { await uiState.runPrepare() }
+                            switch uiState.speechReadiness {
+                            case .ready:
+                                OtoStatus(text: "Ready", tone: .ok)
+                            case .microphoneDenied:
+                                OtoStatus(text: "Microphone needed", tone: .warn)
+                            case .unsupportedLocale:
+                                OtoStatus(text: "Unavailable", tone: .warn)
+                            case .assetsPreparing:
+                                OtoStatusAction(text: "Preparing…", tone: .idle, busy: true) {}
+                            case .assetsNotPrepared:
+                                // The state is the button: one control, no second
+                                // "Prepare" button under a "Not prepared" pill.
+                                OtoStatusAction(
+                                    text: "Not prepared",
+                                    tone: .warn,
+                                    help: "Download the on-device speech model for this language"
+                                ) {
+                                    Task { await uiState.runPrepare() }
+                                }
+                            case nil:
+                                OtoStatus(text: "Checking…", tone: .idle)
                             }
                         }
                     }
@@ -351,18 +361,29 @@ struct DictationPane: View {
                 HStack(spacing: 8) {
                     Text("Model")
                     Spacer(minLength: 8)
-                    Text("\(Self.formatBytes(done)) of \(Self.formatBytes(total)) · \(Int((uiState.cohereModelState.progressFraction * 100).rounded()))%")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                    if done == 0 {
+                        Text("Connecting…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("\(Self.formatBytes(done)) of \(Self.formatBytes(total)) · \(Int((uiState.cohereModelState.progressFraction * 100).rounded()))%")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                     Button("Cancel") {
                         uiState.cancelCohereDownload()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-                ProgressView(value: uiState.cohereModelState.progressFraction)
-                    .progressViewStyle(.linear)
+                if done == 0 {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView(value: uiState.cohereModelState.progressFraction)
+                        .progressViewStyle(.linear)
+                }
             }
 
         case .interrupted(let done, let total, _):
@@ -394,17 +415,30 @@ struct DictationPane: View {
                 OtoStatusAction(text: "Verifying…", tone: .idle, busy: true) {}
             }
 
+        case .optimizing:
+            LabeledContent("Model") {
+                OtoStatusAction(text: "Optimizing for Neural Engine…", tone: .idle, busy: true) {}
+            }
+
         case .installed(let diskBytes):
             LabeledContent("Model") {
                 HStack(spacing: 8) {
                     OtoStatus(text: "Ready · \(Self.formatBytes(diskBytes))", tone: .ok)
                     Button("Remove", role: .destructive) {
-                        uiState.deleteCohereModel()
+                        confirmDeleteCohere = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .help("Delete the downloaded Cohere model files from disk")
                 }
+            }
+            .alert("Remove Cohere Transcribe 2 Nano?", isPresented: $confirmDeleteCohere) {
+                Button("Cancel", role: .cancel) {}
+                Button("Remove", role: .destructive) {
+                    uiState.deleteCohereModel()
+                }
+            } message: {
+                Text("This removes the \(Self.formatBytes(diskBytes)) on-device model from your Mac. You can re-download it anytime.")
             }
 
         case .failed:
@@ -430,8 +464,10 @@ struct DictationPane: View {
             return "Downloading on-device Core ML weights. You can close Settings — progress continues in the background."
         case .verifying:
             return "Checking downloaded files before enabling offline transcription."
+        case .optimizing:
+            return "One-time Apple Neural Engine optimization (a few seconds) so your first dictation is instant."
         case .installed:
-            return "Runs locally on the Apple Neural Engine (0% GPU). Automatically unloads after 5 minutes idle and works with Auto Cleanup and Dictionary rules."
+            return "Runs locally on the Apple Neural Engine (0% GPU). Automatically unloads after 15 minutes idle and works with Dictionary, Snippets, and Auto Cleanup."
         case .notInstalled:
             return "On-device 14-language model for Apple Neural Engine (~530 MB). Downloads never start automatically on shortcut press."
         }

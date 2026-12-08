@@ -59,6 +59,7 @@ final class SettingsUIState {
     private let preparer: SpeechAssetPreparer
     private let permissions: PermissionsManager
     private let cohereModels: CohereModelManager?
+    private let onSpeechEngineChanged: (@Sendable (SpeechEngine) -> Void)?
     private let prepareHandler: PrepareHandler
     private let networkConditionProvider: NetworkConditionProvider
     private let stallHintDelayNanoseconds: UInt64
@@ -74,6 +75,7 @@ final class SettingsUIState {
         preparer: SpeechAssetPreparer,
         permissions: PermissionsManager,
         cohereModels: CohereModelManager? = nil,
+        onSpeechEngineChanged: (@Sendable (SpeechEngine) -> Void)? = nil,
         prepareHandler: PrepareHandler? = nil,
         networkConditionProvider: NetworkConditionProvider? = nil,
         stallHintDelayNanoseconds: UInt64 = 15_000_000_000
@@ -81,6 +83,10 @@ final class SettingsUIState {
         self.preparer = preparer
         self.permissions = permissions
         self.cohereModels = cohereModels
+        if let cohereModels {
+            self.cohereModelState = cohereModels.currentDiskState()
+        }
+        self.onSpeechEngineChanged = onSpeechEngineChanged
         self.prepareHandler = prepareHandler ?? { onProgress in
             await preparer.prepareDefaultWithOutcome(onProgress: onProgress)
         }
@@ -114,6 +120,7 @@ final class SettingsUIState {
     func setSpeechEngine(_ engine: SpeechEngine) {
         selectedEngine = engine
         SpeechEngine.set(engine)
+        onSpeechEngineChanged?(engine)
     }
 
     func setCohereLanguage(_ preference: CohereLanguagePreference) {

@@ -7,6 +7,24 @@
         <description>Beta updates for Oto.</description>
         <language>en</language>
         <item>
+            <title>1.1.1</title>
+            <pubDate>Tue, 08 Dec 2026 23:17:07 +0300</pubDate>
+            <link>https://oto.dani.et</link>
+            <sparkle:version>4</sparkle:version>
+            <sparkle:shortVersionString>1.1.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<h3>What's New in Oto 1.1.1</h3>
+<ul>
+  <li><strong>Cohere Transcribe 2 Nano (Apple Neural Engine):</strong> Optional 14-language on-device speech engine running on the Neural Engine (0% GPU usage, ~40–50 MB active memory, automatic 15-minute idle unload). Works seamlessly with Dictionary rules, Snippets, and Auto Cleanup.</li>
+  <li><strong>Instant First Dictation:</strong> One-time Neural Engine optimization now runs right after download, plus silent background pre-warming on launch and engine switch so your first dictation is immediate.</li>
+  <li><strong>Resumable Model Downloads &amp; Polish:</strong> Live connecting/progress states, byte-accurate resume across network interruptions, clean cancel with zero leftover files, and a confirmation alert before removing the model.</li>
+  <li><strong>Menu Bar &amp; Readiness Fixes:</strong> Fixed the Apple Speech "Not prepared" button showing when microphone permission was needed instead, eliminated initial Settings status flicker, and synced the Menu Bar Language menu with Cohere Nano's 14 languages.</li>
+  <li><strong>Clearer Update Permission Guidance:</strong> If macOS resets Accessibility trust after an update, the recovery catcher now displays a one-click <em>Re-enable Accessibility</em> button (toggle Oto off and back on in System Settings → Privacy &amp; Security → Accessibility).</li>
+</ul>
+]]></description>
+            <enclosure url="https://oto.dani.et/updates/Oto-1.1.1-4.zip" length="4178272" type="application/octet-stream" sparkle:edSignature="Jh7ZU20Ylyzg/JhZJetmHanBQYYrmKAUctPjzWXZPEhkI7F74nDK1aMtS8+Kw4CYsZb3yKEpIJi12YrBfcvaDw=="/>
+        </item>
+        <item>
             <title>1.1</title>
             <pubDate>Tue, 08 Dec 2026 22:47:27 +0300</pubDate>
             <link>https://oto.dani.et</link>

@@ -112,9 +112,10 @@ nonisolated final class CohereAudioCollector: Sendable {
 }
 
 actor CohereSpeechService: SpeechServing {
-    /// Release loaded CoreML models after 5 minutes without a dictation so
-    /// idle app memory returns to baseline.
-    static let idleUnloadInterval: Duration = .seconds(300)
+    /// Release loaded CoreML models after 15 minutes without a dictation so
+    /// consecutive dictations stay instant (~40–50 MB ANE RSS) while long-idle
+    /// app memory returns to baseline.
+    static let idleUnloadInterval: Duration = .seconds(900)
 
     private let relay: AudioBufferRelay
     private let modelManager: CohereModelManager
@@ -167,6 +168,10 @@ actor CohereSpeechService: SpeechServing {
         }
 
         guard let modelDir = modelManager.installedModelDirectoryIfReady() else {
+            let modelState = await modelManager.state
+            if modelState.isBusy {
+                throw SpeechReadiness.assetsPreparing
+            }
             throw SpeechReadiness.assetsNotPrepared
         }
 
@@ -238,6 +243,33 @@ actor CohereSpeechService: SpeechServing {
         log.info("cohere speech cancelled")
     }
 
+    /// One-time ANE compilation pass invoked right after model download so
+    /// macOS populates its persistent ANE cache before the user's first dictation.
+    /// Leaves the models warm for immediate first use, with the normal idle
+    /// unload timer active.
+    func optimizeAndWarm(modelDir: URL) async {
+        startMemoryPressureObserver()
+        cancelIdleUnload()
+        ensureLoading(from: modelDir)
+        do {
+            _ = try await resolveModels()
+            log.info("cohere ANE one-time optimization complete")
+        } catch {
+            log.notice("cohere ANE optimization skipped: \(error.localizedDescription, privacy: .public)")
+        }
+        scheduleIdleUnload()
+    }
+
+    /// Silent background pre-warm for app launch or switching to Cohere in Settings.
+    /// Never downloads, never blocks UI, and automatically unloads after idle timeout.
+    func prewarmIfInstalled() {
+        guard let modelDir = modelManager.installedModelDirectoryIfReady() else { return }
+        startMemoryPressureObserver()
+        cancelIdleUnload()
+        ensureLoading(from: modelDir, priority: .utility)
+        scheduleIdleUnload()
+    }
+
     func unloadModels(reason: String = "manual") {
         cancelIdleUnload()
         loadTask?.cancel()
@@ -251,7 +283,7 @@ actor CohereSpeechService: SpeechServing {
 
     // MARK: - Private
 
-    private func ensureLoading(from modelDir: URL) {
+    private func ensureLoading(from modelDir: URL, priority: TaskPriority = .userInitiated) {
         if loadedModels != nil, loadedDirectory == modelDir {
             return
         }
@@ -262,7 +294,7 @@ actor CohereSpeechService: SpeechServing {
         loadedDirectory = modelDir
         loadTask?.cancel()
 
-        loadTask = Task(priority: .userInitiated) {
+        loadTask = Task(priority: priority) {
             try await CoherePipeline.loadModels(
                 encoderDir: modelDir,
                 decoderDir: modelDir,
@@ -290,6 +322,10 @@ actor CohereSpeechService: SpeechServing {
             }
         }
         guard let modelDir = modelManager.installedModelDirectoryIfReady() else {
+            let modelState = await modelManager.state
+            if modelState.isBusy {
+                throw SpeechReadiness.assetsPreparing
+            }
             throw SpeechReadiness.assetsNotPrepared
         }
         ensureLoading(from: modelDir)

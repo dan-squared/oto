@@ -123,6 +123,7 @@ nonisolated enum CohereModelState: Equatable, Sendable {
     case downloading(downloadedBytes: Int64, totalBytes: Int64)
     case interrupted(downloadedBytes: Int64, totalBytes: Int64, reason: String)
     case verifying
+    case optimizing
     case installed(diskBytes: Int64)
     case failed(reason: String)
 
@@ -138,7 +139,7 @@ nonisolated enum CohereModelState: Equatable, Sendable {
 
     var isBusy: Bool {
         switch self {
-        case .downloading, .verifying: return true
+        case .downloading, .verifying, .optimizing: return true
         default: return false
         }
     }
@@ -148,7 +149,7 @@ nonisolated enum CohereModelState: Equatable, Sendable {
         case .downloading(let done, let total), .interrupted(let done, let total, _):
             guard total > 0 else { return 0 }
             return min(max(Double(done) / Double(total), 0), 1)
-        case .verifying, .installed:
+        case .verifying, .optimizing, .installed:
             return 1
         case .notInstalled, .failed:
             return 0

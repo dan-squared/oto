@@ -644,6 +644,13 @@ final class FlowBarController {
             }
             overLimitText = nil
             overLimitUntil = nil
+            let needsAccessibility: Bool = {
+                guard case .failed(_, .insertionFailed(let detail)) = state else { return false }
+                let lower = detail.lowercased()
+                return lower.contains("accessibility")
+                    || lower.contains("posting")
+                    || lower.contains("input monitoring")
+            }()
             // v6 morph: grow out of the live pill frame at its own slot
             // (top grows down, bottom grows up — zero travel). Pill hidden
             // or Reduce Motion → today's centered fade, byte-identical.
@@ -652,10 +659,15 @@ final class FlowBarController {
                     pillFrame: pillFrame, text: text,
                     displayID: Self.targetScreen(of: state),
                     position: FlowBarPosition.current(),
-                    reduceMotion: model.motionFrozen
+                    reduceMotion: model.motionFrozen,
+                    needsAccessibility: needsAccessibility
                 )
             } else {
-                modal.show(text: text, displayID: Self.targetScreen(of: state))
+                modal.show(
+                    text: text,
+                    displayID: Self.targetScreen(of: state),
+                    needsAccessibility: needsAccessibility
+                )
             }
         case .autoCopy(_, let text):
             // Silent auto-copy: the catcher-off toggle promises the

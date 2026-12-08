@@ -129,6 +129,9 @@ final class NoTargetModalController {
     /// fixed frame compresses text into default truncation — the dots bug
     /// class). Starts at the minimum.
     private(set) var cardHeight: CGFloat = height
+    /// True when the catcher appeared because macOS Accessibility/Input
+    /// Monitoring trust was missing or reset (e.g. after an ad-hoc update).
+    private(set) var needsAccessibility = false
     /// Build-identity + geometry trail: every catcher appearance logs
     /// words, size, and mode, so a screenshot without a matching line is
     /// stale by construction (never chase ghosts again).
@@ -213,8 +216,10 @@ final class NoTargetModalController {
     func show(
         text: String,
         displayID: CGDirectDisplayID?,
-        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+        needsAccessibility: Bool = false
     ) {
+        self.needsAccessibility = needsAccessibility
         store(text)
         copied = false
         // Invalidate any pending auto-close or morph tasks.
@@ -289,8 +294,10 @@ final class NoTargetModalController {
         text: String,
         displayID: CGDirectDisplayID?,
         position: FlowBarPosition = FlowBarPosition.current(),
-        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+        needsAccessibility: Bool = false
     ) {
+        self.needsAccessibility = needsAccessibility
         store(text)
         copied = false
         // Invalidate any pending auto-close or morph tasks.
@@ -514,6 +521,19 @@ struct NoTargetModalView: View {
                     .scrollBounceBehavior(.basedOnSize)
                     Spacer(minLength: 0)
                     HStack(alignment: .center, spacing: 10) {
+                        if controller.needsAccessibility {
+                            Button {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            } label: {
+                                Label("Re-enable Accessibility", systemImage: "hand.raised")
+                                    .font(.callout)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("After updating Oto, toggle Oto off and back on in Accessibility settings to restore direct pasting")
+                        }
                         Spacer()
                         OtoPill("Cancel", filled: false, large: true) {
                             controller.hide()
