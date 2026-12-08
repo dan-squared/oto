@@ -16,15 +16,37 @@ import SwiftUI
 /// One exception: a failed last session is a durable, readable status. The
 /// pill notice fades after a few seconds; the menu keeps the failure text
 /// and one row to act on it until the next session starts.
+/// Live menu-bar status hoisted out of `.menuBarExtraStyle(.menu)` so
+/// `"Copy Last Dictation"` and the persistent failure row stay current even
+/// while the NSMenu is closed (`.task` on menu items is torn down on close).
+@Observable @MainActor
+final class MenuBarStatus {
+    var lastError: String?
+    var lastTranscript: String?
+    private var observeTask: Task<Void, Never>?
+
+    func startObserving(coordinator: DictationCoordinator) {
+        observeTask?.cancel()
+        observeTask = Task { [weak self] in
+            guard let self else { return }
+            self.lastError = await coordinator.menuErrorSummary()
+            self.lastTranscript = await coordinator.lastTranscriptText()
+            let stream = await coordinator.stateChanges()
+            for await _ in stream {
+                guard !Task.isCancelled else { break }
+                self.lastError = await coordinator.menuErrorSummary()
+                self.lastTranscript = await coordinator.lastTranscriptText()
+            }
+        }
+    }
+}
+
 struct OtoMenuBarView: View {
-    let coordinator: DictationCoordinator
+    let menuStatus: MenuBarStatus
     let settings: OtoSettingsWindowController
     let updater: AppUpdater
     let snippets: SnippetStore
     let uiState: SettingsUIState
-
-    @State private var lastError: String?
-    @State private var lastTranscript: String?
 
     private static let maxMenuSnippets = 25
 
@@ -47,16 +69,16 @@ struct OtoMenuBarView: View {
     var body: some View {
         // Slice B undo: REMOVED (2026-10-06) — the OS owns undo; History's
         // Undo AI edit + Copy is the single raw-recovery path.
-        if let lastError {
+        if let lastError = menuStatus.lastError {
             Text(lastError)
             Divider()
         }
         let showLanguageMenu = uiState.selectedEngine == .cohereNano
             || uiState.installedLocales.count >= 2
-        let hasQuickActions = lastTranscript != nil
+        let hasQuickActions = menuStatus.lastTranscript != nil
             || showLanguageMenu
             || !snippets.snippets.isEmpty
-        if let lastTranscript {
+        if let lastTranscript = menuStatus.lastTranscript {
             Button("Copy Last Dictation") {
                 ClipboardWrite.text(lastTranscript)
             }
@@ -127,19 +149,5 @@ struct OtoMenuBarView: View {
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q", modifiers: .command)
-        .task {
-            await refreshStatus()
-            let stream = await coordinator.stateChanges()
-            for await _ in stream {
-                guard !Task.isCancelled else { break }
-                await refreshStatus()
-            }
-        }
-    }
-
-    @MainActor
-    private func refreshStatus() async {
-        lastError = await coordinator.menuErrorSummary()
-        lastTranscript = await coordinator.lastTranscriptText()
     }
 }

@@ -55,17 +55,34 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     func showIfNeeded() {
         guard NSClassFromString("XCTestCase") == nil else { return }
         guard OnboardingStore.shouldShow() else { return }
-        // Returning users who already have local Oto data (history, rules,
-        // snippets, or downloaded models) shouldn't be ambushed by onboarding
-        // after an update even if defaults were cleared or previously closed.
+        // Returning users who already have local Oto data, prior app defaults,
+        // or both permissions already granted shouldn't be ambushed by
+        // onboarding after an update even if onboardingVersion was never saved.
         if Self.hasExistingUserData() {
             OnboardingStore.markSeen()
+            OnboardingStore.clearProgress()
             return
         }
         self.show(activating: true)
     }
 
-    private static func hasExistingUserData() -> Bool {
+    private static func hasExistingUserData(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.bool(forKey: "SUHasLaunchedBefore") {
+            return true
+        }
+        let ignoredKeys: Set<String> = [
+            OnboardingStore.key,
+            OnboardingStore.stepKey,
+        ]
+        if let bundleID = Bundle.main.bundleIdentifier,
+           let domain = defaults.persistentDomain(forName: bundleID),
+           domain.keys.contains(where: { $0.hasPrefix("app.Oto.") && !ignoredKeys.contains($0) })
+        {
+            return true
+        }
+        if AXIsProcessTrusted(), PermissionsManager().microphoneStatus() == .granted {
+            return true
+        }
         guard let dir = try? LocalPersistence.defaultDirectory() else { return false }
         let fm = FileManager.default
         let markers = [

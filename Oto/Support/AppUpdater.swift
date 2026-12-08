@@ -28,6 +28,9 @@ final class UpdaterStatus {
 
     private(set) var text = idleText
     private(set) var isBusy = false
+    /// Mirrored from `SPUUpdater.canCheckForUpdates` via KVO so SwiftUI
+    /// buttons reactively enable/disable as Sparkle transitions states.
+    var canCheck = false
     /// A finished result is shown briefly in the button itself, then the
     /// button returns to its action label. No second row anywhere.
     private(set) var showingResult = false
@@ -107,7 +110,22 @@ extension UpdaterDelegate: SPUUpdaterDelegate {
     }
 
     nonisolated func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
+        let nsError = error as NSError
+        // Sparkle 2 invokes didAbortWithError with SUNoUpdateError (1001)
+        // immediately after updaterDidNotFindUpdate, and with
+        // SUInstallationCanceledError (4007) when the user dismisses/cancels.
+        // Never overwrite "Up to date" or a user cancel with a failure banner.
+        if nsError.domain == SUSparkleErrorDomain,
+           nsError.code == Int(SUError.noUpdateError.rawValue)
+           || nsError.code == Int(SUError.installationCanceledError.rawValue)
+        {
+            return
+        }
         markCheckFailed(error.localizedDescription)
+    }
+
+    nonisolated func updater(_ updater: SPUUpdater, userDidCancelDownload item: SUAppcastItem) {
+        report(UpdaterStatus.idleText, busy: false)
     }
 
     nonisolated func updater(
@@ -126,6 +144,7 @@ final class AppUpdater: NSObject {
     private let updaterDelegate: UpdaterDelegate
 #if canImport(Sparkle)
     private let controller: SPUStandardUpdaterController
+    private var canCheckObservation: NSKeyValueObservation?
 #endif
     private let disabled: Bool
 
@@ -153,6 +172,18 @@ final class AppUpdater: NSObject {
         super.init()
         if disabled {
             self.controller.updater.automaticallyChecksForUpdates = false
+            self.status.canCheck = false
+        } else {
+            let statusRef = self.status
+            self.canCheckObservation = self.controller.updater.observe(
+                \.canCheckForUpdates,
+                options: [.initial, .new]
+            ) { updater, _ in
+                let value = updater.canCheckForUpdates
+                Task { @MainActor in
+                    statusRef.canCheck = value
+                }
+            }
         }
 #else
         super.init()
@@ -181,7 +212,7 @@ final class AppUpdater: NSObject {
 
     var canCheckForUpdates: Bool {
 #if canImport(Sparkle)
-        !disabled && controller.updater.canCheckForUpdates && !isBusy
+        !disabled && status.canCheck && !isBusy
 #else
         false
 #endif

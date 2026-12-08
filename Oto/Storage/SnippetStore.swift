@@ -202,6 +202,8 @@ final class SnippetStore {
     private func waitForLoadIfNeeded() async {
         if let loadTask {
             await loadTask.value
+        } else if !hasLoaded {
+            await load()
         }
     }
 

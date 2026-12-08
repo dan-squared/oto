@@ -337,6 +337,22 @@ actor CohereModelManager {
             existingPartBytes = 0
         }
 
+        let baseOtherBytes = Self.stagedBytes(in: stagingDirectory, manifest: manifest, excluding: file.relativePath)
+
+        // If a prior crash left a 100%-complete `.part` file on disk, promote
+        // it directly instead of requesting `Range: bytes=<size>-` (HTTP 416).
+        if existingPartBytes == file.expectedBytes, file.expectedBytes > 0 {
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            try fm.moveItem(at: partURL, to: destURL)
+            state = .downloading(
+                downloadedBytes: min(baseOtherBytes + existingPartBytes, totalBytes),
+                totalBytes: totalBytes
+            )
+            return
+        }
+
         let remoteURL = baseURL.appendingPathComponent(file.relativePath)
         var request = URLRequest(url: remoteURL)
         request.httpMethod = "GET"
@@ -344,7 +360,6 @@ actor CohereModelManager {
             request.setValue("bytes=\(existingPartBytes)-", forHTTPHeaderField: "Range")
         }
 
-        let baseOtherBytes = Self.stagedBytes(in: stagingDirectory, manifest: manifest, excluding: file.relativePath)
         let writtenThisFile = try await ResumableFileStream.download(
             request: request,
             to: partURL,
@@ -566,20 +581,20 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
     private func run(request: URLRequest, configuration: URLSessionConfiguration) async throws -> Int64 {
         try await withCheckedThrowingContinuation { cont in
             lock.lock()
+            let alreadyCancelled = self.finished
+            if alreadyCancelled {
+                lock.unlock()
+                cont.resume(throwing: CancellationError())
+                return
+            }
             self.continuation = cont
             let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
             self.session = session
             let task = session.dataTask(with: request)
             self.activeTask = task
-            let alreadyCancelled = self.finished
             lock.unlock()
 
-            if alreadyCancelled {
-                task.cancel()
-                session.invalidateAndCancel()
-            } else {
-                task.resume()
-            }
+            task.resume()
         }
     }
 
@@ -648,6 +663,14 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
             return
         }
 
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        lock.unlock()
+
         do {
             let fm = FileManager.default
             if !appendMode {
@@ -667,6 +690,12 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
                 try handle.seekToEnd()
             }
             lock.lock()
+            if finished {
+                lock.unlock()
+                try? handle.close()
+                completionHandler(.cancel)
+                return
+            }
             fileHandle = handle
             lock.unlock()
             completionHandler(.allow)
@@ -677,24 +706,34 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var shouldEmit = false
+        var bytesSnapshot: Int64 = 0
+        var writeError: Error?
+
         lock.lock()
         guard !finished, let handle = fileHandle else {
             lock.unlock()
             return
         }
-        lock.unlock()
-
         do {
             try handle.write(contentsOf: data)
             totalWritten += Int64(data.count)
             let now = ContinuousClock.now
             if lastEmit.duration(to: now) >= .milliseconds(120) {
                 lastEmit = now
-                onProgress(totalWritten)
+                shouldEmit = true
+                bytesSnapshot = totalWritten
             }
         } catch {
+            writeError = error
+        }
+        lock.unlock()
+
+        if let writeError {
             dataTask.cancel()
-            complete(with: .failure(CohereDownloadError.fatal("Disk write failed: \(error.localizedDescription)")))
+            complete(with: .failure(CohereDownloadError.fatal("Disk write failed: \(writeError.localizedDescription)")))
+        } else if shouldEmit {
+            onProgress(bytesSnapshot)
         }
     }
 

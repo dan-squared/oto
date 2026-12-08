@@ -306,11 +306,11 @@ final class NoTargetModalController {
         cancelPendingTasks()
         prewarm()
         guard let (screen, _) = FlowBarPanel.resolveScreen(displayID: displayID) else {
-            show(text: text, displayID: displayID, reduceMotion: reduceMotion)
+            show(text: text, displayID: displayID, reduceMotion: reduceMotion, needsAccessibility: needsAccessibility)
             return
         }
         guard let panel, let surface else {
-            show(text: text, displayID: displayID, reduceMotion: reduceMotion)
+            show(text: text, displayID: displayID, reduceMotion: reduceMotion, needsAccessibility: needsAccessibility)
             return
         }
         let height = cardHeight(for: self.text, visible: screen.visibleFrame)

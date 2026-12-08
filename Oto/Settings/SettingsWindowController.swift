@@ -33,20 +33,39 @@ final class OtoSettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makeWindow() {
-        let host = NSHostingController(rootView: rootView)
-
+        let contentSize = NSSize(width: SettingsRoot.width, height: SettingsRoot.height)
         let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: NSSize(width: SettingsRoot.width, height: SettingsRoot.height)),
+            contentRect: NSRect(origin: .zero, size: contentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        window.contentViewController = host
+
+        // Full-window translucent vibrancy owned by AppKit (Radian-style):
+        // hosting NSVisualEffectView as the window's contentView and placing
+        // NSHostingView inside it with `safeAreaRegions = []` + autoresizing
+        // eliminates NSHostingView's `invalidateSafeAreaInsets()` constraint
+        // feedback loop when switching Settings panes.
+        let visualEffect = NSVisualEffectView(frame: NSRect(origin: .zero, size: contentSize))
+        visualEffect.material = .hudWindow
+        visualEffect.blendingMode = .behindWindow
+        visualEffect.state = .active
+        visualEffect.isEmphasized = false
+        visualEffect.autoresizingMask = [.width, .height]
+
+        let hostView = NSHostingView(rootView: rootView)
+        hostView.sizingOptions = []
+        hostView.safeAreaRegions = []
+        hostView.frame = visualEffect.bounds
+        hostView.autoresizingMask = [.width, .height]
+        visualEffect.addSubview(hostView)
+
+        window.contentView = visualEffect
         window.title = SettingsWindowLocator.windowTitle
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
-        window.toolbarStyle = .unified
+        window.isMovableByWindowBackground = true
         // Settings is a fixed-shape utility window: full screen would stretch
         // a two-column form across the display, and the green button would
         // promise a mode this window can't honour. Refuse the capability and
@@ -54,8 +73,6 @@ final class OtoSettingsWindowController: NSObject, NSWindowDelegate {
         window.collectionBehavior.remove(.fullScreenPrimary)
         window.collectionBehavior.insert(.fullScreenNone)
         window.standardWindowButton(.zoomButton)?.isEnabled = false
-        // The sidebar's glass samples behind the window; an opaque window
-        // (AppKit's default) would give it nothing but its own backing.
         window.isOpaque = false
         window.backgroundColor = .clear
         window.contentMinSize = NSSize(width: SettingsRoot.minimumWidth, height: SettingsRoot.minimumHeight)
@@ -63,12 +80,7 @@ final class OtoSettingsWindowController: NSObject, NSWindowDelegate {
         window.maxSize = NSSize(width: SettingsRoot.maximumWidth, height: .greatestFiniteMagnitude)
         window.isReleasedWhenClosed = false
         window.delegate = self
-        // The host installs SwiftUI's own toolbar (back/forward). Assigning a
-        // replacement NSToolbar here would drop those items. Reapply the
-        // measured content size last, then restore any saved frame so closing
-        // and reopening preserves the user's window position and height.
-        window.setContentSize(NSSize(width: SettingsRoot.width, height: SettingsRoot.height))
-        window.contentView?.layoutSubtreeIfNeeded()
+        window.setContentSize(contentSize)
         window.setFrameAutosaveName(Self.frameAutosaveName)
         if let lastFrame {
             window.setFrame(lastFrame, display: false)

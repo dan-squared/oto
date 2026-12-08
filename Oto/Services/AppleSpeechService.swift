@@ -146,6 +146,7 @@ actor AppleSpeechService: SpeechServing {
     private var resultTask: Task<Void, Never>?
     private var finalizedText = ""
     private var contextualTerms: [String] = []
+    private var sessionGeneration: UInt64 = 0
 
     init(
         relay: AudioBufferRelay,
@@ -168,6 +169,7 @@ actor AppleSpeechService: SpeechServing {
         if analyzer != nil || transcriber != nil || resultTask != nil {
             await cancel()
         }
+        sessionGeneration &+= 1
 
         var prepared = false
         defer {
@@ -302,6 +304,7 @@ actor AppleSpeechService: SpeechServing {
     /// drain all final results → release. Then the drop counter decides: past
     /// threshold the transcript is untrustworthy and this throws instead.
     func finish() async throws -> String {
+        let gen = sessionGeneration
         feedBox.finishInput()
         let task = resultTask
         let tFinal = PerfTrace.begin(.finalizeAwait)
@@ -318,6 +321,11 @@ actor AppleSpeechService: SpeechServing {
             log.error("finalize failed, keeping collected finals")
             task?.cancel()
             await task?.value
+        }
+        // If cancel() or a newer prepare() superseded this session while
+        // finalization was awaiting, do not clobber the newer session's state.
+        guard sessionGeneration == gen else {
+            throw CancellationError()
         }
         resultTask = nil
 
@@ -343,6 +351,7 @@ actor AppleSpeechService: SpeechServing {
     /// Never runs concurrently with finalization (coordinator guarantees
     /// finish/cancel mutual exclusion).
     func cancel() async {
+        sessionGeneration &+= 1
         feedBox.finishInput()
         await analyzer?.cancelAndFinishNow()
         let task = resultTask

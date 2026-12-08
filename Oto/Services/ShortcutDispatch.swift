@@ -548,6 +548,13 @@ final class ShortcutDispatch {
             return
         }
         if slot == .hold, isFnHold {
+            if case .keyDown = event {
+                fnKeyPhysicallyDown = true
+            } else if case .keyUp = event {
+                fnKeyPhysicallyDown = false
+            } else if case .monitorLost = event {
+                fnKeyPhysicallyDown = false
+            }
             // While within the post-stop cooldown after clicking `fn` to close
             // hands-free mode, swallow any trailing `.keyUp` or macOS Globe
             // echo `.flagsChanged` pulse so it can never re-arm `holdTap` or
@@ -661,10 +668,15 @@ final class ShortcutDispatch {
     /// single click of the hold key (`fn` or Right Option) immediately stops
     /// hands-free on `.keyDown` instead of requiring a hold+release.
     private var isHandsFreeSessionActive = false
+    /// Tracks physical `fn` press state across the post-stop cooldown so a
+    /// stale `isHandsFreeSessionActive` fallback never starts a stranded hold
+    /// session after `.keyUp` was already swallowed.
+    private var fnKeyPhysicallyDown = false
 
     /// Stops an active hands-free session immediately when the user clicks
     /// the hold key once. If the previous hands-free session had already
-    /// ended on its own (e.g. error/timeout), falls back to starting hold.
+    /// ended on its own (e.g. error/timeout), falls back to starting hold
+    /// ONLY if `fn` is still physically held down.
     private func stopActiveHandsFreeSessionOnClick() {
         isHandsFreeSessionActive = false
         enqueueCoordinatorAction { dispatch in
@@ -676,6 +688,7 @@ final class ShortcutDispatch {
             default:
                 if state.isTerminal {
                     dispatch.fnHandsFreeStoppedAt = nil
+                    guard dispatch.fnKeyPhysicallyDown else { return }
                     dispatch.holdTransition.isDown = true
                     dispatch.sounds?.play(.listening)
                     if let id = await dispatch.coordinator.beginHold() {
@@ -735,8 +748,18 @@ final class ShortcutDispatch {
 
     private func route(_ action: ShortcutTransition, mode: InteractionMode) {
         switch action {
-        case .ignore, .reset:
+        case .ignore:
             break
+        case .reset:
+            // A CGEventTap timeout/loss mid-hold clears local key-down state;
+            // finish any active hold-to-talk session so the mic is never
+            // stranded open when the key release is missed.
+            if mode == .holdToTalk, !isHandsFreeSessionActive, let id = activeSessionID {
+                activeSessionID = nil
+                enqueueCoordinatorAction { dispatch in
+                    await dispatch.coordinator.finish(id)
+                }
+            }
         case .cancel:
             isHandsFreeSessionActive = false
             cancelActiveSession()

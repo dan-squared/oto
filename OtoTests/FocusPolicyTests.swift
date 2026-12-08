@@ -77,19 +77,27 @@ struct FocusPolicyTests {
     }
 
     @Test func caretlessContainerDivertsOnlyWithoutACaretOrEditableSignal() {
-        // Window-furniture AND structural/web containers with neither a live
-        // caret nor an editable signal divert to `.noField` so the catcher
-        // fires on empty webpages, Finder lists, sidebars, and app backgrounds.
+        // Window-furniture & list containers with neither a live caret nor an
+        // editable signal divert to `.noField` so the catcher fires on Finder
+        // lists, sidebars, and app backgrounds.
         for role in [
             "AXWindow", "AXSheet", "AXDrawer", "AXScrollArea",
             "AXSplitGroup", "AXToolbar", "AXTabGroup",
-            "AXGroup", "AXLayoutArea", "AXWebArea", "AXRootWebArea",
-            "AXBrowser", "AXTable", "AXOutline", "AXList", "AXRow", "AXCell",
+            "AXOutline", "AXList",
         ] {
             #expect(EditableFocus.classify(role: role, publishesCaret: false, hasEditableSignal: false) == .noField)
             // Same role with a live caret stays ambiguous so custom editors proceed.
             #expect(EditableFocus.classify(role: role, publishesCaret: true, hasEditableSignal: false) == .unknown)
             // Same role with positive editability signal is editable.
+            #expect(EditableFocus.classify(role: role, publishesCaret: false, hasEditableSignal: true) == .editable)
+        }
+        // Web/document/canvas containers stay `.unknown` (fail-open) so
+        // browsers, Electron composers, spreadsheets, and custom editors paste.
+        for role in [
+            "AXGroup", "AXLayoutArea", "AXWebArea", "AXRootWebArea",
+            "AXBrowser", "AXTable", "AXRow", "AXCell",
+        ] {
+            #expect(EditableFocus.classify(role: role, publishesCaret: false, hasEditableSignal: false) == .unknown)
             #expect(EditableFocus.classify(role: role, publishesCaret: false, hasEditableSignal: true) == .editable)
         }
         // A text role wins over caret silence: the role is the stronger fact.

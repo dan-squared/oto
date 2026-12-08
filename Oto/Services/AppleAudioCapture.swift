@@ -69,6 +69,7 @@ actor AppleAudioCapture: AudioCaptureServing {
     /// sample seen since `start`. Guarded by `Synchronization.Mutex` so the
     /// realtime tap thread never touches actor state.
     private let sessionPeak = Mutex<Float>(0)
+    private var rebuildFailureCount = 0
 
     init(
         bufferHandler: (@Sendable (AVAudioPCMBuffer) -> Void)? = nil,
@@ -80,6 +81,7 @@ actor AppleAudioCapture: AudioCaptureServing {
 
     func start() async throws {
         lastRebuild = nil
+        rebuildFailureCount = 0
         resetSessionPeak()
         try restart()
         isRunning = true
@@ -345,11 +347,27 @@ actor AppleAudioCapture: AudioCaptureServing {
 
         do {
             try restart()
+            rebuildFailureCount = 0
             let format = engine.inputNode.outputFormat(forBus: 0)
             log.info("audio rebuilt after device change rate=\(Int(format.sampleRate), privacy: .public) ch=\(format.channelCount, privacy: .public)")
         } catch {
-            // The new device won't start: tear down and drop the engine so the
-            // HAL input unit is released cleanly.
+            rebuildFailureCount += 1
+            if rebuildFailureCount == 1 {
+                // Transient device-switch error (e.g. Bluetooth SCO bring-up
+                // reporting 0 Hz): keep the observer alive and retry once after
+                // the quiet window instead of abandoning the session.
+                log.info("audio rebuild transient failure; scheduling retry after quiet window")
+                let quiet = debounce.quietNanoseconds
+                pendingRebuild?.cancel()
+                pendingRebuild = Task { [weak self] in
+                    try? await Task.sleep(for: .nanoseconds(Int64(quiet)))
+                    guard !Task.isCancelled else { return }
+                    await self?.rebuildForDeviceChange()
+                }
+                return
+            }
+            // The new device won't start after retry: tear down and drop the
+            // engine so the HAL input unit is released cleanly.
             log.error("audio engine could not restart after device change")
             removeConfigObserver()
             engine.inputNode.removeTap(onBus: 0)

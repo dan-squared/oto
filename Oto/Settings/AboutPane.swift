@@ -15,48 +15,90 @@ struct AboutPane: View {
 
     var body: some View {
         OtoPaneForm {
-            Section {
-                VStack(spacing: 4) {
-                    Image(nsImage: NSApplication.shared.applicationIconImage)
-                        .resizable()
-                        .frame(width: 72, height: 72)
-                        .padding(.bottom, 4)
-                    Text("Oto")
-                        .font(.system(size: 20, weight: .semibold))
-                    Text(Self.versionLine)
-                        .foregroundStyle(.secondary)
-                    Text("Press a shortcut, speak, release. The text lands where you were working.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 6)
-                    Text("© 2026 Daniel Girma. All rights reserved.")
-                        .font(.callout)
-                        .foregroundStyle(.tertiary)
-                }
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .accessibilityElement(children: .combine)
+            // Radian-style borderless hero directly on the canvas.
+            VStack(spacing: 4) {
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable()
+                    .frame(width: 72, height: 72)
+                    .shadow(color: .black.opacity(0.22), radius: 8, y: 4)
+                    .padding(.bottom, 6)
+                Text("Oto")
+                    .font(.system(size: 20, weight: .semibold, design: .rounded))
+                Text("Press a shortcut, speak, release. The text lands where you were working.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
             }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets())
+            .accessibilityElement(children: .combine)
 
-            Section("Details") {
+            Section {
                 LabeledContent("Version", value: Self.versionLine)
                 LabeledContent("Bundle identifier", value: Bundle.main.bundleIdentifier ?? "—")
-                Button(updater.buttonTitle) {
-                    updater.checkForUpdates()
+            }
+
+            Section {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(red: 0.14, green: 0.49, blue: 0.92))
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(width: 22, height: 22)
+                    .accessibilityHidden(true)
+
+                    Text("Updates")
+                    Spacer()
+                    Button(updater.buttonTitle) {
+                        updater.checkForUpdates()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(!updater.canCheckForUpdates)
                 }
-                .disabled(!updater.canCheckForUpdates)
             }
 
             Section("Support") {
                 if let source = Self.sourceURL {
-                    Link("Source & Releases", destination: source)
+                    Link(destination: source) {
+                        HStack {
+                            Text("Source & Releases")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
                 }
                 if let report = Self.reportURL {
-                    Link("Report a Problem", destination: report)
+                    Link(destination: report) {
+                        HStack {
+                            Text("Report a Problem")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
                 }
                 OtoPanelNote("Crashes write a small local report in Application Support/Oto/Crashes. Nothing is uploaded unless you attach it yourself.")
             }
+
+            Text("© 2026 Daniel Girma. All rights reserved.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, 2)
+                .listRowBackground(Color.clear)
         }
     }
 

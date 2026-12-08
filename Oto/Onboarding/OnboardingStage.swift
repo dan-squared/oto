@@ -170,8 +170,10 @@ final class OnboardingStage {
 
     /// The resume point follows every move that a re-show could land on.
     /// Welcome is written too: closing on the intro and reopening there is
-    /// the same fact as never having started.
+    /// the same fact as never having started. `.handoff` is transient finish
+    /// state and must never overwrite cleared progress.
     private func persist() {
+        guard self.step != .handoff else { return }
         OnboardingStore.saveProgress(step: self.step.rawValue, defaults: self.defaults)
     }
 }

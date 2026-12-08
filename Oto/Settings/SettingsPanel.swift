@@ -38,17 +38,13 @@ struct OtoPaneForm<Content: View>: View {
     var body: some View {
         Form { content() }
             .formStyle(.grouped)
-            // The titlebar's back/forward pill and the pane's switch sit 8 pt
-            // from the detail column's edge; the grouped Form's default 20 pt
-            // margin left the cards hanging 12 pt inside them (reported
-            // 2026-10-29). Matching the toolbar's inset lines the top controls
-            // up with the card edges on both sides.
-            .contentMargins(.horizontal, 8, for: .scrollContent)
-            // The pane is a canvas, not the system window: hiding the scroll
-            // background lets Settings' deeper ground through around the
-            // cards instead of repainting the stock grouped grey.
+            .contentMargins(.horizontal, 14, for: .scrollContent)
+            .contentMargins(.top, 2, for: .scrollContent)
+            .contentMargins(.bottom, 16, for: .scrollContent)
+            // Keep the scroll view transparent so the unified full-window
+            // translucent vibrancy shows cleanly behind every grouped card.
             .scrollContentBackground(.hidden)
-            .background(OtoPalette.settingsGround)
+            .background(Color.clear)
     }
 }
 
@@ -66,6 +62,6 @@ struct OtoPaneCanvas<Content: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, 28)
         .padding(.vertical, 16)
-        .background(OtoPalette.settingsGround)
+        .background(Color.clear)
     }
 }

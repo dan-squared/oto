@@ -90,7 +90,27 @@ enum AccessibilityPrewarm: Sendable {
         let initialProbe = AXUIElementCopyAttributeValue(
             app, kAXFocusedUIElementAttribute as CFString, &focused
         )
-        guard initialProbe == .noValue || initialProbe == .attributeUnsupported else {
+        // Chromium/Electron shells often return `.success` with a bare native
+        // wrapper (`AXWindow`, `AXGroup`, `AXScrollArea`, `AXWebArea`) before
+        // their web AX tree is woken; arm those too instead of skipping.
+        let bareShellContainer: Bool = {
+            guard initialProbe == .success,
+                  let raw = focused,
+                  CFGetTypeID(raw) == AXUIElementGetTypeID()
+            else { return false }
+            let el = unsafeDowncast(raw, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(el, Self.axTimeoutSeconds)
+            var roleRaw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRaw) == .success,
+                  let role = roleRaw as? String
+            else { return false }
+            return role == kAXWindowRole as String
+                || role == kAXGroupRole as String
+                || role == kAXScrollAreaRole as String
+                || role == "AXWebArea"
+                || role == "AXRootWebArea"
+        }()
+        guard initialProbe == .noValue || initialProbe == .attributeUnsupported || bareShellContainer else {
             let outcome = Outcome(
                 trusted: true,
                 manual: AXError.success.rawValue,

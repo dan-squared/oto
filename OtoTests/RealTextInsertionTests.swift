@@ -512,9 +512,9 @@ struct RealTextInsertionTests {
         #expect(EditableFocus.classify(role: "AXButton") == .noField)
         #expect(EditableFocus.classify(role: "AXStaticText") == .noField)
         #expect(EditableFocus.classify(role: "AXStaticText", hasEditableSignal: true) == .editable)
-        #expect(EditableFocus.classify(role: "AXWebArea", publishesCaret: false) == .noField)
+        #expect(EditableFocus.classify(role: "AXWebArea", publishesCaret: false) == .unknown)
         #expect(EditableFocus.classify(role: "AXWebArea", publishesCaret: true) == .unknown)
-        #expect(EditableFocus.classify(role: "AXGroup", publishesCaret: false) == .noField)
+        #expect(EditableFocus.classify(role: "AXGroup", publishesCaret: false) == .unknown)
         #expect(EditableFocus.classify(role: "AXGroup", publishesCaret: true) == .unknown)
         // v7 measured shape (Windscribe): the focused element is the window
         // itself and publishes no caret — nothing inside the app has focus,
@@ -704,7 +704,7 @@ struct RealTextInsertionTests {
             Issue.record("expected recoverableFailure, got \(result)")
             return
         }
-        #expect(undo.count == 1)
+        #expect(undo.count == 0)
         #expect(hid.count == 0)
         #expect(board.string(forType: .string) == "mine")
     }
@@ -1025,15 +1025,18 @@ struct RealTextInsertionTests {
 
     @Test func replaceFailureAfterUndoHonestlyWarnsAboutRedo() async {
         let board = scratchBoard()
-        var events = scriptedEvents(frontmostPID: { 11111 })
-        events.postUndo = { true }
+        let target = anyTarget()
+        let targetPID = target.processIdentifier
+        let undoRan = HookCount()
+        var events = scriptedEvents(frontmostPID: { undoRan.count == 0 ? targetPID : 11111 })
+        events.postUndo = { undoRan.bump(); return true }
         let service = RealTextInsertion(
             events: events,
             timings: fastTimings(),
             pasteboard: board,
             focusCheck: StubFocusCheck(verdict: .editable)
         )
-        let result = await service.replaceLast("new words", into: anyTarget())
+        let result = await service.replaceLast("new words", into: target)
         guard case .recoverableFailure(let reason) = result else {
             Issue.record("expected recoverableFailure, got \(result)")
             return

@@ -89,7 +89,7 @@ struct OtoSegmented<Option: Hashable>: View {
                     .fill(colorScheme == .dark ? Color.white.opacity(0.15) : Color.white.opacity(0.94))
                     .shadow(color: .black.opacity(colorScheme == .dark ? 0 : 0.10), radius: 2, y: 1)
                     .frame(width: segmentW)
-                    .offset(x: layoutDirection == .rightToLeft ? -rawOffset : rawOffset)
+                    .offset(x: rawOffset)
                     .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selection)
             }
             .allowsHitTesting(false)

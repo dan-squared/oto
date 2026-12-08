@@ -184,6 +184,9 @@ enum DeliveryVerification {
             await sleep(poll)
         }
         while clock.now < deadline {
+            if Task.isCancelled {
+                return DeliveryResult(outcome: .unverifiable, characterCountGrew: false)
+            }
             if let now = probe.read(), now.differs(from: initial) {
                 let grew = now.characterCountGrew(from: initial)
                 if grew || probe.stillFocused() {
@@ -268,6 +271,29 @@ struct LiveDeliveryCheck: DeliveryChecking {
             {
                 return false
             }
+        }
+        // Also reject any element nested inside a web content container
+        // (`AXWebArea` / `AXRootWebArea` / `AXBrowser`), catching plain HTML
+        // inputs and Monaco textareas that omit DOM class/id attributes.
+        var ancestor: AXUIElement? = element
+        var hops = 0
+        while let current = ancestor, hops < 16 {
+            var parentRaw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRaw) == .success,
+                  let raw = parentRaw,
+                  CFGetTypeID(raw) == AXUIElementGetTypeID()
+            else { break }
+            let parentEl = unsafeDowncast(raw, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(parentEl, Self.axTimeoutSeconds)
+            var pRoleRaw: CFTypeRef?
+            if AXUIElementCopyAttributeValue(parentEl, kAXRoleAttribute as CFString, &pRoleRaw) == .success,
+               let pRole = pRoleRaw as? String,
+               EditableFocus.isWebContentRole(pRole)
+            {
+                return false
+            }
+            ancestor = parentEl
+            hops += 1
         }
 
         // Require BOTH AXValue and AXSelectedText settable AND a live character count:

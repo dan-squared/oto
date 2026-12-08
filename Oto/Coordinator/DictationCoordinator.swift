@@ -489,6 +489,8 @@ actor DictationCoordinator {
             return
         }
 
+        guard currentSessionID == sessionID else { return }
+
         do {
             try await audio.start()
         } catch {
@@ -500,13 +502,19 @@ actor DictationCoordinator {
             return
         }
 
-        guard currentSessionID == sessionID else { return }
+        guard currentSessionID == sessionID else {
+            await audio.cancel()
+            return
+        }
 
         do {
             try await speech.prepare()
         } catch {
             closePressToReady()
-            guard currentSessionID == sessionID else { return }
+            guard currentSessionID == sessionID else {
+                await audio.cancel()
+                return
+            }
             await audio.stop()
             // Suspension crossed: cancel may have won mid-stop. Re-check
             // before failing, or cancel gets overwritten (cancel-wins).
@@ -528,7 +536,11 @@ actor DictationCoordinator {
         guard currentSessionID == sessionID,
               let context = sessionContext,
               context.id == sessionID
-        else { return }
+        else {
+            await audio.cancel()
+            await speech.cancel()
+            return
+        }
 
         // P1: preparation just completed — close the press→ready span here,
         // whichever branch follows (recording, or release-during-prepare).

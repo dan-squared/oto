@@ -124,7 +124,13 @@ final class LiveSelectionGrabber: SelectionGrabbing {
             pasteboard: pasteboard, after: before,
             budget: timings.verifyBudget, poll: timings.verifyPoll, sleep: events.sleep
         ) else {
-            log.info("grab empty: clipboard unchanged (no selection)")
+            // If Cmd+C changed the clipboard (e.g. non-text object or empty
+            // string) without yielding usable text, restore the user's prior
+            // clipboard so it is never permanently clobbered.
+            if pasteboard.changeCount != before {
+                PasteboardSnapshot.restore(saved, to: pasteboard)
+            }
+            log.info("grab empty: clipboard unchanged or non-text (no selection)")
             return nil
         }
         let copiedChangeCount = pasteboard.changeCount
@@ -145,6 +151,7 @@ final class LiveSelectionGrabber: SelectionGrabbing {
         let clock = ContinuousClock()
         let deadline = clock.now + .nanoseconds(Int64(clamping: timings.modifierTimeout))
         while clock.now < deadline {
+            if Task.isCancelled { return }
             if events.currentModifiers().intersection(watched).isEmpty { return }
             await events.sleep(timings.modifierPoll)
         }
@@ -165,6 +172,7 @@ final class LiveSelectionGrabber: SelectionGrabbing {
         let clock = ContinuousClock()
         let deadline = clock.now + .nanoseconds(Int64(clamping: budget))
         while clock.now < deadline {
+            if Task.isCancelled { return false }
             await sleep(poll)
             if read() { return true }
         }

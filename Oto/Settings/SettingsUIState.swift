@@ -70,6 +70,7 @@ final class SettingsUIState {
     private var prepareStallTask: Task<Void, Never>?
     private var prepareGeneration = 0
     private var prepareContinuation: CheckedContinuation<Void, Never>?
+    private var micRefreshGeneration = 0
 
     init(
         preparer: SpeechAssetPreparer,
@@ -83,9 +84,6 @@ final class SettingsUIState {
         self.preparer = preparer
         self.permissions = permissions
         self.cohereModels = cohereModels
-        if let cohereModels {
-            self.cohereModelState = cohereModels.currentDiskState()
-        }
         self.onSpeechEngineChanged = onSpeechEngineChanged
         self.prepareHandler = prepareHandler ?? { onProgress in
             await preparer.prepareDefaultWithOutcome(onProgress: onProgress)
@@ -162,8 +160,17 @@ final class SettingsUIState {
     }
 
     func refreshMicrophones() {
-        inputDevices = MicrophoneSelector.inputDevices()
-        defaultInputUID = MicrophoneSelector.defaultInputUID()
+        micRefreshGeneration &+= 1
+        let generation = micRefreshGeneration
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let devices = MicrophoneSelector.inputDevices()
+            let defaultUID = MicrophoneSelector.defaultInputUID()
+            await MainActor.run {
+                guard let self, self.micRefreshGeneration == generation else { return }
+                self.inputDevices = devices
+                self.defaultInputUID = defaultUID
+            }
+        }
     }
 
     func selectLocale(_ identifier: String?) {
@@ -292,7 +299,6 @@ final class SettingsUIState {
             self.prepareStallTask = nil
             self.prepareTask = nil
             self.prepareProgress = nil
-            self.isPreparing = false
 
             if !Task.isCancelled, self.selectedLocaleIdentifier == targetIdentifier {
                 switch outcome {
@@ -311,6 +317,7 @@ final class SettingsUIState {
             LocaleSnapshotCache.shared.invalidate()
             await self.refreshSpeech()
             if self.prepareGeneration == generation {
+                self.isPreparing = false
                 self.finishPrepareWaiter()
             }
         }
@@ -320,6 +327,11 @@ final class SettingsUIState {
             if prepareGeneration != generation || !isPreparing {
                 continuation.resume()
             } else {
+                // Defensively resume any stale waiter before storing the new one.
+                if let prior = prepareContinuation {
+                    prepareContinuation = nil
+                    prior.resume()
+                }
                 prepareContinuation = continuation
             }
         }

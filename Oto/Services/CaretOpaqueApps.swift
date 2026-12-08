@@ -35,11 +35,19 @@ enum CaretOpaqueApps {
         // grids without a fresh document-true AXSelectedTextRange / count.
         "com.googlecode.iterm2",
         "dev.warp.warp-stable",
+        "dev.warp.warp-preview",
         "org.alacritty",
         "net.kovidgoyal.kitty",
         "com.github.wez.wezterm",
         "dev.zed.zed",
         "org.gnu.emacs",
+        "com.microsoft.vscode",
+        "com.microsoft.vscodeinsiders",
+        "com.todesktop.230313mzl4w4u92", // Cursor
+        "com.exafunction.windsurf",
+        "com.google.antigravity",
+        "com.sublimetext.4",
+        "com.sublimetext.3",
     ]
 
     /// Bundle-ID prefixes for multi-product suites (JetBrains IDEs) whose

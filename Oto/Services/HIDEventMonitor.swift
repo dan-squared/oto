@@ -228,6 +228,16 @@ final class HIDEventMonitor {
                     guard let self else { return }
                     if !reenabled {
                         self.isLive = false
+                        // Schedule a recovery attempt so a transient tap
+                        // disable never permanently kills HID shortcuts until
+                        // app restart.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                            MainActor.assumeIsolated {
+                                guard let self, !self.isLive else { return }
+                                self.sync()
+                                self.isLive = self.lifetime.verifyLive()
+                            }
+                        }
                     }
                     self.noteMonitorLost()
                 }

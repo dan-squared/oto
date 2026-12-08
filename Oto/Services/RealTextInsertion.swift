@@ -79,7 +79,7 @@ struct InsertionTimings: Equatable, Sendable {
     var readyPoll: UInt64 = 15_000_000
     /// Post-paste delivery verification: base budget, growth per KB of text
     /// (bigger pastes render slower), hard ceiling, poll interval.
-    var deliveryBudget: UInt64 = 300_000_000
+    var deliveryBudget: UInt64 = 500_000_000
     var deliveryPerKB: UInt64 = 15_000_000
     var deliveryBudgetCap: UInt64 = 1_500_000_000
     var deliveryPoll: UInt64 = 15_000_000
@@ -331,6 +331,12 @@ final class RealTextInsertion: TextInserting {
     /// Insertion trail: gates, reactivate attempts, restores. Pids and bundle
     /// IDs only — transcript text is never logged.
     private let log = Logger(subsystem: "app.Oto", category: "insertion")
+    /// Tracks an in-flight delayed clipboard restore so overlapping insertions
+    /// within the 500 ms restore window reuse the user's true original
+    /// clipboard instead of snapshotting our own transient dictation text.
+    private var pendingRestoreTask: Task<Void, Never>?
+    private var pendingRestoreSaved: [[NSPasteboard.PasteboardType: Data]]?
+    private var pendingRestoreReceipt: PasteboardReceipt?
 
     init(
         events: InsertionEvents = .live,
@@ -365,7 +371,7 @@ final class RealTextInsertion: TextInserting {
             if let direct = await postDirectIfPreferred(formatted, pid: pid, context: .insert) {
                 return direct
             }
-            let saved = PasteboardSnapshot.capture(pasteboard)
+            let saved = captureOriginalClipboard()
             let receipt = placeOnClipboard(formatted)
             return await postPlacedText(
                 formatted, pid: pid, saved: saved, receipt: receipt, context: .insert,
@@ -385,6 +391,12 @@ final class RealTextInsertion: TextInserting {
         case .refused(let result):
             return result
         case .ready(let pid):
+            guard events.frontmostPID() == pid else {
+                log.error("replace: focus left target \(pid, privacy: .public) before undo, failing closed")
+                return .recoverableFailure(reason: focusFailureReason(switchedReason:
+                    "The target app lost focus just before replacing. Nothing was changed — the original text stands."
+                ))
+            }
             PasteKeycodeResolver.warmLayoutCacheOnMainThread()
             guard await events.postUndo() else {
                 log.error("replace: no undo keystroke created, clipboard untouched")
@@ -396,7 +408,7 @@ final class RealTextInsertion: TextInserting {
             if let direct = await postDirectIfPreferred(text, pid: pid, context: .replace) {
                 return direct
             }
-            let saved = PasteboardSnapshot.capture(pasteboard)
+            let saved = captureOriginalClipboard()
             let receipt = placeOnClipboard(text)
             return await postPlacedText(
                 text, pid: pid, saved: saved, receipt: receipt, context: .replace,
@@ -417,7 +429,7 @@ final class RealTextInsertion: TextInserting {
             if let direct = await postDirectIfPreferred(text, pid: pid, context: .replaceSelection) {
                 return direct
             }
-            let saved = PasteboardSnapshot.capture(pasteboard)
+            let saved = captureOriginalClipboard()
             let receipt = placeOnClipboard(text)
             return await postPlacedText(
                 text, pid: pid, saved: saved, receipt: receipt, context: .replaceSelection,
@@ -541,8 +553,9 @@ final class RealTextInsertion: TextInserting {
             }
         }
 
+        let alreadyFrontmost = events.frontmostPID() == pid
         let accepted = events.reactivate(pid)
-        log.info("reactivate: target \(pid, privacy: .public) activate=\(accepted, privacy: .public)")
+        log.info("reactivate: target \(pid, privacy: .public) activate=\(accepted, privacy: .public) alreadyFrontmost=\(alreadyFrontmost, privacy: .public)")
         guard accepted else {
             switch context {
             case .insert:
@@ -559,7 +572,7 @@ final class RealTextInsertion: TextInserting {
                 )))
             }
         }
-        await waitForReadiness(pid: pid)
+        await waitForReadiness(pid: pid, alreadyFrontmost: alreadyFrontmost)
         await waitForModifiersToClear()
 
         switch await focusCheck.editableFocus(for: pid) {
@@ -676,6 +689,27 @@ final class RealTextInsertion: TextInserting {
             ? .unavailable
             : await deliveryCheck.probeAsync(for: pid)
 
+        // Re-verify frontmost after async AX probe (up to 300ms) so focus
+        // loss during probing never posts Cmd+V into a different app.
+        guard events.frontmostPID() == pid else {
+            log.error("race: focus left target \(pid, privacy: .public) during delivery probe, failing closed")
+            restoreIfStillOwned(saved: saved, receipt: receipt)
+            switch context {
+            case .insert:
+                return .recoverableFailure(reason: focusFailureReason(switchedReason:
+                    "The target app lost focus just before pasting. Nothing was pasted — the transcript is kept for recovery."
+                ))
+            case .replace:
+                return .recoverableFailure(reason: focusFailureReason(switchedReason:
+                    "The target app lost focus just before pasting. The previous paste may have been undone — switch back and press ⌘⇧Z, or use Retry paste."
+                ))
+            case .replaceSelection:
+                return .recoverableFailure(reason: focusFailureReason(switchedReason:
+                    "The target app lost focus just before pasting. The replacement was not pasted — your text stands as it was."
+                ))
+            }
+        }
+
         PasteKeycodeResolver.warmLayoutCacheOnMainThread()
         guard await events.postPaste() else {
             log.error("post: no keystroke created, failing closed")
@@ -710,16 +744,8 @@ final class RealTextInsertion: TextInserting {
         // the app already consumed the paste (restore immediately); caret-only
         // movement keeps a short 50ms restore floor so async readers finish;
         // anything else keeps the configured grace.
-        if delivery.outcome == .landed {
-            if delivery.characterCountGrew {
-                restoreNow(saved: saved, receipt: receipt)
-            } else {
-                scheduleRestore(
-                    saved: saved,
-                    receipt: receipt,
-                    delay: min(timings.restoreDelay, Self.caretOnlyRestoreFloorNs)
-                )
-            }
+        if delivery.outcome == .landed, delivery.characterCountGrew {
+            restoreNow(saved: saved, receipt: receipt)
         } else {
             scheduleRestore(saved: saved, receipt: receipt)
         }
@@ -785,7 +811,14 @@ final class RealTextInsertion: TextInserting {
         let frontPID = events.frontmostPID()
         let frontBundleID = events.frontmostBundleID()
         log.info("retry: posting to frontmost \(frontBundleID ?? "?", privacy: .public) (\(frontPID ?? -1, privacy: .public))")
-        let saved = PasteboardSnapshot.capture(pasteboard)
+        if let frontPID, events.prefersDirectTyping(frontPID), let typeText = events.typeText {
+            if await typeText(text) {
+                log.info("retry: posted direct Unicode burst to target \(frontPID, privacy: .public) chars=\(text.count, privacy: .public)")
+                return .posted
+            }
+            return .pasteFailed
+        }
+        let saved = captureOriginalClipboard()
         let receipt = placeOnClipboard(text)
         await events.sleep(timings.prePasteDelay)
         guard await waitForClipboard(text: text, marker: receipt.marker) else {
@@ -815,16 +848,8 @@ final class RealTextInsertion: TextInserting {
         )
         let (delivery, elapsedMs) = await verifyDelivery(probe, budget: budget)
         log.info("retry: delivery=\(String(describing: delivery.outcome), privacy: .public) grew=\(delivery.characterCountGrew, privacy: .public) elapsed=\(elapsedMs, privacy: .public)ms caretOpaque=\(caretOpaque, privacy: .public)")
-        if delivery.outcome == .landed {
-            if delivery.characterCountGrew {
-                restoreNow(saved: saved, receipt: receipt)
-            } else {
-                scheduleRestore(
-                    saved: saved,
-                    receipt: receipt,
-                    delay: min(timings.restoreDelay, Self.caretOnlyRestoreFloorNs)
-                )
-            }
+        if delivery.outcome == .landed, delivery.characterCountGrew {
+            restoreNow(saved: saved, receipt: receipt)
         } else {
             scheduleRestore(saved: saved, receipt: receipt)
         }
@@ -893,6 +918,7 @@ final class RealTextInsertion: TextInserting {
         let clock = ContinuousClock()
         let deadline = clock.now + .nanoseconds(Int64(clamping: budget))
         while clock.now < deadline {
+            if Task.isCancelled { return false }
             await sleep(poll)
             if read() { return true }
         }
@@ -904,6 +930,7 @@ final class RealTextInsertion: TextInserting {
         let clock = ContinuousClock()
         let deadline = clock.now + .nanoseconds(Int64(clamping: timings.modifierTimeout))
         while clock.now < deadline {
+            if Task.isCancelled { return }
             if events.currentModifiers().intersection(watched).isEmpty { return }
             await events.sleep(timings.modifierPoll)
         }
@@ -917,15 +944,17 @@ final class RealTextInsertion: TextInserting {
     /// Readiness wait (v7): activation is a condition, not a duration.
     /// Advisory only — budget expiry still posts, and the pre-post frontmost
     /// guard owns refusal with its better message.
-    private func waitForReadiness(pid: pid_t) async {
+    private func waitForReadiness(pid: pid_t, alreadyFrontmost: Bool = false) async {
+        let floor: UInt64 = alreadyFrontmost ? 0 : timings.reactivateSettle
         let clock = ContinuousClock()
         let started = clock.now
         while true {
+            if Task.isCancelled { return }
             let elapsed = Self.nanoseconds(from: clock.now - started)
             let frontmost = events.frontmostPID() == pid
             if InsertionReadiness.shouldPost(
                 elapsedNanoseconds: elapsed,
-                floor: timings.reactivateSettle,
+                floor: floor,
                 budget: timings.readyBudget,
                 isFrontmost: frontmost
             ) {
@@ -1004,6 +1033,27 @@ final class RealTextInsertion: TextInserting {
     /// clipboard only if nobody touched it since — a user copy in between
     /// wins, and our text stays available for manual paste. `delay` nil uses
     /// the configured grace; v7 passes 0 once delivery is proven.
+    /// Captures the user's true original clipboard, reusing any pending
+    /// delayed restore snapshot if the pasteboard still holds our previous
+    /// transient dictation text.
+    private func captureOriginalClipboard() -> [[NSPasteboard.PasteboardType: Data]] {
+        if let pendingSaved = pendingRestoreSaved,
+           let pendingReceipt = pendingRestoreReceipt,
+           pendingReceipt.stillOwned(by: pasteboard)
+        {
+            pendingRestoreTask?.cancel()
+            pendingRestoreTask = nil
+            pendingRestoreSaved = nil
+            pendingRestoreReceipt = nil
+            return pendingSaved
+        }
+        pendingRestoreTask?.cancel()
+        pendingRestoreTask = nil
+        pendingRestoreSaved = nil
+        pendingRestoreReceipt = nil
+        return PasteboardSnapshot.capture(pasteboard)
+    }
+
     private func scheduleRestore(
         saved: [[NSPasteboard.PasteboardType: Data]],
         receipt: PasteboardReceipt,
@@ -1012,8 +1062,17 @@ final class RealTextInsertion: TextInserting {
         let pasteboard = pasteboard
         let delay = delay ?? timings.restoreDelay
         let sleep = events.sleep
-        Task {
+        pendingRestoreTask?.cancel()
+        pendingRestoreSaved = saved
+        pendingRestoreReceipt = receipt
+        pendingRestoreTask = Task { [weak self] in
             await sleep(delay)
+            guard !Task.isCancelled else { return }
+            if let self, self.pendingRestoreReceipt?.marker == receipt.marker {
+                self.pendingRestoreTask = nil
+                self.pendingRestoreSaved = nil
+                self.pendingRestoreReceipt = nil
+            }
             guard InsertionDecision.shouldRestore(
                 wroteChangeCount: receipt.changeCount,
                 wroteMarker: receipt.marker,

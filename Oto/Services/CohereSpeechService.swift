@@ -128,6 +128,8 @@ actor CohereSpeechService: SpeechServing {
     private var loadedModels: CoherePipeline.LoadedModels?
     private var loadedDirectory: URL?
     private var loadTask: Task<CoherePipeline.LoadedModels, Error>?
+    private var loadGeneration: UInt64 = 0
+    private var transcribeTask: Task<CoherePipeline.TranscriptionResult, Error>?
     private var idleUnloadTask: Task<Void, Never>?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
 
@@ -163,6 +165,14 @@ actor CohereSpeechService: SpeechServing {
         startMemoryPressureObserver()
         cancelIdleUnload()
 
+        var prepared = false
+        defer {
+            if !prepared {
+                relay.reset()
+                scheduleIdleUnload()
+            }
+        }
+
         guard await permissions.ensureMicrophone() else {
             throw SpeechReadiness.microphoneDenied
         }
@@ -183,6 +193,7 @@ actor CohereSpeechService: SpeechServing {
 
         // Warm CoreML on ANE asynchronously while the user speaks ("free seconds").
         ensureLoading(from: modelDir)
+        prepared = true
         log.info("cohere speech prepared (press->ready instant, ANE warming in background)")
     }
 
@@ -219,17 +230,30 @@ actor CohereSpeechService: SpeechServing {
         let language: CohereAsrConfig.Language? = languageProvider().cohereCode.flatMap {
             CohereAsrConfig.Language(rawValue: $0)
         }
-        do {
-            let result = try await pipeline.transcribeLong(
+        let pipeline = self.pipeline
+        let task = Task {
+            try await pipeline.transcribeLong(
                 audio: samples,
                 models: models,
                 language: language,
                 transcriptMode: .verbatim
             )
+        }
+        transcribeTask?.cancel()
+        transcribeTask = task
+        defer {
+            if transcribeTask == task {
+                transcribeTask = nil
+            }
+        }
+        do {
+            let result = try await task.value
 
             let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             log.info("cohere finished delivered=\(delivered, privacy: .public) dropped=\(dropped, privacy: .public) convFail=\(convFail, privacy: .public) samples=\(samples.count, privacy: .public) chars=\(trimmed.count, privacy: .public) encMs=\(Int(result.encoderSeconds * 1000), privacy: .public) decMs=\(Int(result.decoderSeconds * 1000), privacy: .public) totalMs=\(Int(result.totalSeconds * 1000), privacy: .public)")
             return trimmed
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             log.error("cohere transcription failed: \(error.localizedDescription, privacy: .public)")
             throw SpeechSessionError.engineFailure(error.localizedDescription)
@@ -237,6 +261,8 @@ actor CohereSpeechService: SpeechServing {
     }
 
     func cancel() async {
+        transcribeTask?.cancel()
+        transcribeTask = nil
         collector.cancelAndDiscard()
         relay.reset()
         scheduleIdleUnload()
@@ -271,6 +297,7 @@ actor CohereSpeechService: SpeechServing {
     }
 
     func unloadModels(reason: String = "manual") {
+        loadGeneration &+= 1
         cancelIdleUnload()
         loadTask?.cancel()
         loadTask = nil
@@ -311,13 +338,19 @@ actor CohereSpeechService: SpeechServing {
             return loadedModels
         }
         if let loadTask {
+            let gen = loadGeneration
             do {
                 let models = try await loadTask.value
+                guard self.loadGeneration == gen, !Task.isCancelled else {
+                    throw CancellationError()
+                }
                 self.loadedModels = models
                 self.loadTask = nil
                 return models
             } catch {
-                self.loadTask = nil
+                if self.loadGeneration == gen {
+                    self.loadTask = nil
+                }
                 throw error
             }
         }
@@ -329,10 +362,14 @@ actor CohereSpeechService: SpeechServing {
             throw SpeechReadiness.assetsNotPrepared
         }
         ensureLoading(from: modelDir)
+        let gen = loadGeneration
         guard let task = loadTask else {
             throw SpeechSessionError.engineFailure("Could not initialize Cohere model loader.")
         }
         let models = try await task.value
+        guard self.loadGeneration == gen, !Task.isCancelled else {
+            throw CancellationError()
+        }
         self.loadedModels = models
         self.loadTask = nil
         return models

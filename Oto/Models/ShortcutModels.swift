@@ -364,17 +364,18 @@ struct DualShortcutConfiguration: Equatable, Sendable, Codable {
             if let migrated = migrate(from: defaults) { return migrated }
             return .default()
         }
-        // Normalize pre-gate stores: a hands-free bare fn predates the
-        // hold-only rule and can never work (press toggles + fires the
-        // system tap). Convert once to empty and save back, so the dead
-        // guidance state cannot linger.
+        // Normalize pre-gate stores: a hands-free bare fn only works when
+        // macOS's Press 🌐 key setting is "Do Nothing" (`.none`). Preserve
+        // the user's saved fn hands-free binding when `.none`, and clear it
+        // otherwise so a dead system-intercepted binding cannot linger.
         if case .modifierHold(let code) = decoded.handsFree.kind,
-           code == UInt16(kVK_Function)
+           code == UInt16(kVK_Function),
+           SystemFnUsage.read() != .none
         {
             var normalized = decoded
             normalized.handsFree = .unassignedHandsFree()
             normalized.save(to: defaults)
-            Self.log.info("migrated hands-free fn to unassigned (hold-only rule)")
+            Self.log.info("migrated hands-free fn to unassigned (system owns fn taps)")
             return normalized
         }
         return decoded

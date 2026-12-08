@@ -39,6 +39,7 @@ final class OnboardingFlow {
     private var micPrompted = false
     private var preparationTask: Task<Void, Never>?
     private var micPromptTask: Task<Void, Never>?
+    private var permissionPollTask: Task<Void, Never>?
 
     /// Pure gate table, pinned by test. `nil` mic is "Checking…" — never a
     /// grant, so Finish cannot complete before the first permission read.
@@ -57,12 +58,21 @@ final class OnboardingFlow {
     func refreshPermissionGate() {
         // UI tests and capture probes cannot grant TCC; they keep the plain
         // Finish pill so the walkthrough can be driven end to end.
-        self.permissionBlocker = Self.suppressesNativePrompts
+        let nextBlocker: OnboardingPermissionBlocker? = Self.suppressesNativePrompts
             ? nil
             : Self.blocker(
                 axTrusted: self.uiState.axTrusted,
                 mic: self.uiState.micPermission
             )
+        self.permissionBlocker = nextBlocker
+        // Once both permissions are granted on the final chapter, persist
+        // onboarding as seen immediately so a macOS TCC "Quit & Reopen" or
+        // app quit can never bounce the user back into onboarding.
+        if !Self.suppressesNativePrompts, self.isLastChapter, nextBlocker == nil {
+            OnboardingStore.markSeen()
+            OnboardingStore.clearProgress()
+            self.stopPermissionPolling()
+        }
     }
 
     init(dispatch: ShortcutDispatch, uiState: SettingsUIState, onFinish: @escaping () -> Void) {
@@ -117,6 +127,16 @@ final class OnboardingFlow {
                 self.uiState.requestAccessibilityPrompt()
                 self.uiState.refreshPermissions()
                 self.refreshPermissionGate()
+                // macOS silently suppresses repeat AXIsProcessTrustedWithOptions
+                // prompts once dismissed or unchecked. Deep-link directly to
+                // Privacy & Security → Accessibility so the button is never a
+                // dead-end.
+                if !self.uiState.axTrusted,
+                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                {
+                    SettingsLinkOpener.open([url])
+                }
+                self.startPermissionPollingIfNeeded()
             case .microphone:
                 self.uiState.refreshPermissions()
                 if self.uiState.micPermission == .denied {
@@ -227,11 +247,15 @@ final class OnboardingFlow {
                 self.uiState.requestAccessibilityPrompt()
             }
             self.dispatch.refreshAvailability()
+            self.startPermissionPollingIfNeeded()
             return
         }
         // Accessibility is trusted: start the tap now, and only prompt the
         // microphone if undetermined (never racing an open AX modal).
         self.dispatch.refreshAvailability()
+        if self.uiState.micPermission != .granted {
+            self.startPermissionPollingIfNeeded()
+        }
         guard !self.micPrompted, self.uiState.micPermission == .notDetermined else { return }
         self.micPrompted = true
         self.micPromptTask?.cancel()
@@ -245,11 +269,42 @@ final class OnboardingFlow {
         }
     }
 
+    private func startPermissionPollingIfNeeded() {
+        guard !Self.suppressesNativePrompts,
+              self.isLastChapter,
+              self.permissionBlocker != nil,
+              self.permissionPollTask == nil
+        else { return }
+        self.permissionPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self, self.isLastChapter else { break }
+                let wasTrusted = self.uiState.axTrusted
+                self.uiState.refreshPermissions()
+                self.refreshPermissionGate()
+                if !wasTrusted && self.uiState.axTrusted {
+                    self.dispatch.refreshAvailability()
+                    self.prepareDictation()
+                }
+                if self.permissionBlocker == nil {
+                    break
+                }
+            }
+            self?.permissionPollTask = nil
+        }
+    }
+
+    private func stopPermissionPolling() {
+        self.permissionPollTask?.cancel()
+        self.permissionPollTask = nil
+    }
+
     private func cancelPendingPrompts() {
         self.preparationTask?.cancel()
         self.preparationTask = nil
         self.micPromptTask?.cancel()
         self.micPromptTask = nil
+        self.stopPermissionPolling()
     }
 
     /// Screenshot probes, unit tests and the UI test must never hang behind a

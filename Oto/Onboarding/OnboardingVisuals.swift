@@ -25,9 +25,17 @@ struct OnboardingChapterVisual: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var startDate = Date()
+    @State private var isMiniaturized = false
+
+    private var isPaused: Bool {
+        self.reduceMotion
+            || self.isMiniaturized
+            || self.step == .welcome
+            || self.step == .handoff
+    }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: self.reduceMotion)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: self.isPaused)) { timeline in
             let elapsed = self.reduceMotion
                 ? self.staticShowcaseTime(for: self.step)
                 : max(0, timeline.date.timeIntervalSince(self.startDate))
@@ -36,6 +44,16 @@ struct OnboardingChapterVisual: View {
         }
         .onChange(of: self.step) { _, _ in
             self.startDate = Date()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { note in
+            if (note.object as? NSWindow)?.title == "Welcome to Oto" {
+                self.isMiniaturized = true
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { note in
+            if (note.object as? NSWindow)?.title == "Welcome to Oto" {
+                self.isMiniaturized = false
+            }
         }
         .accessibilityHidden(true)
     }

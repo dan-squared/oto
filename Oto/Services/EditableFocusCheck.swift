@@ -204,19 +204,13 @@ enum EditableFocus: Equatable, Sendable {
 
     /// Structural and document container roles that divert to `.noField` when
     /// they have neither a positive editability signal nor a live caret range.
-    /// Deliberately excludes `AXUnknown` and `AXApplication` so custom GPU
-    /// surfaces without semantic AX roles proceed safely.
+    /// Deliberately excludes web/document/canvas containers (`AXWebArea`,
+    /// `AXRootWebArea`, `AXGroup`, `AXTable`, `AXRow`, `AXCell`, `AXBrowser`,
+    /// `AXLayoutArea`), `AXUnknown`, and `AXApplication` so browsers, Electron
+    /// composers, spreadsheets, and custom GPU surfaces fail open and paste.
     nonisolated static let nonEditableContainerRoles: Set<String> = caretlessContainerRoles.union([
-        kAXGroupRole as String,
         kAXOutlineRole as String,
         kAXListRole as String,
-        kAXTableRole as String,
-        kAXRowRole as String,
-        kAXCellRole as String,
-        kAXBrowserRole as String,
-        kAXLayoutAreaRole as String,
-        "AXWebArea",
-        "AXRootWebArea",
     ])
 
     /// AX-error mapping (unit-tested). `noValue` diverts for desktop shells
@@ -237,7 +231,7 @@ enum EditableFocus: Equatable, Sendable {
     }
 
     /// Roles that mean "an HTML document is rendered here".
-    nonisolated static let webContentRoles: Set<String> = ["AXWebArea", "AXBrowser"]
+    nonisolated static let webContentRoles: Set<String> = ["AXWebArea", "AXRootWebArea", "AXBrowser"]
 
     nonisolated static func isWebContentRole(_ role: String?) -> Bool {
         guard let role else { return false }
@@ -293,7 +287,7 @@ enum EditableFocus: Equatable, Sendable {
         }
         var current = parent(of: element)
         var hops = 0
-        while let node = current, hops < 8 {
+        while let node = current, hops < 24 {
             if isWebContentRole(role(of: node)) {
                 return true
             }
@@ -382,16 +376,17 @@ enum EditableFocus: Equatable, Sendable {
         else { return false }
 
         if windows.isEmpty {
-            return true
+            // Accessory/menu-bar/floating-panel apps (Raycast, Alfred, 1Password
+            // Quick Access, etc.) often omit their active panel from AXWindows.
+            let isRegularApp = NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
+            return isRegularApp
         }
 
         var focusedWindowRaw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
+        let focusedWinError = AXUIElementCopyAttributeValue(
             app, kAXFocusedWindowAttribute as CFString, &focusedWindowRaw
-        ) == .success,
-            let winRaw = focusedWindowRaw,
-            CFGetTypeID(winRaw) == AXUIElementGetTypeID()
-        else {
+        )
+        if focusedWinError == .noValue {
             // The app's AX server is alive (`kAXWindowsAttribute` succeeded)
             // and positively reports no focused window at all.
             return true
@@ -578,6 +573,12 @@ struct LiveFocusCheck: FocusChecking {
     /// weaker read can no longer veto a live field (Shape D).
     nonisolated static func liveRead(pid: pid_t) -> FocusRead {
         let bundle = FocusBundle.bundleID(for: pid)
+        // Terminals and custom-rendered editors (Ghostty, iTerm2, Warp, VS Code,
+        // Cursor, Zed, JetBrains, etc.) do not publish standard AX text focus;
+        // never divert them to the catcher.
+        if CaretOpaqueApps.isOpaque(bundle) {
+            return FocusRead(verdict: .unknown, source: .app)
+        }
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, EditableFocus.axTimeoutSeconds)
         let wide = readFocusedElement(
@@ -596,9 +597,13 @@ struct LiveFocusCheck: FocusChecking {
         if app.verdict != wide.verdict || app.role != wide.role || app.axError != wide.axError {
             logAlternate(pid: pid, read: app, bundleID: bundle)
         }
-        // Never discard positive `.noField` evidence from the app element when
-        // the system-wide read returned `.unknown` (e.g. `.noValue`).
-        if wide.verdict == .unknown && app.verdict == .noField { return app }
+        // Only let app-level `.noField` override system-wide `.unknown` when
+        // system-wide returned an error with no element (not when system-wide
+        // found a live overlay like Spotlight/Raycast or an opaque AXUnknown
+        // custom surface).
+        if wide.verdict == .unknown, wide.role == nil, wide.axError != nil, app.verdict == .noField {
+            return app
+        }
         return wide
     }
 
@@ -613,21 +618,26 @@ struct LiveFocusCheck: FocusChecking {
         var focusError = AXUIElementCopyAttributeValue(
             root, kAXFocusedUIElementAttribute as CFString, &focused
         )
+        var justWokeTree = false
         if focusError == .noValue, pid > 0, !VoidShells.isVoidShell(bundleID: bundleID) {
             let appEl = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(appEl, EditableFocus.axTimeoutSeconds)
-            _ = AXUIElementSetAttributeValue(
+            let manualErr = AXUIElementSetAttributeValue(
                 appEl, AccessibilityPrewarm.manualAccessibility as CFString, kCFBooleanTrue
             )
-            _ = AXUIElementSetAttributeValue(
+            let enhancedErr = AXUIElementSetAttributeValue(
                 appEl, AccessibilityPrewarm.enhancedUserInterface as CFString, kCFBooleanTrue
             )
+            if manualErr == .success || enhancedErr == .success {
+                justWokeTree = true
+                Thread.sleep(forTimeInterval: 0.05)
+            }
             focusError = AXUIElementCopyAttributeValue(
                 root, kAXFocusedUIElementAttribute as CFString, &focused
             )
         }
         guard focusError == .success else {
-            let liveWithoutFocus = (focusError == .noValue && !VoidShells.isVoidShell(bundleID: bundleID))
+            let liveWithoutFocus = (!justWokeTree && focusError == .noValue && !VoidShells.isVoidShell(bundleID: bundleID))
                 ? EditableFocus.appHasLiveAXWithoutFocus(pid: pid)
                 : false
             return FocusRead(
@@ -684,7 +694,10 @@ struct LiveFocusCheck: FocusChecking {
             )
         }
         let editableSignal = EditableFocus.hasPositiveEditableSignal(element: element, role: role)
-        let publishesCaret = editableSignal || selectedTextPresent(element: element)
+        // `hasPositiveEditableSignal` already checks settable `AXSelectedText`
+        // and `AXSelectedTextRange`, so avoid burning 3 redundant AX IPC calls
+        // on non-editable/non-container elements.
+        let publishesCaret = editableSignal
         var verdict = EditableFocus.classify(
             role: role,
             subrole: nil,

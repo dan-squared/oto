@@ -10,6 +10,7 @@
 //  target app is the undo path.
 //
 
+import AppKit
 import Carbon.HIToolbox
 import Foundation
 import os
@@ -309,6 +310,16 @@ final class TransformDispatch {
             }
             // Real sessions (hands-free, other-family hold, finalizing) veto.
             guard await !self.dictationLive() else { return }
+            // Verify focus didn't switch to another app during comboSettle so
+            // we never grab App B's selection and paste it into App A.
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+               let targetPID = capturedTarget.processIdentifier, targetPID > 0,
+               let liveFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+               liveFrontPID != targetPID
+            {
+                self.log.info("transform skipped: focus moved away from target during settle")
+                return
+            }
             self.setSuspended(true)
             defer { self.setSuspended(false) }
             await self.runner.execute(preset: preset, target: capturedTarget)

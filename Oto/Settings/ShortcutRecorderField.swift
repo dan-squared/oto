@@ -606,6 +606,7 @@ struct ShortcutCapturePopover: View {
 
     private func finishCapture(kind: ShortcutTrigger.Kind, conflicts: [RecorderConflict]) {
         guard !ShortcutRecorderConflicts.blocksSaving(conflicts) else {
+            attemptedChips = Self.chips(for: kind)
             refuse(ShortcutRecorderConflicts.describe(conflicts))
             return
         }
@@ -614,9 +615,40 @@ struct ShortcutCapturePopover: View {
             ? dispatch.updateHoldTrigger(trigger)
             : dispatch.updateHandsFreeTrigger(trigger)
         if result == .blocked {
-            refuse("That shortcut is already in use by the other mode.")
+            attemptedChips = Self.chips(for: kind)
+            if slot == .handsFree,
+               case .modifierHold(let code) = kind,
+               (code == UInt16(kVK_Function) || code == HIDEventMonitor.globeKeyCode),
+               dispatch.configuration.hold.kind != kind
+            {
+                refuse("Set Press 🌐 key to Do Nothing in Keyboard Settings to use fn for Hands-free.")
+            } else {
+                refuse("That shortcut is already in use by the other mode.")
+            }
         } else {
             accept()
+        }
+    }
+
+    private static func chips(for kind: ShortcutTrigger.Kind) -> [String] {
+        switch kind {
+        case .modifierHold(let code):
+            return [KeyNames.holdChip(for: code)]
+        case .functionKey(let codes):
+            if let code = codes.first {
+                return [KeyNames.keyName(for: UInt32(code))]
+            }
+            return []
+        case .combo(let modifiers, let keyCode):
+            var chips: [String] = []
+            if (modifiers & UInt32(controlKey)) != 0 { chips.append("⌃") }
+            if (modifiers & UInt32(optionKey)) != 0 { chips.append("⌥") }
+            if (modifiers & UInt32(shiftKey)) != 0 { chips.append("⇧") }
+            if (modifiers & UInt32(cmdKey)) != 0 { chips.append("⌘") }
+            chips.append(KeyNames.keyName(for: keyCode))
+            return chips
+        case .unassigned:
+            return []
         }
     }
 
@@ -710,13 +742,23 @@ struct TransformShortcutCapturePopover: View {
                 .padding(.top, 12)
             }
 
-            HStack(spacing: 5) {
-                ForEach(Array(shownChips.enumerated()), id: \.offset) { _, chip in
-                    OtoKey(text: chip)
+            VStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    ForEach(Array(shownChips.enumerated()), id: \.offset) { _, chip in
+                        OtoKey(text: chip)
+                    }
+                    Text(attemptedChips.isEmpty ? "…and a key" : "not available")
+                        .font(.system(size: 11))
+                        .foregroundStyle(refusal == nil ? Color.secondary : Color.red)
                 }
-                Text(attemptedChips.isEmpty ? "…and a key" : "not available")
-                    .font(.system(size: 11))
-                    .foregroundStyle(refusal == nil ? Color.secondary : Color.red)
+                if let refusal {
+                    Text(refusal)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.red)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 14)
+                }
             }
             .frame(maxWidth: .infinity, minHeight: hasShortcut ? 78 : 94)
             .modifier(ShortcutRecorderModifier(

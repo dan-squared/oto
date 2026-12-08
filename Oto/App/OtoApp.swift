@@ -24,6 +24,28 @@ final class DockRestoreDelegate: NSObject, NSApplicationDelegate {
     /// relaunch — restore synchronously before the process goes.
     func applicationWillTerminate(_ notification: Notification) {
         MediaDuck.restoreIfCrashed()
+        // If the user quits or macOS TCC triggers "Quit & Reopen" while
+        // onboarding is open, windowWillClose is never called — persist seen
+        // when the user already reached the permission step so relaunching
+        // after granting permissions never traps them in onboarding.
+        if Self.onboarding?.isPresented == true,
+           OnboardingStage.shared.step == OnboardingStage.Step.chapters.last
+        {
+            OnboardingStore.markSeen()
+            OnboardingStore.clearProgress()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag else { return true }
+        if Self.onboarding?.isPresented == true {
+            Self.onboarding?.show(activating: true)
+        } else if OnboardingStore.shouldShow() {
+            Self.onboarding?.showIfNeeded()
+        } else {
+            Self.settings?.show()
+        }
+        return true
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -117,6 +139,7 @@ struct OtoApp: App {
     // Sparkle + local issue reporting. One updater instance, shared by the
     // menu and About; no network in tests or screenshot probes.
     private let updater: AppUpdater
+    private let menuStatus: MenuBarStatus
 
     init() {
         IssueReporter.install()
@@ -338,6 +361,9 @@ struct OtoApp: App {
         )
         self.onboarding = onboarding
         DockRestoreDelegate.onboarding = onboarding
+        let menuStatus = MenuBarStatus()
+        menuStatus.startObserving(coordinator: coordinator)
+        self.menuStatus = menuStatus
         // Stores load off the launch path; rules push when ready. Dictation
         // before this lands uses trim-only (today's behavior), never blocks.
         settingsUIState.refreshSpeechInBackground()
@@ -353,7 +379,7 @@ struct OtoApp: App {
     var body: some Scene {
         MenuBarExtra {
             OtoMenuBarView(
-                coordinator: coordinator,
+                menuStatus: menuStatus,
                 settings: settingsWindowController,
                 updater: updater,
                 snippets: snippetStore,

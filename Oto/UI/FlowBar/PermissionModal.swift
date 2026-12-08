@@ -548,6 +548,12 @@ final class PermissionModalController {
         // arm the mask-reveal animation, then order front so frame 0 starts
         // cleanly at the pill silhouette with zero glass-resampling stutter.
         panel?.setFrame(frame, display: true)
+        // Cancel any in-flight 0.15s fade-out animator() transaction so
+        // re-showing mid-fade never leaves the panel invisible at alpha == 0.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            panel?.animator().alphaValue = 1
+        }
         panel?.alphaValue = 1
         card?.morph(from: pill, card: frame, position: position, reduceMotion: reduceMotion)
         // orderFront, never key: focus must stay wherever the user had it.

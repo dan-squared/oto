@@ -143,7 +143,7 @@ extension FlagsCaptureState {
         case kVK_Command, kVK_RightCommand: return .command
         case kVK_Option, kVK_RightOption: return .option
         case kVK_Control, kVK_RightControl: return .control
-        case kVK_Function: return .function
+        case kVK_Function, Int(HIDEventMonitor.globeKeyCode): return .function
         default: return nil
         }
     }
