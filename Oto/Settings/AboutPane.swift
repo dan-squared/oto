@@ -38,7 +38,7 @@ struct AboutPane: View {
             .accessibilityElement(children: .combine)
 
             Section {
-                LabeledContent("Version", value: Self.versionLine)
+                LabeledContent("Version", value: Self.versionNumber)
                 LabeledContent("Bundle identifier", value: Bundle.main.bundleIdentifier ?? "—")
             }
 
@@ -102,10 +102,12 @@ struct AboutPane: View {
         }
     }
 
+    private static var versionNumber: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
+    }
+
     private static var versionLine: String {
-        let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "—"
-        return "Version \(version)"
+        "Version \(versionNumber)"
     }
 
     private static var sourceURL: URL? {

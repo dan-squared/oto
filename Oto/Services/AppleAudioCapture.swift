@@ -68,7 +68,7 @@ actor AppleAudioCapture: AudioCaptureServing {
     /// Voice-presence signal (silent-skip workstream): peak absolute
     /// sample seen since `start`. Guarded by `Synchronization.Mutex` so the
     /// realtime tap thread never touches actor state.
-    private let sessionPeak = Mutex<Float>(0)
+    private let sessionPeak = Mutex<(peak: Float, received: Bool)>((0, false))
     private var rebuildFailureCount = 0
 
     init(
@@ -96,7 +96,11 @@ actor AppleAudioCapture: AudioCaptureServing {
     }
 
     func sessionPeakAmplitude() async -> Float {
-        sessionPeak.withLock { $0 }
+        sessionPeak.withLock { $0.peak }
+    }
+
+    func hasReceivedAudio() async -> Bool {
+        sessionPeak.withLock { $0.received }
     }
 
     /// Realtime-safe peak note (tap thread only touches the `Mutex` + Float).
@@ -204,12 +208,14 @@ actor AppleAudioCapture: AudioCaptureServing {
             peak = 1.0
         }
 
-        guard peak > 0 else { return }
-        sessionPeak.withLock { $0 = max($0, peak) }
+        sessionPeak.withLock { state in
+            state.received = true
+            if peak > state.peak { state.peak = peak }
+        }
     }
 
     nonisolated func resetSessionPeak() {
-        sessionPeak.withLock { $0 = 0 }
+        sessionPeak.withLock { $0 = (0, false) }
     }
 
     // MARK: - Private

@@ -63,11 +63,14 @@ protocol MediaVolumeHAL: Sendable {
     nonisolated func deviceID(forUID uid: String) -> AudioObjectID?
     /// Current 'vmvc' volume for a specific device, if readable.
     nonisolated func volume(onDevice device: AudioObjectID) -> Float32?
+    /// True when audio is actively playing on the device (or status is unreadable).
+    nonisolated func isOutputActive(onDevice device: AudioObjectID) -> Bool
 }
 
 extension MediaVolumeHAL {
     nonisolated func deviceUID(for device: AudioObjectID) -> String? { nil }
     nonisolated func deviceID(forUID uid: String) -> AudioObjectID? { nil }
+    nonisolated func isOutputActive(onDevice device: AudioObjectID) -> Bool { true }
     nonisolated func volume(onDevice device: AudioObjectID) -> Float32? {
         guard let current = currentVolume(), current.device == device else { return nil }
         return current.volume
@@ -106,6 +109,20 @@ struct LiveMediaVolumeHAL: MediaVolumeHAL {
         var addr = Self.vmvc
         let status = AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &volume)
         return status == noErr ? volume : nil
+    }
+
+    nonisolated func isOutputActive(onDevice device: AudioObjectID) -> Bool {
+        guard device != AudioObjectID(kAudioObjectUnknown) else { return true }
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &running)
+        // Fail open (true) if unreadable so ducking still works when HAL omits it.
+        return status == noErr ? running != 0 : true
     }
 
     nonisolated func deviceHasVolumeControl(_ device: AudioObjectID) -> Bool {
@@ -240,6 +257,10 @@ final class MediaDuck: MediaDucking {
         }
         guard current.volume > 0.001 else {
             log.info("duck skipped — output already silent")
+            return
+        }
+        guard hal.isOutputActive(onDevice: current.device) else {
+            log.info("duck skipped — no audio playing on default output")
             return
         }
         guard hal.setVolume(0.0, onDevice: current.device) else {

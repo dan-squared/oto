@@ -67,6 +67,15 @@ struct AccessibilityRow: View {
                     help: "Open System Settings → Privacy & Security → Accessibility"
                 ) {
                     uiState.requestAccessibilityPrompt()
+                    uiState.refreshPermissions()
+                    // macOS silently suppresses repeat AXIsProcessTrustedWithOptions
+                    // prompts once dismissed or unchecked. Deep-link directly to
+                    // Privacy & Security → Accessibility so Allow is never a dead-end.
+                    if !uiState.axTrusted,
+                       let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                    {
+                        SettingsLinkOpener.open([url])
+                    }
                     Task {
                         try? await Task.sleep(for: .seconds(2))
                         uiState.refreshPermissions()

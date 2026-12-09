@@ -129,6 +129,8 @@ actor CohereSpeechService: SpeechServing {
     private var loadedDirectory: URL?
     private var loadTask: Task<CoherePipeline.LoadedModels, Error>?
     private var loadGeneration: UInt64 = 0
+    private var sessionGeneration: UInt64 = 0
+    private var isSessionActive = false
     private var transcribeTask: Task<CoherePipeline.TranscriptionResult, Error>?
     private var idleUnloadTask: Task<Void, Never>?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
@@ -153,10 +155,15 @@ actor CohereSpeechService: SpeechServing {
         )
         source.setEventHandler { [weak self] in
             guard let self else { return }
-            Task { await self.unloadModels(reason: "memory pressure") }
+            Task { await self.handleMemoryPressure() }
         }
         source.resume()
         memoryPressureSource = source
+    }
+
+    private func handleMemoryPressure() {
+        guard !isSessionActive else { return }
+        unloadModels(reason: "memory pressure")
     }
 
     /// Inspects mic permission and local model availability ONLY (never downloads),
@@ -164,10 +171,14 @@ actor CohereSpeechService: SpeechServing {
     func prepare() async throws {
         startMemoryPressureObserver()
         cancelIdleUnload()
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+        isSessionActive = true
 
         var prepared = false
         defer {
-            if !prepared {
+            if !prepared, sessionGeneration == gen {
+                isSessionActive = false
                 relay.reset()
                 scheduleIdleUnload()
             }
@@ -176,13 +187,15 @@ actor CohereSpeechService: SpeechServing {
         guard await permissions.ensureMicrophone() else {
             throw SpeechReadiness.microphoneDenied
         }
+        guard sessionGeneration == gen else { throw CancellationError() }
 
         guard let modelDir = modelManager.installedModelDirectoryIfReady() else {
             let modelState = await modelManager.state
+            guard sessionGeneration == gen else { throw CancellationError() }
             if modelState.isBusy {
-                throw SpeechReadiness.assetsPreparing
+                throw SpeechSessionError.engineFailure("Cohere model is downloading — wait for it to finish in Settings.")
             }
-            throw SpeechReadiness.assetsNotPrepared
+            throw SpeechSessionError.engineFailure("Cohere model not downloaded — download it in Settings.")
         }
 
         collector.begin()
@@ -198,12 +211,18 @@ actor CohereSpeechService: SpeechServing {
     }
 
     func finish() async throws -> String {
+        let gen = sessionGeneration
         let (samples, convFail) = collector.finishAndDrain()
         let dropped = relay.droppedBufferCount()
         let delivered = relay.deliveredBufferCount()
         relay.reset()
 
-        defer { scheduleIdleUnload() }
+        defer {
+            if sessionGeneration == gen {
+                isSessionActive = false
+                scheduleIdleUnload()
+            }
+        }
 
         if delivered == 0 {
             throw SpeechSessionError.noAudioCaptured
@@ -223,8 +242,13 @@ actor CohereSpeechService: SpeechServing {
         let models: CoherePipeline.LoadedModels
         do {
             models = try await resolveModels()
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw SpeechSessionError.engineFailure(error.localizedDescription)
+        }
+        guard sessionGeneration == gen else {
+            throw CancellationError()
         }
 
         let language: CohereAsrConfig.Language? = languageProvider().cohereCode.flatMap {
@@ -261,6 +285,8 @@ actor CohereSpeechService: SpeechServing {
     }
 
     func cancel() async {
+        sessionGeneration &+= 1
+        isSessionActive = false
         transcribeTask?.cancel()
         transcribeTask = nil
         collector.cancelAndDiscard()
@@ -357,22 +383,29 @@ actor CohereSpeechService: SpeechServing {
         guard let modelDir = modelManager.installedModelDirectoryIfReady() else {
             let modelState = await modelManager.state
             if modelState.isBusy {
-                throw SpeechReadiness.assetsPreparing
+                throw SpeechSessionError.engineFailure("Cohere model is downloading — wait for it to finish in Settings.")
             }
-            throw SpeechReadiness.assetsNotPrepared
+            throw SpeechSessionError.engineFailure("Cohere model not downloaded — download it in Settings.")
         }
         ensureLoading(from: modelDir)
         let gen = loadGeneration
         guard let task = loadTask else {
             throw SpeechSessionError.engineFailure("Could not initialize Cohere model loader.")
         }
-        let models = try await task.value
-        guard self.loadGeneration == gen, !Task.isCancelled else {
-            throw CancellationError()
+        do {
+            let models = try await task.value
+            guard self.loadGeneration == gen, !Task.isCancelled else {
+                throw CancellationError()
+            }
+            self.loadedModels = models
+            self.loadTask = nil
+            return models
+        } catch {
+            if self.loadGeneration == gen {
+                self.loadTask = nil
+            }
+            throw error
         }
-        self.loadedModels = models
-        self.loadTask = nil
-        return models
     }
 
     private func cancelIdleUnload() {

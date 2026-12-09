@@ -281,7 +281,9 @@ struct ShortcutRecorderModifier: ViewModifier {
             // owns the gesture from here); priority order below is unchanged.
             box.flags.stepKeyDown()
             // Tab moves focus (bubbled); everything else is consumed.
-            if event.keyCode == UInt16(kVK_Tab), event.modifierFlags.isEmpty {
+            if event.keyCode == UInt16(kVK_Tab),
+               event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
+            {
                 return event
             }
             let outcome = ShortcutRecorderRules.classify(

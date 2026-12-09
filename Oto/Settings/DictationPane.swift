@@ -114,7 +114,9 @@ struct DictationPane: View {
                             }
                         }
                     }
-                    OtoPanelNote(uiState.speechReady ? uiState.languageText : (uiState.prepareFeedback ?? uiState.readinessText))
+                    if !uiState.speechReady {
+                        OtoPanelNote(uiState.prepareFeedback ?? uiState.readinessText)
+                    }
 
                 case .cohereNano:
                     Picker("Language", selection: cohereLanguageSelection) {
@@ -142,6 +144,7 @@ struct DictationPane: View {
             .onAppear {
                 // Re-sync shortcuts, permissions, audio inputs, and fn key
                 // system usage on every visit without resetting hoisted state.
+                dispatch.refreshAvailability()
                 syncFromDispatch()
                 uiState.refreshPermissions()
                 uiState.refreshMicrophones()
@@ -164,20 +167,32 @@ struct DictationPane: View {
                 // Settings was silent about it (only onboarding said so). One
                 // short line, same weight as the conditional warning below,
                 // naming the key as recorded — never a hard-coded glyph.
-                Label(
-                    "Double-tap \(KeyNames.shortLabel(for: holdKind)) to record without holding.",
-                    systemImage: "hand.tap"
-                )
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("DoubleTapHint")
+                if holdKind != .unassigned {
+                    Label(
+                        "Double-tap \(KeyNames.shortLabel(for: holdKind)) to record without holding.",
+                        systemImage: "hand.tap"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("DoubleTapHint")
+                }
 
                 if requiresAccessibility && !uiState.axTrusted {
-                    Label("Requires Accessibility", systemImage: "hand.raised")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 8) {
+                        Label("Requires Accessibility", systemImage: "hand.raised")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        Button("Accessibility Settings") {
+                            uiState.requestAccessibilityPrompt()
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                SettingsLinkOpener.open([url])
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
 
                 if usesFnKey && fnUsage != .none {
@@ -276,6 +291,7 @@ struct DictationPane: View {
                     capturePopoverSlot = slot
                 }
             )
+            .disabled(capturePopoverSlot != nil && capturePopoverSlot != slot)
             .help("Click to record a shortcut")
             .popover(isPresented: capturePopoverBinding(for: slot), arrowEdge: .top) {
                 ShortcutCapturePopover(

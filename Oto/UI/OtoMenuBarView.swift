@@ -126,7 +126,7 @@ struct OtoMenuBarView: View {
                 if snippets.snippets.count > Self.maxMenuSnippets {
                     Divider()
                     Button("Show All in Settings…") {
-                        settings.show()
+                        settings.show(pane: .snippets)
                     }
                 }
             }

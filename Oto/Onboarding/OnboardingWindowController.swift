@@ -40,11 +40,17 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     nonisolated static let minimumWidth: CGFloat = 620
     nonisolated static let minimumHeight: CGFloat = 420
 
-    init(dispatch: ShortcutDispatch, uiState: SettingsUIState) {
+    init(
+        dispatch: ShortcutDispatch,
+        uiState: SettingsUIState,
+        hadSparkleLaunchedBefore: Bool = false
+    ) {
         self.dispatch = dispatch
         self.uiState = uiState
+        self.hadSparkleLaunchedBefore = hadSparkleLaunchedBefore
     }
 
+    private let hadSparkleLaunchedBefore: Bool
     private(set) var isPresented = false
     var onClose: (() -> Void)?
 
@@ -58,7 +64,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         // Returning users who already have local Oto data, prior app defaults,
         // or both permissions already granted shouldn't be ambushed by
         // onboarding after an update even if onboardingVersion was never saved.
-        if Self.hasExistingUserData() {
+        if Self.hasExistingUserData(hadSparkleLaunchedBefore: self.hadSparkleLaunchedBefore) {
             OnboardingStore.markSeen()
             OnboardingStore.clearProgress()
             return
@@ -66,13 +72,17 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         self.show(activating: true)
     }
 
-    private static func hasExistingUserData(defaults: UserDefaults = .standard) -> Bool {
-        if defaults.bool(forKey: "SUHasLaunchedBefore") {
+    private static func hasExistingUserData(
+        hadSparkleLaunchedBefore: Bool = false,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        if hadSparkleLaunchedBefore {
             return true
         }
         let ignoredKeys: Set<String> = [
             OnboardingStore.key,
             OnboardingStore.stepKey,
+            DockVisibility.defaultsKey,
         ]
         if let bundleID = Bundle.main.bundleIdentifier,
            let domain = defaults.persistentDomain(forName: bundleID),

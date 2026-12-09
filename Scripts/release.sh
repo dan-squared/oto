@@ -150,15 +150,19 @@ elif [[ -x "$GEN" ]]; then
     echo "    signed appcast written to $SITE_APPCAST"
     cp "$SITE_APPCAST" "$UPDATES/appcast.xml"
   else
-    echo "WARNING: generate_appcast failed (EdDSA private key missing from Keychain/SPARKLE_KEY_FILE)." >&2
-    echo "         DMG and zip are still ready; re-run with SPARKLE_KEY_FILE once your key is available." >&2
+    echo "ERROR: generate_appcast failed (EdDSA private key missing from Keychain/SPARKLE_KEY_FILE)." >&2
+    if [[ "${ALLOW_UNSIGNED_APPCAST:-0}" != "1" ]]; then
+      exit 1
+    fi
   fi
 else
-  echo "WARNING: generate_appcast not found. Set SPARKLE_BIN or build in Xcode first." >&2
+  echo "ERROR: generate_appcast not found. Set SPARKLE_BIN or build in Xcode first." >&2
+  if [[ "${ALLOW_UNSIGNED_APPCAST:-0}" != "1" ]]; then
+    exit 1
+  fi
 fi
 
 SITE_UPDATES="$ROOT/site/public/updates"
-rm -rf "$SITE_UPDATES"
 mkdir -p "$SITE_UPDATES"
 cp "$ZIP" "$SITE_UPDATES/"
 for delta in "$UPDATES"/Oto"${BUILD_NUMBER}"-*.delta; do

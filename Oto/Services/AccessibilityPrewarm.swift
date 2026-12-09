@@ -54,6 +54,10 @@ enum AccessibilityPrewarm: Sendable {
     /// Fire-and-forget: the caller is on the press path and must not wait
     /// on another app's AX server.
     nonisolated static func armInBackground(pid: pid_t, bundleID: String?) {
+        // Never query our own PID from a background thread: macOS short-circuits
+        // in-process AX calls directly into NSHostingView/SwiftUI on the calling
+        // thread, crashing Swift 6 @MainActor isolation assertions (SIGTRAP).
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
         DispatchQueue.global(qos: .utility).async {
             let first = arm(pid: pid, bundleID: bundleID)
             if first.trusted, first.pull == AXError.noValue.rawValue {
@@ -80,7 +84,7 @@ enum AccessibilityPrewarm: Sendable {
     /// `.attributeUnsupported`.
     @discardableResult
     nonisolated static func arm(pid: pid_t, bundleID: String?) -> Outcome {
-        guard pid > 0, AXIsProcessTrusted() else {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, AXIsProcessTrusted() else {
             return Outcome(trusted: false, manual: 0, enhanced: 0, pull: 0)
         }
         let app = AXUIElementCreateApplication(pid)

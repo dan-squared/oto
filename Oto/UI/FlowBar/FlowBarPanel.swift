@@ -327,7 +327,13 @@ final class FlowBarPanel {
     }
 
     /// Instant content restore (a new state preempts a mid-fade hide).
+    /// Cancels any in-flight `fadeContentOut` animator transaction so the
+    /// pending fade never completes and leaves a live pill at alpha == 0.
     func restoreContentAlpha() {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            content.animator().alphaValue = 1
+        }
         content.alphaValue = 1
     }
 
@@ -352,7 +358,7 @@ final class FlowBarPanel {
         setLiveValues(nil)
         content.suspendAnimations()
         panel.orderOut(nil)
-        content.alphaValue = 1
+        restoreContentAlpha()
         pinnedSessionID = nil
         pinnedScreen = nil
         currentSlot = nil
@@ -365,6 +371,7 @@ final class FlowBarPanel {
         setLiveValues(nil)
         content.suspendAnimations()
         panel.orderOut(nil)
+        restoreContentAlpha()
         pinnedSessionID = nil
         pinnedScreen = nil
         currentSlot = nil

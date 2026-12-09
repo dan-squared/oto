@@ -15,6 +15,7 @@ actor RoutingSpeechService: SpeechServing {
     private let cohere: any SpeechServing
     private let engineProvider: @Sendable () -> SpeechEngine
     private var activeEngine: SpeechEngine?
+    private var sessionGeneration: UInt64 = 0
 
     init(
         apple: any SpeechServing,
@@ -27,23 +28,33 @@ actor RoutingSpeechService: SpeechServing {
     }
 
     func prepare() async throws {
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         let chosen = engineProvider()
         activeEngine = chosen
         do {
             try await service(for: chosen).prepare()
         } catch {
-            activeEngine = nil
+            if sessionGeneration == gen {
+                activeEngine = nil
+            }
             throw error
         }
     }
 
     func finish() async throws -> String {
+        let gen = sessionGeneration
         let engine = activeEngine ?? engineProvider()
-        defer { activeEngine = nil }
+        defer {
+            if sessionGeneration == gen {
+                activeEngine = nil
+            }
+        }
         return try await service(for: engine).finish()
     }
 
     func cancel() async {
+        sessionGeneration &+= 1
         let engine = activeEngine ?? engineProvider()
         activeEngine = nil
         await service(for: engine).cancel()

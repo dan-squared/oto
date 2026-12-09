@@ -429,7 +429,7 @@ struct OtoStatusAction: View {
     var body: some View {
         Button(action: action) {
             OtoStatusFace(
-                text: busy ? "Preparing…" : text,
+                text: busy && text.isEmpty ? "Preparing…" : text,
                 tone: tone,
                 fill: hovering && !busy ? hoverFill : fill
             )

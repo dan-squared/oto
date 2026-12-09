@@ -19,6 +19,14 @@ protocol AudioCaptureServing: Sendable {
     /// Realtime-safe on the real service (lock-guarded, never touches
     /// actor state); scriptable on the fake.
     func sessionPeakAmplitude() async -> Float
+    /// True once at least one non-empty PCM buffer has arrived since `start`.
+    /// Distinguishes digital silence on a live mic from a dead/zombie mic that
+    /// delivered 0 buffers so `noAudioCaptured` is never masked by silent-skip.
+    func hasReceivedAudio() async -> Bool
+}
+
+extension AudioCaptureServing {
+    func hasReceivedAudio() async -> Bool { true }
 }
 
 /// Scriptable fake for Phase 1 coordinator tests. No audio hardware used.
@@ -32,6 +40,7 @@ actor FakeAudioCapture: AudioCaptureServing {
     /// default so every existing test keeps the full transcription path;
     /// silent tests set ~0.
     var stubPeak: Float = 1.0
+    var stubReceivedAudio: Bool = true
 
     private(set) var startCalls = 0
     private(set) var stopCalls = 0
@@ -75,6 +84,10 @@ actor FakeAudioCapture: AudioCaptureServing {
 
     func stop() async {
         stopCalls += 1
+    }
+
+    func hasReceivedAudio() async -> Bool {
+        stubReceivedAudio
     }
 
     func cancel() async {

@@ -92,7 +92,8 @@ struct DictionaryPane: View {
             isPresented: $showClearDictionaryConfirm,
             titleVisibility: .visible
         ) {
-            Button("Delete \(dictionary.rules.count) rules", role: .destructive) {
+            let count = dictionary.rules.count
+            Button("Delete \(count) \(count == 1 ? "rule" : "rules")", role: .destructive) {
                 Task {
                     await dictionary.clearAll()
                     pushRules()

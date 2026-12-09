@@ -363,7 +363,7 @@ enum EditableFocus: Equatable, Sendable {
     ///   Codex when a composer is auto-focused on launch before the first key
     ///   is typed), returns `false` so verdict stays `.unknown` and dictation
     ///   pastes on the first try without requiring the user to type first.
-    nonisolated static func appHasLiveAXWithoutFocus(pid: pid_t) -> Bool {
+    nonisolated static func appHasLiveAXWithoutFocus(pid: pid_t, onlyWhenWindowless: Bool = false) -> Bool {
         guard pid > 0 else { return false }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, axTimeoutSeconds)
@@ -381,6 +381,7 @@ enum EditableFocus: Equatable, Sendable {
             let isRegularApp = NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
             return isRegularApp
         }
+        guard !onlyWhenWindowless else { return false }
 
         var focusedWindowRaw: CFTypeRef?
         let focusedWinError = AXUIElementCopyAttributeValue(
@@ -541,7 +542,17 @@ struct LiveFocusCheck: FocusChecking {
         // runs OFF the cooperative pool (blocking C call), the timer on it;
         // ResumeGate admits exactly one winner, and the worker cancels the
         // timeout task immediately upon completion.
-        await withCheckedContinuation { continuation in
+        // Self-PID AX queries short-circuit in-process directly into AppKit /
+        // SwiftUI on the calling thread, crashing Swift 6 @MainActor checks if
+        // invoked on a background queue. Run them on @MainActor instead.
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            let reader = self.reader
+            let bundleID = FocusBundle.bundleID(for: pid)
+            let read = await MainActor.run { reader(pid) }
+            Self.logVerdict(pid: pid, read: read, timedOut: false, bundleID: bundleID)
+            return read.verdict
+        }
+        return await withCheckedContinuation { continuation in
             let gate = ResumeGate()
             let reader = self.reader
             let bundleID = FocusBundle.bundleID(for: pid)
@@ -637,8 +648,8 @@ struct LiveFocusCheck: FocusChecking {
             )
         }
         guard focusError == .success else {
-            let liveWithoutFocus = (!justWokeTree && focusError == .noValue && !VoidShells.isVoidShell(bundleID: bundleID))
-                ? EditableFocus.appHasLiveAXWithoutFocus(pid: pid)
+            let liveWithoutFocus = (focusError == .noValue && !VoidShells.isVoidShell(bundleID: bundleID))
+                ? EditableFocus.appHasLiveAXWithoutFocus(pid: pid, onlyWhenWindowless: justWokeTree)
                 : false
             return FocusRead(
                 verdict: EditableFocus.verdictForFocusError(

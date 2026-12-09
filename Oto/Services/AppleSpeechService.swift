@@ -170,10 +170,11 @@ actor AppleSpeechService: SpeechServing {
             await cancel()
         }
         sessionGeneration &+= 1
+        let gen = sessionGeneration
 
         var prepared = false
         defer {
-            if !prepared {
+            if !prepared, sessionGeneration == gen {
                 relay.reset()
             }
         }
@@ -182,6 +183,7 @@ actor AppleSpeechService: SpeechServing {
         guard await permissions.ensureMicrophone() else {
             throw SpeechReadiness.microphoneDenied
         }
+        guard sessionGeneration == gen else { throw CancellationError() }
 
         guard SpeechTranscriber.isAvailable else {
             throw SpeechReadiness.unsupportedLocale
@@ -241,6 +243,7 @@ actor AppleSpeechService: SpeechServing {
             LocaleSnapshotCache.shared.store(supported: supported, installed: installed)
         }
         guard readiness == .ready else { throw readiness }
+        guard sessionGeneration == gen else { throw CancellationError() }
 
         // 4. Build the single-analyzer session with lingering model retention
         // and user-initiated priority for responsive consecutive dictations.
@@ -266,6 +269,10 @@ actor AppleSpeechService: SpeechServing {
             PerfTrace.end(.engineWarm, tWarm)
             throw SpeechSessionError.engineFailure(error.localizedDescription)
         }
+        guard sessionGeneration == gen else {
+            PerfTrace.end(.engineWarm, tWarm)
+            throw CancellationError()
+        }
 
         let stream = feedBox.createStream()
         feedBox.configure(format: format)
@@ -281,14 +288,23 @@ actor AppleSpeechService: SpeechServing {
             try await analyzer.start(inputSequence: stream)
         } catch {
             PerfTrace.end(.engineWarm, tWarm)
-            feedBox.finishInput()
-            await analyzer.cancelAndFinishNow()
-            let task = resultTask
-            resultTask = nil
-            task?.cancel()
-            await task?.value
-            teardown()
+            if sessionGeneration == gen {
+                feedBox.finishInput()
+                await analyzer.cancelAndFinishNow()
+                let task = resultTask
+                resultTask = nil
+                task?.cancel()
+                await task?.value
+                teardown()
+            } else {
+                await analyzer.cancelAndFinishNow()
+            }
             throw SpeechSessionError.engineFailure(error.localizedDescription)
+        }
+        guard sessionGeneration == gen else {
+            PerfTrace.end(.engineWarm, tWarm)
+            await analyzer.cancelAndFinishNow()
+            throw CancellationError()
         }
 
         // Attach AFTER the stream exists: pre-attach audio buffered in the

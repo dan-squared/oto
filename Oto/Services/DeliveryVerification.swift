@@ -97,7 +97,12 @@ extension DeliveryChecking {
     /// 300ms timeout guard so hung AX IPC in another app can never freeze the
     /// UI or HID event tap.
     nonisolated func probeAsync(for pid: pid_t) async -> DeliveryProbe {
-        await DeliveryProbeRunner.run(timeoutNanoseconds: LiveDeliveryCheck.probeTimeoutNanoseconds) {
+        // Self-PID AX queries short-circuit in-process into AppKit/SwiftUI on
+        // the calling thread; run on @MainActor to avoid SIGTRAP.
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            return await MainActor.run { self.probe(for: pid) }
+        }
+        return await DeliveryProbeRunner.run(timeoutNanoseconds: LiveDeliveryCheck.probeTimeoutNanoseconds) {
             self.probe(for: pid)
         }
     }

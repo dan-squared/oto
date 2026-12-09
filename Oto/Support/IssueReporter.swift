@@ -15,12 +15,15 @@ import os
 nonisolated enum IssueReporter {
     private static let log = Logger(subsystem: "app.Oto", category: "issues")
     private static let maxReports = 10
+    private nonisolated(unsafe) static var installed = false
     private nonisolated(unsafe) static var previousHandler: (@convention(c) (NSException) -> Void)?
 
     /// Install once, before any scene or probe work. Chains any prior
     /// handler and runs nonisolated so background-thread NSExceptions never
     /// trap on MainActor isolation checks before writing the report.
     static func install() {
+        guard !installed else { return }
+        installed = true
         previousHandler = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler { exception in
             IssueReporter.write(exception)

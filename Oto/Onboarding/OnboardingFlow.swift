@@ -142,6 +142,7 @@ final class OnboardingFlow {
                 if self.uiState.micPermission == .denied {
                     SettingsLinkOpener.open(MicSettingsLink.candidates())
                     self.refreshPermissionGate()
+                    self.startPermissionPollingIfNeeded()
                 } else {
                     self.micPromptTask?.cancel()
                     self.micPromptTask = Task {

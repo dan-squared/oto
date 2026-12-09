@@ -307,6 +307,15 @@ final class ShortcutDispatch {
             log.info("save blocked for \(slot == .hold ? "hold" : "hands-free", privacy: .public): \(String(describing: fixed.kind), privacy: .public) vs other \(String(describing: other.kind), privacy: .public)")
             return .blocked
         }
+        // Also prevent duplicating or colliding with any configured AI Transform shortcut.
+        let transformShortcuts = TransformShortcuts.load()
+        for preset in TransformPreset.allCases {
+            let tKind = transformShortcuts.kind(for: preset)
+            if fixed.kind.conflictsWith(tKind) {
+                log.info("save blocked for \(slot == .hold ? "hold" : "hands-free", privacy: .public): conflicts with transform \(preset.rawValue, privacy: .public)")
+                return .blocked
+            }
+        }
         cancelActiveSession()
         if slot == .hold {
             configuration.hold = fixed

@@ -8,6 +8,7 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 import os
+import Synchronization
 
 /// Hidden A/B seam for keystroke-shape experiments (8b Slice 3): three
 /// UserDefaults keys with today-value defaults. Read once at composition
@@ -364,9 +365,10 @@ final class RealTextInsertion: TextInserting {
         case .refused(let result):
             return result
         case .ready(let pid):
+            let caretOpaque = CaretOpaqueApps.isOpaque(target.bundleIdentifier)
             let formatted = SmartSpacing.apply(
                 to: text,
-                characterBeforeCaret: events.charBeforeCaret(pid)
+                characterBeforeCaret: caretOpaque ? nil : events.charBeforeCaret(pid)
             )
             if let direct = await postDirectIfPreferred(formatted, pid: pid, context: .insert) {
                 return direct
@@ -375,7 +377,7 @@ final class RealTextInsertion: TextInserting {
             let receipt = placeOnClipboard(formatted)
             return await postPlacedText(
                 formatted, pid: pid, saved: saved, receipt: receipt, context: .insert,
-                caretOpaque: CaretOpaqueApps.isOpaque(target.bundleIdentifier)
+                caretOpaque: caretOpaque
             )
         }
     }
@@ -834,6 +836,15 @@ final class RealTextInsertion: TextInserting {
         } else {
             probe = .unavailable
         }
+        // Re-verify frontmost after async clipboard/delivery probes so focus
+        // loss during retry never posts Cmd+V into Oto or a switched app.
+        guard !events.otoFrontmost(),
+              frontPID == nil || events.frontmostPID() == frontPID
+        else {
+            log.error("retry: focus moved away during probe, failing closed")
+            restoreIfStillOwned(saved: saved, receipt: receipt)
+            return .refusedOtoFrontmost
+        }
         PasteKeycodeResolver.warmLayoutCacheOnMainThread()
         guard await events.postPaste() else {
             log.info("retry: no keystroke created")
@@ -1093,11 +1104,18 @@ final class RealTextInsertion: TextInserting {
 enum ChromiumRaceDetector: Sendable {
     nonisolated static let affectedMajors: ClosedRange<Int> = 155...156
 
+    nonisolated private static let cache = Mutex<[URL: Bool]>([:])
+
     nonisolated static func shouldTypeInsteadOfPaste(pid: pid_t) -> Bool {
         guard let bundleURL = NSRunningApplication(processIdentifier: pid)?.bundleURL else {
             return false
         }
-        return hasClipboardRace(bundleURL: bundleURL)
+        if let cached = cache.withLock({ $0[bundleURL] }) {
+            return cached
+        }
+        let result = hasClipboardRace(bundleURL: bundleURL)
+        cache.withLock { $0[bundleURL] = result }
+        return result
     }
 
     nonisolated static func hasClipboardRace(bundleURL: URL) -> Bool {
@@ -1111,17 +1129,26 @@ enum ChromiumRaceDetector: Sendable {
         }
         for framework in frameworks where framework.lastPathComponent.hasSuffix("Framework.framework") {
             let versionsDir = framework.appendingPathComponent("Versions", isDirectory: true)
+            // Resolve the active `Current` symlink first so updated Chrome 157+
+            // with a leftover `156.x` sibling directory isn't misclassified.
+            let currentURL = versionsDir.appendingPathComponent("Current")
+            if let resolved = try? FileManager.default.destinationOfSymbolicLink(atPath: currentURL.path),
+               let major = chromiumMajorVersion(URL(fileURLWithPath: resolved).lastPathComponent)
+            {
+                if affectedMajors.contains(major) {
+                    return true
+                }
+                continue
+            }
             guard let versions = try? FileManager.default.contentsOfDirectory(
                 at: versionsDir,
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ) else { continue }
-            for version in versions {
-                if let major = chromiumMajorVersion(version.lastPathComponent),
-                   affectedMajors.contains(major)
-                {
-                    return true
-                }
+            if let highest = versions.compactMap({ chromiumMajorVersion($0.lastPathComponent) }).max(),
+               affectedMajors.contains(highest)
+            {
+                return true
             }
         }
         return false

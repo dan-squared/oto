@@ -229,6 +229,7 @@ final class FlowBarController {
         analyzerRecording = false
         panel?.cancelSnapFeedback()
         panel?.hide()
+        modal.hide()
         permission.hide()
         // Per-run dedup state resets on stop so a restart never inherits stale latches.
         lastRouteKey = nil
@@ -300,7 +301,9 @@ final class FlowBarController {
         let recovery = await coordinator.recoveryText()
         let baseProjection = FlowBarProjection.project(state, recoveryAvailable: recovery != nil)
         if baseProjection.state != .hidden {
-            // Any live session supersedes a latched message outright.
+            // Any live session supersedes a latched message or open Catcher
+            // outright so the pill never collides with a stale Catcher card.
+            modal.hide()
             overLimitText = nil
             overLimitUntil = nil
             failureText = nil
@@ -520,8 +523,9 @@ final class FlowBarController {
         // Mic gate: denied owns the card, never the pill — not even during
         // starting (the flash this kills: preparing bars showed for the
         // whole audio.start + speech.prepare window before the failure
-        // existed). Card lifecycle stays in syncPermissionModal.
-        if isMicDenied() {
+        // existed). Non-mic surfaces (Apple Intelligence transforms and
+        // message notices) still render normally.
+        if isMicDenied(), projection.workText == nil, projection.state != .message {
             panel?.hide()
             return
         }

@@ -105,7 +105,8 @@ struct HistoryPane: View {
             isPresented: $showClearConfirm,
             titleVisibility: .visible
         ) {
-            Button("Delete \(history.entries.count) entries", role: .destructive) {
+            let count = history.entries.count
+            Button("Delete \(count) \(count == 1 ? "entry" : "entries")", role: .destructive) {
                 Task {
                     await history.clearAll()
                     historyPage = 1
@@ -120,7 +121,8 @@ struct HistoryPane: View {
             isPresented: $showDisableConfirm,
             titleVisibility: .visible
         ) {
-            Button("Delete \(history.entries.count) entries", role: .destructive) {
+            let count = history.entries.count
+            Button("Delete \(count) \(count == 1 ? "entry" : "entries")", role: .destructive) {
                 Task { await history.clearAll() }
                 historyEnabled = false
                 historyPage = 1
@@ -128,7 +130,9 @@ struct HistoryPane: View {
             Button("Turn off, keep entries") {
                 historyEnabled = false
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                publishAccessory()
+            }
         } message: {
             Text("Off stops new saves. Existing entries stay on this Mac until cleared.")
         }
@@ -174,7 +178,7 @@ struct HistoryPane: View {
                 self.footerBar(filteredCount: filtered.count, pageCount: pageCount)
             }
         }
-        .background(OtoPalette.settingsGround)
+        .background(Color.clear)
     }
 
     private func footerBar(filteredCount: Int, pageCount: Int) -> some View {
@@ -245,7 +249,7 @@ struct HistoryPane: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
-        .background(OtoPalette.settingsGround)
+        .background(Color.clear)
     }
 
     private var searchBar: some View {

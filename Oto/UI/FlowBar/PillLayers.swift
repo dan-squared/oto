@@ -511,13 +511,40 @@ final class PillContentView: NSView {
         for (i, dot) in chaseLayers.enumerated() {
             dot.position = CGPoint(x: dotsX + CGFloat(i) * VisualizerMath.chasePitch + VisualizerMath.chaseDot / 2, y: midY)
         }
-        if currentVisual != .work {
+        if currentVisual == .message {
+            let maxLabelW = max(0, width - VisualizerMath.messagePadding * 2)
+            var f = label.frame
+            let measured = ceil(VisualizerMath.measureWorkText(label.stringValue))
+                + VisualizerMath.messageTextSlack
+            f.size.width = min(max(ceil(label.fittingSize.width) + 2, measured), maxLabelW)
+            f.size.height = min(f.size.height, h)
+            f.origin.x = label.alignment == .center
+                ? (width - f.size.width) / 2
+                : VisualizerMath.messagePadding
+            f.origin.y = max(0, (h - f.size.height) / 2)
+            label.frame = f
+        } else if currentVisual == .work {
+            let measured = ceil(VisualizerMath.measureWorkText(label.stringValue))
+                + VisualizerMath.workTextSlack
+            let chromeTail = VisualizerMath.workPadding
+                + VisualizerMath.workSpinnerGap
+                + VisualizerMath.spinnerSize
+                + VisualizerMath.workPadding
+            let labelW = min(measured, max(0, width - chromeTail))
+            let labelH = min(label.frame.size.height, h)
+            label.frame = CGRect(
+                x: VisualizerMath.workPadding, y: max(0, (h - labelH) / 2),
+                width: labelW, height: labelH
+            )
+            spinner.setFrameOrigin(NSPoint(
+                x: VisualizerMath.workPadding + labelW + VisualizerMath.workSpinnerGap,
+                y: midY - VisualizerMath.spinnerSize / 2
+            ))
+        } else {
             spinner.setFrameOrigin(NSPoint(
                 x: dotsX + dotsBlock + 6.6,
                 y: midY - VisualizerMath.spinnerSize / 2
             ))
-        }
-        if currentVisual != .work && currentVisual != .message {
             label.frame = CGRect(
                 x: Self.padding, y: 0,
                 width: max(0, width - Self.padding * 2), height: h

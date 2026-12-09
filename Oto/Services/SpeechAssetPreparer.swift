@@ -8,7 +8,39 @@
 import Foundation
 import Network
 import Speech
+import Synchronization
 import os
+
+private final class ProgressThrottle: Sendable {
+    private let state = Mutex<(lastValue: Double?, lastEmit: ContinuousClock.Instant?)>((nil, nil))
+
+    nonisolated func shouldEmit(_ value: Double?) -> Bool {
+        let now = ContinuousClock.now
+        return state.withLock { s in
+            if s.lastEmit == nil {
+                s = (value, now)
+                return true
+            }
+            if let v = value, v >= 1.0, s.lastValue != v {
+                s = (v, now)
+                return true
+            }
+            if (value == nil) != (s.lastValue == nil) {
+                s = (value, now)
+                return true
+            }
+            if let v = value, let prev = s.lastValue, abs(v - prev) >= 0.01 {
+                s = (v, now)
+                return true
+            }
+            if let last = s.lastEmit, last.duration(to: now) >= .milliseconds(100) {
+                s = (value, now)
+                return true
+            }
+            return false
+        }
+    }
+}
 
 /// Snapshot of the current network path for speech asset downloads.
 nonisolated enum NetworkPathCondition: Equatable, Sendable {
@@ -155,28 +187,23 @@ nonisolated struct SpeechAssetPreparer: Sendable {
                 return .failed("No internet connection — connect to download this language.")
             }
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [probe]) {
-                var observations: [NSKeyValueObservation] = []
+                var observation: NSKeyValueObservation?
                 if let onProgress {
+                    let throttle = ProgressThrottle()
                     let reportProgress: @Sendable (Progress) -> Void = { progress in
                         guard !progress.isCancelled else { return }
-                        if progress.isIndeterminate || progress.fractionCompleted <= 0 {
-                            onProgress(nil)
-                        } else {
-                            onProgress(min(1, max(0, progress.fractionCompleted)))
+                        let value: Double? = (progress.isIndeterminate || progress.fractionCompleted <= 0)
+                            ? nil
+                            : min(1, max(0, progress.fractionCompleted))
+                        if throttle.shouldEmit(value) {
+                            onProgress(value)
                         }
                     }
-                    observations.append(
-                        request.progress.observe(\.fractionCompleted, options: [.initial, .new]) { progress, _ in
-                            reportProgress(progress)
-                        }
-                    )
-                    observations.append(
-                        request.progress.observe(\.completedUnitCount, options: [.new]) { progress, _ in
-                            reportProgress(progress)
-                        }
-                    )
+                    observation = request.progress.observe(\.fractionCompleted, options: [.initial, .new]) { progress, _ in
+                        reportProgress(progress)
+                    }
                 }
-                defer { observations.forEach { $0.invalidate() } }
+                defer { observation?.invalidate() }
 
                 try await withTaskCancellationHandler {
                     try await request.downloadAndInstall()

@@ -40,8 +40,8 @@ enum SettingsPane: String, Hashable, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .general: "gearshape"
-        case .dictation: "waveform"
-        case .dictionary: "character.book.closed"
+        case .dictation: "mic.fill"
+        case .dictionary: "text.book.closed.fill"
         case .snippets: "text.quote"
         case .history: "clock"
         case .privacy: "hand.raised.fill"
@@ -176,7 +176,6 @@ private struct RadianSettingsSidebarList: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @State private var hoveredPane: SettingsPane?
     @State private var highlightedPane: SettingsPane?
     @State private var rowFrames: [SettingsPane: CGRect] = [:]
     @State private var hasPlacedSelector = false
@@ -269,7 +268,6 @@ private struct RadianSettingsSidebarList: View {
 
     private func row(for pane: SettingsPane) -> some View {
         let isSelected = activeSelection == pane
-        let isHovered = hoveredPane == pane && !isSelected
 
         return Button {
             highlightedPane = pane
@@ -292,11 +290,6 @@ private struct RadianSettingsSidebarList: View {
             .frame(height: 38)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .background {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.primary.opacity(isHovered ? 0.07 : 0))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovered)
-            }
-            .background {
                 GeometryReader { proxy in
                     Color.clear.preference(
                         key: SidebarRowFramesKey.self,
@@ -306,13 +299,6 @@ private struct RadianSettingsSidebarList: View {
             }
         }
         .buttonStyle(SidebarRowPressStyle(reduceMotion: reduceMotion))
-        .onHover { hovering in
-            if hovering {
-                hoveredPane = pane
-            } else if hoveredPane == pane {
-                hoveredPane = nil
-            }
-        }
         .accessibilityLabel(pane.title)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
@@ -364,8 +350,6 @@ struct SettingsRoot: View {
 
     @State private var selection: SettingsPane = SettingsRoot.initialPane
     @State private var searchText = ""
-    @State private var visitedPanes: [SettingsPane] = [SettingsRoot.initialPane]
-    @State private var historyIndex = 0
     /// The visible pane's master control (switch or add button), rendered in
     /// the detail column's top-right corner. Panes publish; the root renders.
     @State private var chrome = SettingsChrome()
@@ -434,11 +418,11 @@ struct SettingsRoot: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            // Soften behind-window translucency so the window stays calm and
-            // legible while preserving Radian's frosted glass depth.
+            // Soften behind-window translucency with a subtle frosted veil so
+            // the window reads as calm frosted glass rather than raw transparency.
             colorScheme == .dark
-                ? Color(white: 0.13).opacity(0.55)
-                : Color(white: 0.96).opacity(0.62)
+                ? Color(white: 0.16).opacity(0.48)
+                : Color(white: 0.97).opacity(0.58)
         }
         .task {
             uiState.ensureLoaded()
@@ -458,6 +442,12 @@ struct SettingsRoot: View {
             searchText = text
         }
 #endif
+        .onReceive(NotificationCenter.default.publisher(for: .otoSelectSettingsPane)) { note in
+            guard let raw = note.object as? String,
+                  let pane = SettingsPane(rawValue: raw)
+            else { return }
+            self.select(pane)
+        }
         // Granting happens in System Settings, so coming back must refresh
         // permissions, audio devices, and speech readiness without flashing.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -485,50 +475,6 @@ struct SettingsRoot: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .font(.system(size: 13))
         .fontDesign(.rounded)
-    }
-
-    private struct SettingsSplitView: NSViewControllerRepresentable {        let sidebar: AnyView
-        let detail: AnyView
-
-        init<Sidebar: View, Detail: View>(sidebar: Sidebar, detail: Detail) {
-            self.sidebar = AnyView(sidebar)
-            self.detail = AnyView(detail)
-        }
-
-        func makeNSViewController(context: Context) -> SettingsSplitViewController {
-            let sidebarHost = NSHostingController(rootView: sidebar)
-            let detailHost = NSHostingController(rootView: detail)
-            sidebarHost.sizingOptions = []
-            detailHost.sizingOptions = []
-
-            let controller = SettingsSplitViewController()
-            controller.view.frame = NSRect(x: 0, y: 0, width: SettingsRoot.width, height: SettingsRoot.height)
-
-            let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarHost)
-            sidebarItem.minimumThickness = 170
-            sidebarItem.maximumThickness = 210
-            sidebarItem.canCollapse = false
-            controller.addSplitViewItem(sidebarItem)
-
-            let detailItem = NSSplitViewItem(viewController: detailHost)
-            detailItem.minimumThickness = SettingsRoot.minimumWidth - 170
-            controller.addSplitViewItem(detailItem)
-            controller.splitView.setPosition(SettingsRoot.sidebarWidth, ofDividerAt: 0)
-            return controller
-        }
-
-        func updateNSViewController(_ controller: SettingsSplitViewController, context: Context) {
-            (controller.splitViewItems.first?.viewController as? NSHostingController<AnyView>)?.rootView = sidebar
-            (controller.splitViewItems.dropFirst().first?.viewController as? NSHostingController<AnyView>)?.rootView = detail
-        }
-    }
-
-    private final class SettingsSplitViewController: NSSplitViewController {
-        override func viewDidAppear() {
-            super.viewDidAppear()
-            guard let window = view.window else { return }
-            window.contentMinSize = NSSize(width: SettingsRoot.minimumWidth, height: SettingsRoot.minimumHeight)
-        }
     }
 
     private var detailContent: some View {
@@ -622,37 +568,10 @@ struct SettingsRoot: View {
         }
     }
 
-    private func navigate(to destination: SettingsPane) {
-        self.select(destination)
-    }
-
-    /// The only place `selection` changes for a move: clears the old pane's
-    /// accessory, and records the visit for user-initiated moves so back/forward
-    /// see sidebar clicks without recording transient search auto-selections.
+    /// One selection path: clears the old pane's accessory before switching.
     private func select(_ destination: SettingsPane, recordHistory: Bool = true) {
         guard destination != self.selection else { return }
         self.chrome.publish(nil)
         self.selection = destination
-        guard recordHistory else { return }
-
-        if self.historyIndex < self.visitedPanes.count - 1 {
-            self.visitedPanes.removeSubrange((self.historyIndex + 1) ..< self.visitedPanes.count)
-        }
-        self.visitedPanes.append(destination)
-        self.historyIndex = self.visitedPanes.count - 1
-    }
-
-    private func moveBack() {
-        guard historyIndex > 0 else { return }
-        chrome.publish(nil)
-        historyIndex -= 1
-        selection = visitedPanes[historyIndex]
-    }
-
-    private func moveForward() {
-        guard historyIndex < visitedPanes.count - 1 else { return }
-        chrome.publish(nil)
-        historyIndex += 1
-        selection = visitedPanes[historyIndex]
     }
 }

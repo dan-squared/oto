@@ -35,12 +35,13 @@ jobs:
           VERSION="$(awk '/MARKETING_VERSION = / {gsub(/;/, "", $3); print $3; exit}' Oto.xcodeproj/project.pbxproj)"
           BUILD_NUMBER="$(awk '/CURRENT_PROJECT_VERSION = / {gsub(/;/, "", $3); print $3; exit}' Oto.xcodeproj/project.pbxproj)"
           PREBUILT_DMG="site/public/Oto-${VERSION}.dmg"
-          PREBUILT_ZIP="updates/Oto-${VERSION}-${BUILD_NUMBER}.zip"
+          PREBUILT_ZIP="site/public/updates/Oto-${VERSION}-${BUILD_NUMBER}.zip"
 
           if [[ -f "$PREBUILT_DMG" && -f "$PREBUILT_ZIP" ]]; then
             echo "Using pre-built, signed artifacts from commit ($PREBUILT_DMG, $PREBUILT_ZIP)"
-            mkdir -p build/release
+            mkdir -p build/release updates
             cp "$PREBUILT_DMG" "build/release/Oto-${VERSION}.dmg"
+            cp "$PREBUILT_ZIP" "updates/Oto-${VERSION}-${BUILD_NUMBER}.zip"
           else
             echo "Pre-built artifacts not found; building with Xcode..."
             xcodebuild -version

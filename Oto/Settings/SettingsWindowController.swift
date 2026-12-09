@@ -1,6 +1,10 @@
 import AppKit
 import SwiftUI
 
+extension Notification.Name {
+    static let otoSelectSettingsPane = Notification.Name("app.Oto.selectSettingsPane")
+}
+
 /// Owns the single Settings window. The full-size content style is present
 /// before the root view is attached, so the sidebar material runs behind the
 /// traffic lights just as it does in Firstlight.
@@ -16,11 +20,15 @@ final class OtoSettingsWindowController: NSObject, NSWindowDelegate {
         self.rootView = rootView
     }
 
-    func show() {
+    func show(pane: SettingsPane? = nil) {
         if window == nil { makeWindow() }
         guard let window else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        if let pane {
+            NotificationCenter.default.post(name: .otoSelectSettingsPane, object: pane.rawValue)
+        }
     }
 
     func close() {
@@ -47,7 +55,7 @@ final class OtoSettingsWindowController: NSObject, NSWindowDelegate {
         // eliminates NSHostingView's `invalidateSafeAreaInsets()` constraint
         // feedback loop when switching Settings panes.
         let visualEffect = NSVisualEffectView(frame: NSRect(origin: .zero, size: contentSize))
-        visualEffect.material = .hudWindow
+        visualEffect.material = .popover
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
         visualEffect.isEmphasized = false

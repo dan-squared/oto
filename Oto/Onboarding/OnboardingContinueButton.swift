@@ -129,7 +129,7 @@ struct OnboardingContinuePill: View {
         .focused(self.$focused)
         .overlay {
             if self.focused {
-                Capsule().stroke(OnboardingTheme.pillLabel.opacity(0.85), lineWidth: 2).padding(-4)
+                Capsule().stroke(Color.accentColor.opacity(0.9), lineWidth: 2).padding(-4)
             }
         }
         .opacity(self.spec.isEnabled ? 1 : 0.6)

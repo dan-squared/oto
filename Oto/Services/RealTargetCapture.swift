@@ -49,6 +49,10 @@ final class RealTargetCapture: TargetCapturing {
     }
 
     nonisolated private static func focusedWindowDisplayID(pid: pid_t) -> CGDirectDisplayID? {
+        // Never query our own PID off-main: macOS short-circuits in-process AX
+        // directly into AppKit/SwiftUI on the calling thread (SIGTRAP). Fall
+        // back to `mouseDisplayID()` instead.
+        guard pid != ProcessInfo.processInfo.processIdentifier else { return nil }
         // Without AX trust every query below fails closed → nil. That is the
         // correct outcome: an unknown screen must never block dictation.
         let axApp = AXUIElementCreateApplication(pid)

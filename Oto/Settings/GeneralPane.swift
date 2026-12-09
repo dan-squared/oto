@@ -29,9 +29,11 @@ enum DockVisibility {
     }
 
     @discardableResult
-    static func apply(shown: Bool, defaults: UserDefaults = .standard) -> Bool {
+    static func apply(shown: Bool, persist: Bool = true, defaults: UserDefaults = .standard) -> Bool {
         guard NSApp.setActivationPolicy(policy(for: shown)) else { return false }
-        defaults.set(shown, forKey: defaultsKey)
+        if persist {
+            defaults.set(shown, forKey: defaultsKey)
+        }
         return true
     }
 }

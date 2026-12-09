@@ -95,7 +95,12 @@ final class CatcherSurfaceView: NSView {
     var contentAlpha: CGFloat { content?.alphaValue ?? 1 }
 
     func setContentAlpha(_ alpha: CGFloat) {
-        content?.alphaValue = alpha
+        guard let content else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            content.animator().alphaValue = alpha
+        }
+        content.alphaValue = alpha
     }
 
     /// Ease the content up. Called after the morph's first beat (the

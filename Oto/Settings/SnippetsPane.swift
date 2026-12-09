@@ -123,7 +123,7 @@ struct SnippetsPane: View {
     private func dictationFootnote() -> OtoEmptyFootnote {
         let keys = KeyNames.chips(for: dispatch.configuration.hold.kind)
         return keys.isEmpty
-            ? OtoEmptyFootnote(lead: "Nothing inserts itself — open a snippet to copy it.")
+            ? OtoEmptyFootnote(lead: "Copy from the menu bar, or enable voice expansion per snippet.")
             : OtoEmptyFootnote(lead: "Dictate first, then save the words here. Your key is", keys: keys, tail: ".")
     }
 }
@@ -141,13 +141,23 @@ private struct SnippetEditor: View {
     @State private var bundleIDs: [String] = []
     @State private var voiceTriggerEnabled = false
     @State private var error: String?
+    @State private var copiedFeedback = false
 
     var body: some View {
         Form {
             Section("Snippet") {
                 TextField("Name", text: $name)
-                TextEditor(text: $expansion)
-                    .frame(minHeight: 90)
+                ZStack(alignment: .topLeading) {
+                    if expansion.isEmpty {
+                        Text("Expansion text…")
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 4)
+                            .padding(.leading, 5)
+                            .allowsHitTesting(false)
+                    }
+                    TextEditor(text: $expansion)
+                        .frame(minHeight: 90)
+                }
                 // Scope is picked, never typed (see DictionaryPane).
                 OtoAppScopePicker(isGlobal: $scopeGlobal, bundleIDs: $bundleIDs)
                 Toggle("Expand when dictated alone", isOn: $voiceTriggerEnabled)
@@ -161,7 +171,7 @@ private struct SnippetEditor: View {
             HStack {
                 Button("Cancel", role: .cancel) { onDone(false) }
                 Spacer()
-                Button("Copy expansion") { copyDraft() }
+                Button(copiedFeedback ? "Copied" : "Copy expansion") { copyDraft() }
                 Button("Save") { save() }
                     .buttonStyle(.borderedProminent)
             }
@@ -189,7 +199,13 @@ private struct SnippetEditor: View {
             error = "Enter the text to insert before copying."
             return
         }
+        error = nil
         ClipboardWrite.text(expansion)
+        copiedFeedback = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            copiedFeedback = false
+        }
     }
 
     private func save() {

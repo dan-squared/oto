@@ -65,7 +65,20 @@ nonisolated func failurePillText(_ failure: DictationFailure) -> String? {
     switch failure {
     case .audioCapture:
         return "Microphone error"
-    case .speechPreparation:
+    case .speechPreparation(let message):
+        let lower = message.localizedLowercase
+        if lower.contains("not downloaded") {
+            return "Model not downloaded"
+        }
+        if lower.contains("downloading") {
+            return "Downloading model…"
+        }
+        if lower.contains("preparing") {
+            return "Preparing speech…"
+        }
+        if lower.contains("prepare") || lower.contains("not prepared") {
+            return "Prepare speech in Settings"
+        }
         return "Speech unavailable"
     case .noAudioCaptured:
         return nil

@@ -1177,7 +1177,14 @@ nonisolated final class TapLifetime: Sendable {
                 h.stoppedSemaphore = stopped
                 h.callbackBox = box
             }
-            ready.signal()
+            // Signal readiness from INSIDE the running CFRunLoop so uninstall()
+            // can never call CFRunLoopStop(runLoop) before CFRunLoopRun() begins
+            // (which would drop the stop signal, block uninstall for 2s, and
+            // permanently leak the tap thread).
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+                ready.signal()
+            }
+            CFRunLoopWakeUp(runLoop)
 
             CFRunLoopRun()
 

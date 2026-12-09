@@ -390,7 +390,20 @@ actor DictationCoordinator {
             return "No audio detected"
         case .audioCapture:
             return "Microphone error"
-        case .speechPreparation:
+        case .speechPreparation(let detail):
+            let lower = detail.localizedLowercase
+            if lower.contains("not downloaded") {
+                return "Model not downloaded"
+            }
+            if lower.contains("downloading") {
+                return "Downloading model…"
+            }
+            if lower.contains("preparing") {
+                return "Preparing speech…"
+            }
+            if lower.contains("prepare") || lower.contains("not prepared") {
+                return "Prepare speech in Settings"
+            }
             return "Speech unavailable"
         case .targetGone:
             return hasRecovery ? "App closed · text kept" : "Target app closed"
@@ -480,8 +493,8 @@ actor DictationCoordinator {
             micReady = await PermissionsManager().ensureMicrophone()
         }
         if !micReady {
-            closePressToReady()
             guard currentSessionID == sessionID else { return }
+            closePressToReady()
             currentSessionID = nil
             state = .failed(context, .microphoneDenied)
             // No duck ever ran on this path, so the tone is audible now.
@@ -494,8 +507,8 @@ actor DictationCoordinator {
         do {
             try await audio.start()
         } catch {
-            closePressToReady()
             guard currentSessionID == sessionID else { return }
+            closePressToReady()
             currentSessionID = nil
             state = .failed(context, .audioCapture(error.localizedDescription))
             announce(.failed)
@@ -503,18 +516,24 @@ actor DictationCoordinator {
         }
 
         guard currentSessionID == sessionID else {
-            await audio.cancel()
+            // Only tear down if no newer session has already claimed audio;
+            // route through teardownTask so any subsequent begin() waits.
+            if currentSessionID == nil {
+                scheduleOrphanTeardown(audio: true, speech: false)
+            }
             return
         }
 
         do {
             try await speech.prepare()
         } catch {
-            closePressToReady()
             guard currentSessionID == sessionID else {
-                await audio.cancel()
+                if currentSessionID == nil {
+                    scheduleOrphanTeardown(audio: true, speech: false)
+                }
                 return
             }
+            closePressToReady()
             await audio.stop()
             // Suspension crossed: cancel may have won mid-stop. Re-check
             // before failing, or cancel gets overwritten (cancel-wins).
@@ -537,8 +556,9 @@ actor DictationCoordinator {
               let context = sessionContext,
               context.id == sessionID
         else {
-            await audio.cancel()
-            await speech.cancel()
+            if currentSessionID == nil {
+                scheduleOrphanTeardown(audio: true, speech: true)
+            }
             return
         }
 
@@ -592,18 +612,31 @@ actor DictationCoordinator {
         }
     }
 
+    private func scheduleOrphanTeardown(audio stopAudio: Bool, speech stopSpeech: Bool) {
+        let prior = teardownTask
+        teardownTask = Task { [weak self] in
+            await prior?.value
+            guard let self else { return }
+            if stopAudio { await self.audio.cancel() }
+            if stopSpeech { await self.speech.cancel() }
+        }
+    }
+
     /// Silent-skip decision: true only for whole-session silence with
-    /// enough recorded audio to trust the peak. Short sessions and any
-    /// session with voice always return false (full loader path).
+    /// enough recorded audio to trust the peak. Short sessions, dead/zombie
+    /// mics with zero delivered buffers, and any session with voice always
+    /// return false (full loader path, so `noAudioCaptured` surfaces honestly).
     /// Identity is re-checked by the caller after this suspends.
     private func shouldSkipTranscription(context: SessionContext) async -> Bool {
         guard let began = recordingBeganAt,
               began.duration(to: ContinuousClock().now) > Self.minimumRecordedAudio
         else { return false }
+        guard await audio.hasReceivedAudio() else { return false }
         if await audio.sessionPeakAmplitude() >= Self.silencePeakThreshold {
             return false
         }
         try? await Task.sleep(for: Self.trailingEdgeSettle)
+        guard await audio.hasReceivedAudio() else { return false }
         return await audio.sessionPeakAmplitude() < Self.silencePeakThreshold
     }
 

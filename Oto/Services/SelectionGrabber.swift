@@ -108,6 +108,7 @@ final class LiveSelectionGrabber: SelectionGrabbing {
             return nil
         }
         await waitForModifiersToClear()
+        guard !Task.isCancelled else { return nil }
         guard events.frontmostPID() == pid, !events.otoFrontmost() else {
             log.info("grab refused: focus left target \(pid, privacy: .public) before copy")
             return nil
@@ -192,7 +193,12 @@ final class LiveSelectionGrabber: SelectionGrabbing {
     }
 
     nonisolated static func readAXSelection(pid: pid_t) async -> AXSelectionRead {
-        await withCheckedContinuation { continuation in
+        // Self-PID AX queries short-circuit in-process into AppKit/SwiftUI on
+        // the calling thread; run on @MainActor to avoid SIGTRAP.
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            return await MainActor.run { Self.readAXSelectionSync(pid: pid) }
+        }
+        return await withCheckedContinuation { continuation in
             let gate = ClaimGate()
             let timeoutTask = Task {
                 try? await Task.sleep(nanoseconds: Self.axReadTimeoutNanoseconds)

@@ -60,7 +60,7 @@ actor CohereModelManager {
     private let modelsRoot: URL
     private let manifest: [CohereModelFileSpec]
     private let baseURL: URL
-    private let session: URLSession
+    private let sessionConfiguration: URLSessionConfiguration
     private let log = Logger(subsystem: "app.Oto", category: "cohere-model")
 
     private(set) var state: CohereModelState = .notInstalled {
@@ -98,13 +98,13 @@ actor CohereModelManager {
         self.manifest = manifest
         self.baseURL = baseURL
         if let session {
-            self.session = session
+            self.sessionConfiguration = session.configuration
         } else {
             let config = URLSessionConfiguration.default
             config.timeoutIntervalForRequest = 30
             config.timeoutIntervalForResource = 60 * 60 // 1 hour max for slow links
             config.waitsForConnectivity = false
-            self.session = URLSession(configuration: config)
+            self.sessionConfiguration = config
         }
         self.state = Self.inspectDiskState(modelsRoot: self.modelsRoot, manifest: manifest)
     }
@@ -281,6 +281,7 @@ actor CohereModelManager {
                 state = .optimizing
                 await onOptimizeModel(finalModelDirectory)
             }
+            guard !Task.isCancelled, !cancelledByUser else { return }
             state = .installed(diskBytes: installedBytes)
             log.info("cohere model verified, optimized, and installed (\(installedBytes, privacy: .public) bytes)")
         } catch {
@@ -364,7 +365,7 @@ actor CohereModelManager {
             request: request,
             to: partURL,
             existingBytes: existingPartBytes,
-            sessionConfiguration: session.configuration,
+            sessionConfiguration: sessionConfiguration,
             onProgress: { [weak self] fileBytes in
                 guard let self else { return }
                 let combined = min(baseOtherBytes + fileBytes, totalBytes)
@@ -652,6 +653,10 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
             try? FileManager.default.removeItem(at: partURL)
             completionHandler(.cancel)
             complete(with: .failure(CohereDownloadError.interrupted("Download range reset; retrying.")))
+            return
+        case 429:
+            completionHandler(.cancel)
+            complete(with: .failure(CohereDownloadError.interrupted("Rate limited by server (HTTP 429). Resume to continue.")))
             return
         case 400..<500:
             completionHandler(.cancel)

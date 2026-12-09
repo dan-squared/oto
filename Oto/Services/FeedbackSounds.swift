@@ -160,6 +160,13 @@ final class FeedbackSoundPlayer: FeedbackSounding {
     /// the player from its resolved URL once.
     func play(_ cue: DictationCue) {
         guard FeedbackSoundSettings.isEnabled() else { return }
+        // Never let a fast preparation failure or stop tone collide with a
+        // still-ringing press cue (`begin_record.caf` is ~454 ms).
+        if cue == .failed || cue == .stopped, let listeningVoices = pool[.listening] {
+            for voice in listeningVoices where voice.isPlaying {
+                voice.stop()
+            }
+        }
         guard var voices = pool[cue], !voices.isEmpty else { return }
         let index: Int
         if let idleIndex = voices.firstIndex(where: { !$0.isPlaying }) {

@@ -305,7 +305,9 @@ final class NoTargetModalController {
         morphGeneration += 1
         cancelPendingTasks()
         prewarm()
-        guard let (screen, _) = FlowBarPanel.resolveScreen(displayID: displayID) else {
+        guard let (screen, _) = FlowBarPanel.resolveScreen(displayID: displayID),
+              screen.frame.intersects(pillFrame)
+        else {
             show(text: text, displayID: displayID, reduceMotion: reduceMotion, needsAccessibility: needsAccessibility)
             return
         }

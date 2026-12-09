@@ -109,22 +109,26 @@ extension UpdaterDelegate: SPUUpdaterDelegate {
         markDownloadFailed(error.localizedDescription)
     }
 
+    nonisolated private static func isBenignSparkleError(_ error: Error?) -> Bool {
+        guard let nsError = error as NSError?,
+              nsError.domain == SUSparkleErrorDomain
+        else { return false }
+        return nsError.code == Int(SUError.noUpdateError.rawValue)
+            || nsError.code == Int(SUError.installationCanceledError.rawValue)
+    }
+
     nonisolated func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
-        let nsError = error as NSError
         // Sparkle 2 invokes didAbortWithError with SUNoUpdateError (1001)
         // immediately after updaterDidNotFindUpdate, and with
         // SUInstallationCanceledError (4007) when the user dismisses/cancels.
         // Never overwrite "Up to date" or a user cancel with a failure banner.
-        if nsError.domain == SUSparkleErrorDomain,
-           nsError.code == Int(SUError.noUpdateError.rawValue)
-           || nsError.code == Int(SUError.installationCanceledError.rawValue)
-        {
+        if Self.isBenignSparkleError(error) {
             return
         }
         markCheckFailed(error.localizedDescription)
     }
 
-    nonisolated func updater(_ updater: SPUUpdater, userDidCancelDownload item: SUAppcastItem) {
+    nonisolated func userDidCancelDownload(_ updater: SPUUpdater) {
         report(UpdaterStatus.idleText, busy: false)
     }
 
@@ -133,7 +137,8 @@ extension UpdaterDelegate: SPUUpdaterDelegate {
         didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
         error: Error?
     ) {
-        finishCheck(errorMessage: error?.localizedDescription)
+        let message = Self.isBenignSparkleError(error) ? nil : error?.localizedDescription
+        finishCheck(errorMessage: message)
     }
 }
 #endif
@@ -171,15 +176,18 @@ final class AppUpdater: NSObject {
         )
         super.init()
         if disabled {
-            self.controller.updater.automaticallyChecksForUpdates = false
+            // Never mutate `automaticallyChecksForUpdates` here: Sparkle
+            // persists that setter into `UserDefaults.standard` (`SUEnableAutomaticChecks`),
+            // which would permanently disable auto-updates after running tests.
+            // `startingUpdater: false` already prevents all network/timer work.
             self.status.canCheck = false
         } else {
             let statusRef = self.status
             self.canCheckObservation = self.controller.updater.observe(
                 \.canCheckForUpdates,
                 options: [.initial, .new]
-            ) { updater, _ in
-                let value = updater.canCheckForUpdates
+            ) { _, change in
+                let value = change.newValue ?? false
                 Task { @MainActor in
                     statusRef.canCheck = value
                 }
@@ -221,6 +229,12 @@ final class AppUpdater: NSObject {
     func checkForUpdates() {
 #if canImport(Sparkle)
         guard !disabled, controller.updater.canCheckForUpdates, !isBusy else { return }
+        if controller.updater.sessionInProgress {
+            // An update dialog is already open — refocus it without wedging
+            // the button in "Checking for Updates…".
+            controller.updater.checkForUpdates()
+            return
+        }
         status.set("Checking for Updates…", busy: true)
         controller.updater.checkForUpdates()
 #endif

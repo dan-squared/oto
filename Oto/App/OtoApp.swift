@@ -18,6 +18,8 @@ final class DockRestoreDelegate: NSObject, NSApplicationDelegate {
     /// no Oto view instantiates at launch to call `openWindow` from.
     static var onboarding: OnboardingWindowController?
     static var settings: OtoSettingsWindowController?
+    static var dispatch: ShortcutDispatch?
+    private var wakeObserver: NSObjectProtocol?
 
     /// Quit during dictation must not leave the Mac muted. The launch
     /// backstop already heals this on next start, but the person may not
@@ -48,8 +50,21 @@ final class DockRestoreDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        Self.dispatch?.refreshAvailability()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        _ = DockVisibility.apply(shown: DockVisibility.isShown())
+        _ = DockVisibility.apply(shown: DockVisibility.isShown(), persist: false)
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                Self.dispatch?.refreshAvailability()
+            }
+        }
 #if DEBUG
         OtoProbe.forceAppearance()
         // A developer capture (`OTO_SETTINGS_SHOT`) owns the screen for the
@@ -158,6 +173,11 @@ struct OtoApp: App {
             MediaDuck.migrateSandboxedFlagIfNeeded()
         }
         MediaDuck.restoreIfCrashed()
+        // Capture Sparkle's first-launch marker BEFORE AppUpdater() starts
+        // Sparkle (which sets SUHasLaunchedBefore = true during init), so
+        // OnboardingWindowController can distinguish returning users from
+        // brand-new installs.
+        let hadSparkleLaunchedBefore = UserDefaults.standard.bool(forKey: "SUHasLaunchedBefore")
         self.updater = AppUpdater()
         let relay = AudioBufferRelay()
         let levelBox = LevelFeedBox()
@@ -294,6 +314,7 @@ struct OtoApp: App {
         self.feedbackSounds = feedbackSounds
         let dispatch = ShortcutDispatch(coordinator: coordinator, sounds: feedbackSounds)
         self.dispatch = dispatch
+        DockRestoreDelegate.dispatch = dispatch
         // Shortcut layer: Carbon combos + HID tap (Right Command hold
         // default). No NSEvent monitors in the trigger path — they wedge
         // MenuBarExtra menu tracking (bisect-proven, see HIDEventMonitor).
@@ -330,12 +351,18 @@ struct OtoApp: App {
             permissions: permissions,
             cohereModels: cohereModels,
             onSpeechEngineChanged: { engine in
+                Task { @MainActor in
+                    dispatch.refreshAvailability()
+                }
                 guard let cohereRef else { return }
                 Task {
                     if engine == .cohereNano {
                         await cohereRef.prewarmIfInstalled()
                     } else {
                         await cohereRef.unloadModels(reason: "switched to Apple Speech")
+                    }
+                    await MainActor.run {
+                        dispatch.refreshAvailability()
                     }
                 }
             }
@@ -357,7 +384,8 @@ struct OtoApp: App {
         DockRestoreDelegate.settings = settingsController
         let onboarding = OnboardingWindowController(
             dispatch: dispatch,
-            uiState: settingsUIState
+            uiState: settingsUIState,
+            hadSparkleLaunchedBefore: hadSparkleLaunchedBefore
         )
         self.onboarding = onboarding
         DockRestoreDelegate.onboarding = onboarding

@@ -128,12 +128,16 @@ actor LocalPersistence {
             decoder.dateDecodingStrategy = .iso8601
             let envelope = try decoder.decode(VersionedFile<T>.self, from: data)
             guard envelope.schemaVersion == Self.schemaVersion else {
-                moveAside(filename: filename, reason: "schema")
+                guard moveAside(filename: filename, reason: "schema") else {
+                    return .readError
+                }
                 return .loaded([])
             }
             return .loaded(envelope.items)
         } catch {
-            moveAside(filename: filename, reason: "corrupt")
+            guard moveAside(filename: filename, reason: "corrupt") else {
+                return .readError
+            }
             return .loaded([])
         }
     }
@@ -152,10 +156,11 @@ actor LocalPersistence {
     /// Moves the unreadable file aside (counts only in logs — file
     /// contents are never logged) and prunes old backups to the newest 3.
     /// The caller then starts empty: user data is never silently deleted.
-    func moveAside(filename: String, reason: String) {
+    @discardableResult
+    func moveAside(filename: String, reason: String) -> Bool {
         do {
             let fileURL = try url(for: filename)
-            guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { return true }
             let manager = FileManager.default
             let backups = fileURL.deletingLastPathComponent()
                 .appendingPathComponent(Self.backupDirectoryName, isDirectory: true)
@@ -180,8 +185,10 @@ actor LocalPersistence {
                 try? manager.removeItem(at: stale)
             }
             Self.log.error("persistence backup (\(reason, privacy: .public)) for \(filename, privacy: .public)")
+            return true
         } catch {
             Self.log.error("persistence backup failed \(filename, privacy: .public)")
+            return false
         }
     }
 

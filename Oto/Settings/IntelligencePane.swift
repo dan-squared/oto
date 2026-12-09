@@ -93,6 +93,8 @@ struct IntelligencePane: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            availability = polish.availability()
+            publishAccessory()
             refreshAppOverrides()
         }
         .sheet(isPresented: $addingAppRule) {
@@ -181,7 +183,7 @@ struct IntelligencePane: View {
             } header: {
                 Text("Auto Cleanup")
             }
-            .disabled(!enabled)
+            .disabled(!enabled || availability != .available)
 
             Section {
                 ForEach(sortedAppOverrides) { rule in
@@ -199,7 +201,7 @@ struct IntelligencePane: View {
             } header: {
                 Text("Per-App Rules")
             }
-            .disabled(!enabled)
+            .disabled(!enabled || availability != .available)
 
             Section {
                 OtoPanelNote("Select text in any app, press the shortcut — the pill shows the rewrite while it runs.")
@@ -210,7 +212,7 @@ struct IntelligencePane: View {
             } header: {
                 Text("My Transforms")
             }
-            .disabled(!enabled)
+            .disabled(!enabled || availability != .available)
         }
     }
 
@@ -237,26 +239,6 @@ struct IntelligencePane: View {
         let isRecording = recording == preset
         let othersRecording = recording != nil && !isRecording
         return VStack(alignment: .leading, spacing: 6) {
-            // Custom editors (Phase 9): name + instruction above the chip.
-            // Fixed presets show title/tagline only — one branch, same row.
-            if preset == .custom {
-                TextField("Name (e.g. Bullets)", text: $customName)
-                    .font(.system(size: 13))
-                    .accessibilityLabel("Custom transform name")
-                    .onChange(of: customName) { _, _ in scheduleCustomSave() }
-                TextEditor(text: $customInstruction)
-                    .font(.system(size: 12))
-                    .frame(minHeight: 56)
-                    .accessibilityLabel("Custom transform instruction")
-                    .onChange(of: customInstruction) { _, _ in scheduleCustomSave() }
-                if customInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    // Names the LIVE shortcut, never a hardcoded ⌘4: the
-                    // guidance must survive a re-record.
-                    Text("Write your instruction — \(transformShortcutLabel(kind: kind)) stays idle until you do.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                }
-            }
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(preset.displayName)
@@ -325,6 +307,35 @@ struct IntelligencePane: View {
                             messages[preset] = reason.message
                         }
                     )
+                }
+            }
+            // Custom editors (Phase 9): name + instruction below the Custom header/shortcut.
+            if preset == .custom {
+                TextField("Name (e.g. Bullets)", text: $customName)
+                    .font(.system(size: 13))
+                    .accessibilityLabel("Custom transform name")
+                    .onChange(of: customName) { _, _ in scheduleCustomSave() }
+                ZStack(alignment: .topLeading) {
+                    if customInstruction.isEmpty {
+                        Text("Write what this transform should do (up to 500 characters)…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 4)
+                            .padding(.leading, 5)
+                            .allowsHitTesting(false)
+                    }
+                    TextEditor(text: $customInstruction)
+                        .font(.system(size: 12))
+                        .frame(minHeight: 56)
+                        .accessibilityLabel("Custom transform instruction")
+                        .onChange(of: customInstruction) { _, _ in scheduleCustomSave() }
+                }
+                if customInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // Names the LIVE shortcut, never a hardcoded ⌘4: the
+                    // guidance must survive a re-record.
+                    Text("Write your instruction — \(transformShortcutLabel(kind: kind)) stays idle until you do.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
                 }
             }
             // Only while no recorder is open: during recording the monitors
@@ -467,22 +478,33 @@ struct IntelligencePane: View {
     }
 
     private var sortedAppOverrides: [AppCleanupOverride] {
-        appOverrides.sorted { lhs, rhs in
-            let lhsName = displayName(for: lhs.bundleID)
-            let rhsName = displayName(for: rhs.bundleID)
+        // Snapshot running app names once instead of querying NSWorkspace on every sort comparison.
+        var runningNames: [String: String] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            if let bid = app.bundleIdentifier, let name = app.localizedName, !name.isEmpty {
+                runningNames[AppCleanupOverride.normalizeBundleID(bid)] = name
+            }
+        }
+        return appOverrides.sorted { lhs, rhs in
+            let lhsName = displayName(for: lhs.bundleID, runningNames: runningNames)
+            let rhsName = displayName(for: rhs.bundleID, runningNames: runningNames)
             let order = lhsName.localizedCaseInsensitiveCompare(rhsName)
             if order != .orderedSame { return order == .orderedAscending }
             return lhs.bundleID < rhs.bundleID
         }
     }
 
-    private func displayName(for normalizedBundleID: String) -> String {
+    private func displayName(for normalizedBundleID: String, runningNames: [String: String]? = nil) -> String {
         if let app = resolvedApp(for: normalizedBundleID) {
             return app.name
         }
-        if let running = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier.map(AppCleanupOverride.normalizeBundleID) == normalizedBundleID
-        }), let name = running.localizedName, !name.isEmpty {
+        if let runningNames, let name = runningNames[normalizedBundleID] {
+            return name
+        }
+        if runningNames == nil,
+           let running = NSWorkspace.shared.runningApplications.first(where: {
+               $0.bundleIdentifier.map(AppCleanupOverride.normalizeBundleID) == normalizedBundleID
+           }), let name = running.localizedName, !name.isEmpty {
             return name
         }
         return InstalledApps.name(forBundleID: normalizedBundleID) ?? normalizedBundleID
