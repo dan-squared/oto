@@ -215,7 +215,9 @@ private struct RadianSettingsSidebarList: View {
             .padding(.bottom, 14)
             .coordinateSpace(name: "settingsSidebarSpace")
             .onPreferenceChange(SidebarRowFramesKey.self) { frames in
-                rowFrames = frames
+                if rowFrames != frames {
+                    rowFrames = frames
+                }
                 if !hasPlacedSelector, frames[activeSelection] != nil {
                     var snap = Transaction()
                     snap.disablesAnimations = true
@@ -231,15 +233,6 @@ private struct RadianSettingsSidebarList: View {
                             colorScheme == .dark
                                 ? Color.white.opacity(0.13)
                                 : Color.black.opacity(0.085)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(
-                                    colorScheme == .dark
-                                        ? Color.white.opacity(0.10)
-                                        : Color.black.opacity(0.05),
-                                    lineWidth: 0.6
-                                )
                         )
                         .frame(width: rect.width, height: rect.height)
                         .offset(x: rect.minX, y: rect.minY)
@@ -353,9 +346,6 @@ struct SettingsRoot: View {
     /// The visible pane's master control (switch or add button), rendered in
     /// the detail column's top-right corner. Panes publish; the root renders.
     @State private var chrome = SettingsChrome()
-    @State private var paneOpacity: Double = 1
-    @State private var paneOffsetY: CGFloat = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
     /// Probe-only entry point: `OTO_SETTINGS_PANE=intelligence` opens that
@@ -390,6 +380,11 @@ struct SettingsRoot: View {
         return HStack(spacing: 0) {
             sidebarContent
                 .frame(width: 204)
+                .background {
+                    colorScheme == .dark
+                        ? Color.white.opacity(0.03)
+                        : Color.white.opacity(0.14)
+                }
 
             // Crisp 1pt full-height vertical hairline divider (Radian-style).
             Rectangle()
@@ -418,11 +413,11 @@ struct SettingsRoot: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            // Soften behind-window translucency with a subtle frosted veil so
-            // the window reads as calm frosted glass rather than raw transparency.
+            // Subtle frosted veil over AppKit's `.hudWindow` NSVisualEffectView
+            // so the behind-window blur stays richly frosted and legible.
             colorScheme == .dark
-                ? Color(white: 0.16).opacity(0.48)
-                : Color(white: 0.97).opacity(0.58)
+                ? Color(white: 0.14).opacity(0.24)
+                : Color(white: 0.98).opacity(0.32)
         }
         .task {
             uiState.ensureLoaded()
@@ -449,9 +444,9 @@ struct SettingsRoot: View {
             self.select(pane)
         }
         // Granting happens in System Settings, so coming back must refresh
-        // permissions, audio devices, and speech readiness without flashing.
+        // permissions immediately without re-running heavy probes every switch.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            uiState.ensureLoaded()
+            uiState.refreshOnActivate()
         }
     }
 
@@ -478,31 +473,9 @@ struct SettingsRoot: View {
     }
 
     private var detailContent: some View {
-        // Keep a single Form host alive at a time (no SwiftUI `.transition`
-        // overlap around AppKit's NSTableView-backed `.formStyle(.grouped)`,
-        // which throws inside `_layoutSubtreeWithOldSize:`) and animate
-        // opacity + subtle vertical settle purely on the compositor.
+        // Switch panes immediately with no opacity/offset fade-in delay so
+        // navigating the sidebar feels instantaneous with zero reload flicker.
         paneContent
-            .id(selection)
-            .opacity(paneOpacity)
-            .offset(y: paneOffsetY)
-            .onChange(of: selection) { _, _ in
-                guard !reduceMotion else {
-                    paneOpacity = 1
-                    paneOffsetY = 0
-                    return
-                }
-                var snap = Transaction()
-                snap.disablesAnimations = true
-                withTransaction(snap) {
-                    paneOpacity = 0.01
-                    paneOffsetY = 5
-                }
-                withAnimation(.spring(duration: 0.22, bounce: 0)) {
-                    paneOpacity = 1
-                    paneOffsetY = 0
-                }
-            }
             .font(.system(size: 13))
             .fontDesign(.rounded)
             .controlSize(.regular)

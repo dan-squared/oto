@@ -41,10 +41,15 @@ enum DockVisibility {
 struct GeneralPane: View {
     let login: any LoginItemManaging
 
-    @State private var loginStatus: SMAppService.Status = .notRegistered
+    @State private var loginStatus: SMAppService.Status
     @State private var loginError: String?
     @State private var showInDock = DockVisibility.isShown()
     @State private var dockError: String?
+
+    init(login: any LoginItemManaging) {
+        self.login = login
+        _loginStatus = State(initialValue: login.status())
+    }
     // Default is the shared freshDefault (Top) — the same constant
     // current() falls back to, so a fresh profile shows the truth.
     @AppStorage("app.Oto.flowBarPosition") private var flowPosition: FlowBarPosition = .freshDefault
@@ -108,11 +113,12 @@ struct GeneralPane: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .task { refreshLogin() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 let latest = login.status()
-                loginStatus = latest
-                if latest == .enabled {
+                if loginStatus != latest {
+                    loginStatus = latest
+                }
+                if latest == .enabled, loginError != nil {
                     loginError = nil
                 }
             }

@@ -392,9 +392,9 @@ struct OtoApp: App {
         let menuStatus = MenuBarStatus()
         menuStatus.startObserving(coordinator: coordinator)
         self.menuStatus = menuStatus
-        // Stores load off the launch path; rules push when ready. Dictation
-        // before this lands uses trim-only (today's behavior), never blocks.
-        settingsUIState.refreshSpeechInBackground()
+        // Pre-warm Settings state (permissions, microphones, speech readiness,
+        // Cohere model state) off the launch path so opening Settings is instant.
+        settingsUIState.ensureLoaded()
         Task {
             await dictionaryStore.load()
             await snippetStore.load()

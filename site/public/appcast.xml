@@ -7,19 +7,30 @@
         <description>Beta updates for Oto.</description>
         <language>en</language>
         <item>
+            <title>1.1.4</title>
+            <pubDate>Thu, 10 Dec 2026 12:56:45 +0300</pubDate>
+            <link>https://oto.dani.et</link>
+            <sparkle:version>7</sparkle:version>
+            <sparkle:shortVersionString>1.1.4</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<h3>What's New in Oto 1.1.4</h3>
+<ul>
+  <li><strong>Instant Settings Window:</strong> Eliminated lag and slow element pop-in when switching Settings panes, returning from other apps, or reopening Settings.</li>
+  <li><strong>Cleaner Sidebar &amp; Frosted Glass:</strong> Removed the border stroke on the active sidebar selection pill and upgraded the window to a richer frosted glass material.</li>
+</ul>
+]]></description>
+            <enclosure url="https://oto.dani.et/updates/Oto-1.1.4-7.zip" length="4219877" type="application/octet-stream" sparkle:edSignature="HnH7flk7xNGsNFmAhMm2vxaL2coUHKNaSCgsHmLxW87gRyL7fhJE8Hb1gT82k0/JZHDXxiMpIMPBuUYpUzBSBQ=="/>
+            <sparkle:deltas>
+                <enclosure url="https://oto.dani.et/updates/Oto7-6.delta" sparkle:deltaFrom="6" length="198558" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="DXOtRqkBb74x7+yWF9j4aFY6XfLVJHgQO2M2ukaMLrJT0SLw3tecyS+m5sl7qzGD7N7ASU/3+HusnKpweQQ7Dg=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.1.3</title>
             <pubDate>Wed, 09 Dec 2026 22:11:07 +0300</pubDate>
             <link>https://oto.dani.et</link>
             <sparkle:version>6</sparkle:version>
             <sparkle:shortVersionString>1.1.3</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-            <description><![CDATA[<h3>What's New in Oto 1.1.3</h3>
-<ul>
-  <li><strong>Crash &amp; Stability Fixes:</strong> Fixed a crash when pressing the dictation shortcut while Oto's Settings window was frontmost, eliminated HID event-tap teardown races, fixed dead-microphone detection, and hardened speech/Cohere session cancellation.</li>
-  <li><strong>Clearer Cohere &amp; Flow Bar Feedback:</strong> Shows "Model not downloaded" / "Downloading model…" in the Flow Bar and Menu Bar when Cohere isn't ready, fixes Catcher/Flow Bar overlap on new dictations, stops overlapping start/failure sounds, and only ducks media when audio is actually playing.</li>
-  <li><strong>Refreshed Settings &amp; UX Polish:</strong> Frosted translucent Settings window with updated Dictation &amp; Dictionary icons, automatic shortcut recovery on engine switch/wake, deep-linked Accessibility controls, fixed minimized Settings reopen, and Sparkle updater fixes.</li>
-</ul>
-]]></description>
             <enclosure url="https://oto.dani.et/updates/Oto-1.1.3-6.zip" length="4219395" type="application/octet-stream" sparkle:edSignature="JF7acGssNlCm8L80tKcNrEaYiC6trD0Df338hpwRUdjFVjvQMmagNYuyjxKdicZI/oOtOOgUrbY/tWRE7zHrBg=="/>
         </item>
         <item>
@@ -36,24 +47,6 @@
 </ul>
 ]]></description>
             <enclosure url="https://oto.dani.et/updates/Oto-1.1.2-5.zip" length="4178712" type="application/octet-stream" sparkle:edSignature="gFpis95nxmorutHTWaF2QGvRmgsttIS2UXO5+OYDVaL8vXdiqlxgJ+XQNn7DzApeMFcyFklAos5xig/fd+AUCg=="/>
-        </item>
-        <item>
-            <title>1.1.1</title>
-            <pubDate>Tue, 08 Dec 2026 23:17:07 +0300</pubDate>
-            <link>https://oto.dani.et</link>
-            <sparkle:version>4</sparkle:version>
-            <sparkle:shortVersionString>1.1.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-            <description><![CDATA[<h3>What's New in Oto 1.1.1</h3>
-<ul>
-  <li><strong>Cohere Transcribe 2 Nano (Apple Neural Engine):</strong> Optional 14-language on-device speech engine running on the Neural Engine (0% GPU usage, ~40–50 MB active memory, automatic 15-minute idle unload). Works seamlessly with Dictionary rules, Snippets, and Auto Cleanup.</li>
-  <li><strong>Instant First Dictation:</strong> One-time Neural Engine optimization now runs right after download, plus silent background pre-warming on launch and engine switch so your first dictation is immediate.</li>
-  <li><strong>Resumable Model Downloads &amp; Polish:</strong> Live connecting/progress states, byte-accurate resume across network interruptions, clean cancel with zero leftover files, and a confirmation alert before removing the model.</li>
-  <li><strong>Menu Bar &amp; Readiness Fixes:</strong> Fixed the Apple Speech "Not prepared" button showing when microphone permission was needed instead, eliminated initial Settings status flicker, and synced the Menu Bar Language menu with Cohere Nano's 14 languages.</li>
-  <li><strong>Clearer Update Permission Guidance:</strong> If macOS resets Accessibility trust after an update, the recovery catcher now displays a one-click <em>Re-enable Accessibility</em> button (toggle Oto off and back on in System Settings → Privacy &amp; Security → Accessibility).</li>
-</ul>
-]]></description>
-            <enclosure url="https://oto.dani.et/updates/Oto-1.1.1-4.zip" length="4178272" type="application/octet-stream" sparkle:edSignature="Jh7ZU20Ylyzg/JhZJetmHanBQYYrmKAUctPjzWXZPEhkI7F74nDK1aMtS8+Kw4CYsZb3yKEpIJi12YrBfcvaDw=="/>
         </item>
     </channel>
 </rss>

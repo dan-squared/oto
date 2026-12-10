@@ -25,8 +25,8 @@ const FEATURES = [
     ),
   },
   {
-    title: "Cohere Transcribe 2 Nano",
-    description: "14-language model on Apple Neural Engine.",
+    title: "Speech models",
+    description: "Apple Speech or Cohere Transcribe 2 Nano.",
     icon: (
       <svg {...ICON_PROPS}>
         <rect x="4.5" y="4.5" width="7" height="7" rx="1.4" />

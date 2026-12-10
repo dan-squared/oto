@@ -71,6 +71,9 @@ final class SettingsUIState {
     private var prepareGeneration = 0
     private var prepareContinuation: CheckedContinuation<Void, Never>?
     private var micRefreshGeneration = 0
+    private var hasLoadedOnce = false
+    private var lastHeavyRefresh: Date?
+    private static let activationRefreshInterval: TimeInterval = 30
 
     init(
         preparer: SpeechAssetPreparer,
@@ -107,12 +110,41 @@ final class SettingsUIState {
     /// resetting existing values to `nil` (so revisiting never flashes
     /// "Checking…" while reopened/activated windows stay live).
     func ensureLoaded() {
-        selectedEngine = SpeechEngine.current()
-        cohereLanguage = CohereLanguagePreference.current()
+        let engine = SpeechEngine.current()
+        if selectedEngine != engine { selectedEngine = engine }
+        let lang = CohereLanguagePreference.current()
+        if cohereLanguage != lang { cohereLanguage = lang }
         refreshPermissions()
+        guard !hasLoadedOnce else { return }
+        hasLoadedOnce = true
+        lastHeavyRefresh = Date()
         refreshMicrophones()
         refreshSpeechInBackground()
         refreshCohereModelState()
+    }
+
+    /// Lightweight activation refresh when returning from another app (e.g.
+    /// System Settings): always re-reads fast synchronous permissions so
+    /// Microphone / Accessibility grants appear immediately, and only re-runs
+    /// heavier HAL / Speech / disk probes when stale or never loaded.
+    func refreshOnActivate() {
+        refreshPermissions()
+        let engine = SpeechEngine.current()
+        if selectedEngine != engine { selectedEngine = engine }
+        let lang = CohereLanguagePreference.current()
+        if cohereLanguage != lang { cohereLanguage = lang }
+
+        let now = Date()
+        let isStale = lastHeavyRefresh.map { now.timeIntervalSince($0) >= Self.activationRefreshInterval } ?? true
+        if !hasLoadedOnce || isStale || inputDevices.isEmpty || speechReadiness == nil {
+            hasLoadedOnce = true
+            lastHeavyRefresh = now
+            refreshMicrophones()
+            if speechReadiness == nil || isStale {
+                refreshSpeechInBackground()
+            }
+            refreshCohereModelState()
+        }
     }
 
     func setSpeechEngine(_ engine: SpeechEngine) {
@@ -130,7 +162,9 @@ final class SettingsUIState {
         guard let cohereModels else { return }
         Task {
             let state = await cohereModels.refreshStateFromDisk()
-            self.cohereModelState = state
+            if self.cohereModelState != state {
+                self.cohereModelState = state
+            }
         }
     }
 
@@ -155,8 +189,10 @@ final class SettingsUIState {
     }
 
     func refreshPermissions() {
-        micPermission = permissions.microphoneStatus()
-        axTrusted = AXIsProcessTrusted()
+        let mic = permissions.microphoneStatus()
+        if micPermission != mic { micPermission = mic }
+        let ax = AXIsProcessTrusted()
+        if axTrusted != ax { axTrusted = ax }
     }
 
     func refreshMicrophones() {
@@ -167,8 +203,12 @@ final class SettingsUIState {
             let defaultUID = MicrophoneSelector.defaultInputUID()
             await MainActor.run {
                 guard let self, self.micRefreshGeneration == generation else { return }
-                self.inputDevices = devices
-                self.defaultInputUID = defaultUID
+                if self.inputDevices != devices {
+                    self.inputDevices = devices
+                }
+                if self.defaultInputUID != defaultUID {
+                    self.defaultInputUID = defaultUID
+                }
             }
         }
     }
@@ -218,25 +258,32 @@ final class SettingsUIState {
     }
 
     private func performSpeechRefresh(generation: Int) async {
-        selectedLocaleIdentifier = SpeechLocalePreference.selectedIdentifier()
+        let selected = SpeechLocalePreference.selectedIdentifier()
+        if selectedLocaleIdentifier != selected {
+            selectedLocaleIdentifier = selected
+        }
         let available = await preparer.availableLocales()
         guard !Task.isCancelled, generation == speechRefreshGeneration else { return }
 
-        supportedLocales = SpeechLocalePreference.dedupedSortedLocales(available.supported)
-        installedLocales = SpeechLocalePreference.dedupedSortedLocales(available.installed)
+        let nextSupported = SpeechLocalePreference.dedupedSortedLocales(available.supported)
+        let nextInstalled = SpeechLocalePreference.dedupedSortedLocales(available.installed)
+        if supportedLocales != nextSupported { supportedLocales = nextSupported }
+        if installedLocales != nextInstalled { installedLocales = nextInstalled }
 
         let requested = SpeechLocalePreference.effectiveLocale()
         let report = await preparer.status(locale: requested)
         guard !Task.isCancelled, generation == speechRefreshGeneration else { return }
 
         let names = SpeechLocalePreference.displayNames(for: supportedLocales)
+        let nextLanguageText: String
         if let resolved = report.resolved {
             let resolvedTag = resolved.identifier(.bcp47)
-            languageText = names[resolvedTag] ?? SpeechLocalePreference.displayName(for: resolved)
+            nextLanguageText = names[resolvedTag] ?? SpeechLocalePreference.displayName(for: resolved)
         } else {
-            languageText = SpeechLocalePreference.displayName(for: requested)
+            nextLanguageText = SpeechLocalePreference.displayName(for: requested)
         }
-        speechReadiness = report.readiness
+        if languageText != nextLanguageText { languageText = nextLanguageText }
+        if speechReadiness != report.readiness { speechReadiness = report.readiness }
     }
 
     func runPrepare() async {

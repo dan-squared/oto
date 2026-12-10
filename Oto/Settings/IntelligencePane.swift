@@ -26,21 +26,43 @@ struct IntelligencePane: View {
     /// off — with History off, cleaned wording inserts and the original
     /// exists nowhere.
     @AppStorage("app.Oto.historyEnabled") private var historyEnabled = false
-    @State private var availability: PolishAvailability = .available
-    @State private var shortcuts = TransformShortcuts.default()
-    @State private var audit: [(slot: ShortcutSlotID, message: String)] = []
+    @State private var availability: PolishAvailability
+    @State private var shortcuts: TransformShortcuts
+    @State private var audit: [(slot: ShortcutSlotID, message: String)]
     @State private var recording: TransformPreset?
     @State private var acceptedRecording: TransformPreset?
     @State private var messages: [TransformPreset: String] = [:]
     /// Custom prompt editors (Phase 9): mirrors of the UserDefaults store,
-    /// loaded in refreshTransforms, saved debounced (never per keystroke).
-    @State private var customName = ""
-    @State private var customInstruction = ""
+    /// seeded in init and saved debounced (never per keystroke).
+    @State private var customName: String
+    @State private var customInstruction: String
     @State private var customSaveTask: Task<Void, Never>?
-    @State private var appOverrides: [AppCleanupOverride] = []
+    @State private var appOverrides: [AppCleanupOverride]
     @State private var installedApps: [InstalledApp] = InstalledApps.cached
     @State private var addingAppRule = false
     @State private var editingAppRule: AppCleanupOverride?
+
+    init(
+        polish: any PolishServing,
+        transforms: TransformDispatch,
+        chrome: SettingsChrome
+    ) {
+        self.polish = polish
+        self.transforms = transforms
+        self.chrome = chrome
+        CleanupMigrator.migrateIfNeeded()
+        let initialShortcuts = transforms.shortcuts
+        let kinds = transforms.currentDictationKinds()
+        let initialCustom = CustomPrompt.load()
+        _availability = State(initialValue: polish.availability())
+        _shortcuts = State(initialValue: initialShortcuts)
+        _audit = State(initialValue: ShortcutAudit.violations(
+            hold: kinds.hold, handsFree: kinds.handsFree, transforms: initialShortcuts
+        ))
+        _customName = State(initialValue: initialCustom.name)
+        _customInstruction = State(initialValue: initialCustom.instruction)
+        _appOverrides = State(initialValue: CleanupAppOverrides.load())
+    }
 
     /// Bound through the raw string so a future value stored by a newer
     /// build never crashes this one — unknown reads as None (fail-safe:
@@ -62,17 +84,15 @@ struct IntelligencePane: View {
             }
         }
         .onAppear {
-            CleanupMigrator.migrateIfNeeded()
-            availability = polish.availability()
             self.publishAccessory()
-            refreshTransforms()
-            refreshAppOverrides()
             if enabled, level.wrappedValue != .none, availability == .available {
                 polish.prewarm(job: .cleanup(level.wrappedValue))
             }
         }
         .task {
-            installedApps = await InstalledApps.load()
+            if installedApps.isEmpty {
+                installedApps = await InstalledApps.load()
+            }
         }
         .onChange(of: enabled) { _, on in
             self.availability = self.polish.availability()
@@ -93,9 +113,11 @@ struct IntelligencePane: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            availability = polish.availability()
-            publishAccessory()
-            refreshAppOverrides()
+            let latestAvailability = polish.availability()
+            if availability != latestAvailability {
+                availability = latestAvailability
+                publishAccessory()
+            }
         }
         .sheet(isPresented: $addingAppRule) {
             AppCleanupRuleEditor(

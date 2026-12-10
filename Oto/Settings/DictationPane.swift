@@ -142,17 +142,17 @@ struct DictationPane: View {
             }
 #endif
             .onAppear {
-                // Re-sync shortcuts, permissions, audio inputs, and fn key
-                // system usage on every visit without resetting hoisted state.
-                dispatch.refreshAvailability()
+                // Keep pane appear lightweight: sync in-memory shortcut state
+                // and fast synchronous permissions without re-firing CoreAudio
+                // HAL enumeration or Cohere disk scans on every pane switch.
                 syncFromDispatch()
                 uiState.refreshPermissions()
-                uiState.refreshMicrophones()
-                uiState.refreshCohereModelState()
-                fnUsage = SystemFnUsage.read()
+                let latestFn = SystemFnUsage.read()
+                if fnUsage != latestFn { fnUsage = latestFn }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                fnUsage = SystemFnUsage.read()
+                let latestFn = SystemFnUsage.read()
+                if fnUsage != latestFn { fnUsage = latestFn }
             }
 
             // One row per shortcut: the grouped Form draws the same divider

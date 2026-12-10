@@ -55,7 +55,7 @@ final class OtoSettingsWindowController: NSObject, NSWindowDelegate {
         // eliminates NSHostingView's `invalidateSafeAreaInsets()` constraint
         // feedback loop when switching Settings panes.
         let visualEffect = NSVisualEffectView(frame: NSRect(origin: .zero, size: contentSize))
-        visualEffect.material = .popover
+        visualEffect.material = .hudWindow
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
         visualEffect.isEmphasized = false
@@ -102,6 +102,16 @@ final class OtoSettingsWindowController: NSObject, NSWindowDelegate {
         // AppKit revalidates the titlebar buttons on focus changes; the zoom
         // button must stay refused for the window's whole life.
         window?.standardWindowButton(.zoomButton)?.isEnabled = false
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === window else { return true }
+        lastFrame = sender.frame
+        sender.saveFrame(usingName: Self.frameAutosaveName)
+        // Hide instead of tearing down NSHostingView + NSVisualEffectView so
+        // reopening Settings is instantaneous with zero reload flicker.
+        sender.orderOut(nil)
+        return false
     }
 
     func windowWillClose(_ notification: Notification) {
