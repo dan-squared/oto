@@ -50,25 +50,23 @@ export default function ChangelogPage() {
                       href={release.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="group inline-flex items-center gap-1.5 text-[#111111] transition-opacity duration-150 hover:opacity-65"
+                      className="text-[#111111] transition-opacity duration-150 hover:opacity-55"
                     >
-                      <span>{release.version}</span>
-                      <span
-                        aria-hidden="true"
-                        className="text-[12px] text-[#888888] opacity-0 transition-opacity duration-150 group-hover:opacity-100"
-                      >
-                        ↗
-                      </span>
+                      {release.version}
                     </a>
                   </h2>
 
-                  <ul className="flex flex-col gap-1.5 pl-4 sm:pl-5">
+                  <ul className="flex flex-col gap-2 pl-4 sm:pl-5">
                     {release.changes.map((item) => (
                       <li
                         key={item}
-                        className="text-[15px] leading-[1.55] text-[#888888]"
+                        className="flex items-start gap-2.5 text-[15px] leading-[1.55] text-[#888888]"
                       >
-                        {item}
+                        <span
+                          aria-hidden="true"
+                          className="mt-[0.62em] h-1 w-1 shrink-0 rounded-full bg-[#C4C4C4]"
+                        />
+                        <span>{item}</span>
                       </li>
                     ))}
                   </ul>
