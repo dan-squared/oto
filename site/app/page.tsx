@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { OtoLogo } from "@/components/OtoLogo";
 import { SITE } from "@/lib/links";
 
@@ -193,14 +194,12 @@ export default function Home() {
             >
               GitHub
             </a>
-            <a
-              href={SITE.releasesUrl}
-              target="_blank"
-              rel="noopener noreferrer"
+            <Link
+              href="/changelog"
               className="text-[13.5px] leading-[1.4] text-[#767676] transition-colors duration-150 hover:text-[#111111]"
             >
-              Releases
-            </a>
+              Changelog
+            </Link>
             <a
               href={SITE.issuesUrl}
               target="_blank"
