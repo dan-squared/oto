@@ -54,6 +54,20 @@ struct OtoEmptyState: View {
     /// only; the plates stay neutral. Resolved per scheme so a deep waist is
     /// used on light and the frost tint on dark.
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var surfaceFill: Color {
+        self.reduceTransparency ? Color(nsColor: .controlBackgroundColor) : Color.primary.opacity(0.07)
+    }
+
+    private var surfaceStroke: Color {
+        Color.primary.opacity(self.colorSchemeContrast == .increased ? 0.26 : 0.10)
+    }
+
+    private var surfaceStrokeWidth: CGFloat {
+        self.colorSchemeContrast == .increased ? 1.0 : 0.75
+    }
 
     private func accent(_ chip: OtoEmptyChip) -> Color {
         Color(nsColor: chip.color.accent(forDark: self.colorScheme == .dark))
@@ -65,7 +79,7 @@ struct OtoEmptyState: View {
 
             Text(self.title)
                 .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(OtoPalette.ink)
+                .foregroundStyle(.primary)
                 .multilineTextAlignment(.center)
                 .padding(.top, 16)
                 .accessibilityAddTraits(.isHeader)
@@ -90,17 +104,17 @@ struct OtoEmptyState: View {
                                 .foregroundStyle(self.accent(chip))
                             Text(chip.label)
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(OtoPalette.ink)
+                                .foregroundStyle(.primary)
                         }
                         .padding(.horizontal, 11)
                         .frame(height: 28)
                         .background(
-                            OtoPalette.wash,
+                            self.surfaceFill,
                             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(OtoPalette.hairline, lineWidth: 0.75)
+                                .strokeBorder(self.surfaceStroke, lineWidth: self.surfaceStrokeWidth)
                         )
                     }
                 }
@@ -110,19 +124,10 @@ struct OtoEmptyState: View {
             }
 
             if let actionTitle, let action {
-                Button(action: action) {
-                    Text(actionTitle)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(OtoPalette.ground)
-                        .padding(.horizontal, 18)
-                        .frame(height: 34)
-                        .background(
-                            OtoPalette.ink,
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
-                }
-                .buttonStyle(OtoBounce())
-                .padding(.top, 16)
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .padding(.top, 16)
             }
 
             if let footnote {
@@ -136,17 +141,17 @@ struct OtoEmptyState: View {
 
     private var tile: some View {
         RoundedRectangle(cornerRadius: 13, style: .continuous)
-            .fill(OtoPalette.wash)
+            .fill(self.surfaceFill)
             .frame(width: 56, height: 56)
             .overlay(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(OtoPalette.hairline, lineWidth: 0.75)
+                    .strokeBorder(self.surfaceStroke, lineWidth: self.surfaceStrokeWidth)
             )
             .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
             .overlay(
                 Image(systemName: self.symbol)
                     .font(.system(size: 24, weight: .medium))
-                    .foregroundStyle(OtoPalette.ink)
+                    .foregroundStyle(.primary)
             )
             .accessibilityHidden(true)
     }

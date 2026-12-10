@@ -43,6 +43,8 @@ struct OtoPill: View {
 }
 
 /// Segmented picker for mutually exclusive options.
+/// Hover state is isolated inside each segment button so hovering never
+/// re-evaluates the track background or triggers glass backdrop flicker.
 struct OtoSegmented<Option: Hashable>: View {
     let options: [(Option, String)]
     @Binding var selection: Option
@@ -55,30 +57,14 @@ struct OtoSegmented<Option: Hashable>: View {
     var body: some View {
         HStack(spacing: 0) {
             ForEach(Array(options.enumerated()), id: \.offset) { _, item in
-                Button {
+                OtoSegmentButton(
+                    title: item.1,
+                    isSelected: selection == item.0,
+                    segmentWidth: segmentWidth,
+                    reduceMotion: reduceMotion
+                ) {
                     selection = item.0
-                } label: {
-                    Text(item.1)
-                        .font(.system(size: 13, weight: .medium, design: .rounded))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 26)
-                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(selection == item.0 || hoveredOption == item.0 ? Color.primary : Color.secondary)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveredOption)
-                .frame(width: segmentWidth)
-                .frame(maxWidth: segmentWidth == nil ? .infinity : nil)
-                .onHover { hovering in
-                    if hovering {
-                        hoveredOption = item.0
-                    } else if hoveredOption == item.0 {
-                        hoveredOption = nil
-                    }
-                }
-                .accessibilityAddTraits(selection == item.0 ? [.isSelected] : [])
             }
         }
         .background(alignment: .leading) {
@@ -86,7 +72,7 @@ struct OtoSegmented<Option: Hashable>: View {
                 let segmentW = geometry.size.width / CGFloat(max(options.count, 1))
                 let rawOffset = segmentW * CGFloat(selectedIndex)
                 Capsule()
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.15) : Color.white.opacity(0.94))
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.94))
                     .shadow(color: .black.opacity(colorScheme == .dark ? 0 : 0.10), radius: 2, y: 1)
                     .frame(width: segmentW)
                     .offset(x: rawOffset)
@@ -97,19 +83,16 @@ struct OtoSegmented<Option: Hashable>: View {
         }
         .padding(3)
         .background {
-            if !reduceTransparency {
-                Color.clear.glassEffect(.regular, in: .capsule)
-            } else {
-                Capsule().fill(Color(NSColor.controlBackgroundColor))
-            }
+            Capsule().fill(
+                reduceTransparency
+                    ? Color(NSColor.controlBackgroundColor)
+                    : Color.primary.opacity(0.08)
+            )
         }
         .overlay {
-            // Hairline track: on a light card the glass capsule and the white
-            // selection pill need an edge to read as one control (reference:
-            // the grouped-settings segmented row). Strengthened under Increase Contrast.
             Capsule().strokeBorder(
                 Color.primary.opacity(colorSchemeContrast == .increased ? 0.28 : 0.10),
-                lineWidth: colorSchemeContrast == .increased ? 1.0 : 0.7
+                lineWidth: colorSchemeContrast == .increased ? 1.0 : 0.75
             )
         }
         .frame(maxWidth: segmentWidth == nil ? .infinity : nil)
@@ -135,8 +118,37 @@ struct OtoSegmented<Option: Hashable>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.isEnabled) private var isEnabled
-    @State private var hoveredOption: Option?
     private var selectedIndex: Int { options.firstIndex { $0.0 == selection } ?? 0 }
+}
+
+private struct OtoSegmentButton: View {
+    let title: String
+    let isSelected: Bool
+    let segmentWidth: CGFloat?
+    let reduceMotion: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .medium, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(.primary)
+                .opacity(isSelected ? 1.0 : (hovering ? 0.85 : 0.60))
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(width: segmentWidth)
+        .frame(maxWidth: segmentWidth == nil ? .infinity : nil)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
 }
 
 /// A compact keycap in the quiet filled well used by Firstlight's recorder.
@@ -371,21 +383,33 @@ struct OtoStatus: View {
 
     let text: String
     let tone: Tone
-    /// Fill override for surfaces that are not a settings card (the
-    /// onboarding stage). Defaults to the quiet well.
-    var fill: Color = OtoPalette.wash
+    /// Optional fill override for opaque surfaces. Defaults to nil (translucent
+    /// glass capsule that blends with the Settings window vibrancy).
+    var fill: Color? = nil
 
     var body: some View {
         OtoStatusFace(text: text, tone: tone, fill: fill)
     }
 }
 
-/// The pill's face: dot + label on a capsule. Shared by the readout and its
-/// actionable twin so the two can never drift apart.
+/// The pill's face: dot + label on a translucent frosted capsule. Shared by the
+/// readout and its actionable twin so the two can never drift apart.
 struct OtoStatusFace: View {
     let text: String
     let tone: OtoStatus.Tone
-    var fill: Color = OtoPalette.wash
+    var fill: Color? = nil
+    var hovering = false
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var resolvedFill: Color {
+        if let fill { return fill }
+        if reduceTransparency {
+            return Color(nsColor: .controlBackgroundColor)
+        }
+        return Color.primary.opacity(hovering ? 0.13 : 0.08)
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -394,12 +418,18 @@ struct OtoStatusFace: View {
                 .frame(width: 6, height: 6)
             Text(text)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(OtoPalette.ink)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(fill, in: Capsule())
+        .background(resolvedFill, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(
+                Color.primary.opacity(colorSchemeContrast == .increased ? 0.26 : 0.10),
+                lineWidth: colorSchemeContrast == .increased ? 1.0 : 0.75
+            )
+        }
         .contentShape(Capsule())
     }
 }
@@ -419,8 +449,8 @@ struct OtoStatusAction: View {
     var help: String?
     /// Work in flight: the face reads "Preparing…" and the press is inert.
     var busy = false
-    var fill: Color = OtoPalette.wash
-    var hoverFill: Color = OtoPalette.hover
+    var fill: Color? = nil
+    var hoverFill: Color? = nil
     let action: () -> Void
 
     @State private var hovering = false
@@ -431,7 +461,8 @@ struct OtoStatusAction: View {
             OtoStatusFace(
                 text: busy && text.isEmpty ? "Preparing…" : text,
                 tone: tone,
-                fill: hovering && !busy ? hoverFill : fill
+                fill: hovering && !busy ? hoverFill : fill,
+                hovering: hovering && !busy
             )
         }
         .buttonStyle(OtoBounce())
@@ -443,16 +474,158 @@ struct OtoStatusAction: View {
     }
 }
 
+/// A translucent capsule action button matching `OtoStatusAction`'s geometry
+/// and hover/press feel — used for inline Settings actions (`Remove`,
+/// `Accessibility Settings`) so they sit cleanly beside `Allow` / `Ready` pills.
+struct OtoActionPill: View {
+    let title: String
+    var destructive = false
+    var help: String? = nil
+    let action: () -> Void
+
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    init(_ title: String, destructive: Bool = false, help: String? = nil, action: @escaping () -> Void) {
+        self.title = title
+        self.destructive = destructive
+        self.help = help
+        self.action = action
+    }
+
+    private var fill: Color {
+        if reduceTransparency {
+            return Color(nsColor: .controlBackgroundColor)
+        }
+        if destructive && hovering {
+            return Color.red.opacity(0.16)
+        }
+        return Color.primary.opacity(hovering ? 0.13 : 0.08)
+    }
+
+    private var stroke: Color {
+        if destructive && hovering {
+            return Color.red.opacity(colorSchemeContrast == .increased ? 0.45 : 0.28)
+        }
+        return Color.primary.opacity(colorSchemeContrast == .increased ? 0.26 : 0.10)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(destructive ? Color.red.opacity(hovering ? 1.0 : 0.88) : Color.primary)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(fill, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(
+                        stroke,
+                        lineWidth: colorSchemeContrast == .increased ? 1.0 : 0.75
+                    )
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(OtoBounce())
+        .onHover { hovering = $0 }
+        .opacity(isEnabled ? 1 : 0.55)
+        .help(help ?? title)
+        .accessibilityHint(help ?? "")
+    }
+}
+
+/// A translucent single-line text field well matching `OtoTextWell` so inline
+/// Settings inputs never draw AppKit's opaque black `.roundedBorder` box.
+struct OtoInputWell: View {
+    let placeholder: String
+    @Binding var text: String
+    var font: Font = .system(size: 13)
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(.tertiary))
+            .textFieldStyle(.plain)
+            .font(font)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                reduceTransparency ? Color(nsColor: .textBackgroundColor) : Color.primary.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        Color.primary.opacity(colorSchemeContrast == .increased ? 0.26 : 0.10),
+                        lineWidth: colorSchemeContrast == .increased ? 1.0 : 0.75
+                    )
+            }
+    }
+}
+
+/// A translucent multi-line text editor well that hides AppKit's opaque
+/// `NSTextView` background so editors blend cleanly into frosted Settings cards.
+struct OtoTextWell: View {
+    @Binding var text: String
+    var placeholder: String = ""
+    var font: Font = .body
+    var minHeight: CGFloat = 70
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            TextEditor(text: $text)
+                .font(font)
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: minHeight)
+
+            if text.isEmpty, !placeholder.isEmpty {
+                Text(placeholder)
+                    .font(font)
+                    .foregroundStyle(.tertiary)
+                    .padding(.leading, 5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .background(
+            reduceTransparency ? Color(nsColor: .textBackgroundColor) : Color.primary.opacity(0.05),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    Color.primary.opacity(colorSchemeContrast == .increased ? 0.26 : 0.10),
+                    lineWidth: colorSchemeContrast == .increased ? 1.0 : 0.75
+                )
+        }
+    }
+}
+
 /// Inline circular download progress capsule with a cancel control.
 /// Matches `OtoStatusFace`'s capsule styling so transitioning between
 /// "Not prepared", active download, and "Ready" keeps the row steady.
 struct OtoProgressStatus: View {
     let progress: Double?
-    var fill: Color = OtoPalette.wash
+    var fill: Color? = nil
     let onCancel: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var hoveringCancel = false
+
+    private var resolvedFill: Color {
+        if let fill { return fill }
+        return reduceTransparency ? Color(nsColor: .controlBackgroundColor) : Color.primary.opacity(0.08)
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -474,7 +647,7 @@ struct OtoProgressStatus: View {
 
                 Text("\(Int((min(1, progress) * 100).rounded()))%")
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(OtoPalette.ink)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
             } else {
                 ProgressView()
@@ -484,7 +657,7 @@ struct OtoProgressStatus: View {
 
                 Text("Preparing…")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(OtoPalette.ink)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
             }
 
@@ -502,7 +675,13 @@ struct OtoProgressStatus: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(fill, in: Capsule())
+        .background(resolvedFill, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(
+                Color.primary.opacity(colorSchemeContrast == .increased ? 0.26 : 0.10),
+                lineWidth: colorSchemeContrast == .increased ? 1.0 : 0.75
+            )
+        }
         .contentShape(Capsule())
     }
 }

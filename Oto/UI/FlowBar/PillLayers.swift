@@ -47,12 +47,16 @@ import QuartzCore
 
 /// Pill chrome constants, in one place so the look is swappable.
 enum PillChrome {
-    /// Legibility floor painted over the glass, UNDER the body ramp. It was
-    /// 0.45 while the pill was a near-black capsule; 0.12 is now only enough
-    /// to stop a white wallpaper from washing the colour out. A heavier veil is
-    /// also what kills the glass: a translucent pill has to show the frost
-    /// behind it (2026-11-01, second pass — "more glassy, liquid glass").
-    nonisolated static let scrimAlpha: CGFloat = 0.12
+    /// Barely-there legibility floor under the body ramp so white bars stay
+    /// readable over bright windows without smothering Apple's `.clear` Liquid
+    /// Glass optical refraction. Snaps to 1.0 under Reduce Transparency.
+    nonisolated static let scrimAlpha: CGFloat = 0.04
+
+    /// Stained-glass tint alpha applied to `NSGlassEffectView.tintColor` for
+    /// chromatic pills (Crimson, Pink, Violet, Ocean). An alpha-1.0 tintColor
+    /// floods NSGlassEffectView with a solid wash; 0.18 preserves full optical
+    /// refraction while tinting the glass cleanly like Graphite.
+    nonisolated static let glassTintAlpha: CGFloat = 0.18
 
     /// The scrim's colour is per-palette (`PillPalette.scrim`): the veil is
     /// colour *density*, so it darkens the body without greying it.
@@ -92,13 +96,13 @@ enum PillChrome {
     /// through a 1 pt inset capsule *stroke*. A 1 pt hard band on a 26 pt pill
     /// is a third of the perceived colour, and its bottom stop was darker than
     /// the body beside it — literally a dark hairline at the silhouette.
-    nonisolated static let sheenRimTop = NSColor(white: 1, alpha: 0.34)
-    /// Body highlight just under the top rim — the cue that the surface is
-    /// curved glass, not a painted shape.
-    nonisolated static let sheenBody = NSColor(white: 1, alpha: 0.10)
+    nonisolated static let sheenRimTop = NSColor(white: 1, alpha: 0.22)
+    /// Body highlight just under the top rim — complements NSGlassEffectView's
+    /// real specular refraction rim without looking painted.
+    nonisolated static let sheenBody = NSColor(white: 1, alpha: 0.06)
     nonisolated static let sheenWaist = NSColor(white: 1, alpha: 0)
     /// Reflected rim at the bottom: dimmer, never dark.
-    nonisolated static let sheenRimBottom = NSColor(white: 1, alpha: 0.18)
+    nonisolated static let sheenRimBottom = NSColor(white: 1, alpha: 0.10)
 
     /// Sheen stops. Start = top (`ink` is non-flipped: y = 1 is the top), so
     /// location 0 is the rim and 1 is the bottom edge.
@@ -171,6 +175,25 @@ protocol PillDragDelegate: AnyObject {
     func pillDragEnded(moved: Bool)
 }
 
+/// Weak trampoline for `PillContentView`'s width-morph `CADisplayLink` so
+/// the display link never retains the view.
+@MainActor
+private final class WeakMorphLinkTarget: NSObject {
+    weak var owner: PillContentView?
+
+    init(owner: PillContentView) {
+        self.owner = owner
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let owner else {
+            link.invalidate()
+            return
+        }
+        owner.stepWidthMorph(link)
+    }
+}
+
 @MainActor
 final class PillContentView: NSView {
     nonisolated static let padding: CGFloat = 8.25
@@ -233,6 +256,12 @@ final class PillContentView: NSView {
     private var shineOn = false
     private var shineInstalledWidth: CGFloat = 0
     private var currentWidth: CGFloat = 0
+    private var displayedWidth: CGFloat = 0
+    private var targetWidth: CGFloat = 0
+    private var morphStartWidth: CGFloat = 0
+    private var morphStartTime: CFTimeInterval = 0
+    private var morphLink: CADisplayLink?
+    nonisolated static let widthMorphDuration: CFTimeInterval = 0.20
     private var currentVisual: PillVisual?
     /// Render-server motion state (v5): the chase glide and the work shine
     /// are CAAnimations interpolating on the render server — zero per-frame
@@ -284,20 +313,15 @@ final class PillContentView: NSView {
         layer?.masksToBounds = false
         layer?.backgroundColor = NSColor.clear.cgColor
 
-        // Frosted chrome first (it must stay behind the artwork, and the
-        // artwork lives INSIDE it — see the header).
-        glass.style = .regular
+        // Native Apple Liquid Glass with optical refraction (`.clear`) and
+        // macOS 27 interactive specular response. No outer mask clipping: keep
+        // the system's curved specular refraction rim intact on all sides.
+        glass.style = .clear
+        glass.effectIsInteractive = true
         glass.cornerRadius = VisualizerMath.pillHeight / 2
         glass.frame = bounds
         addSubview(glass)
-        // Clip the glass's own layer to remove its built-in border. The
-        // glass still renders its frost at the cornerRadius shape; this
-        // mask just trims the outermost ~0.5 pt where the system draws
-        // its edge line, so the pill reads as borderless frosted glass.
         glass.wantsLayer = true
-        glassMask.fillColor = NSColor.black.cgColor
-        glassMask.strokeColor = nil
-        glass.layer?.mask = glassMask
         ink.wantsLayer = true
         ink.layer?.masksToBounds = true
         ink.layer?.backgroundColor = NSColor.clear.cgColor
@@ -334,7 +358,7 @@ final class PillContentView: NSView {
         tintGradient.mask = capsuleMask
         capsuleMask.fillColor = NSColor.black.cgColor
         capsuleMask.strokeColor = nil
-        glass.tintColor = initialPalette.tint
+        glass.tintColor = initialPalette.tint?.withAlphaComponent(PillChrome.glassTintAlpha)
 
         // The lit rim, v3: ONE feathered gradient instead of a rim stroke.
         // Bright at the top edge, a soft highlight just under it, nothing
@@ -414,27 +438,26 @@ final class PillContentView: NSView {
 
     // MARK: - Layout (single-source bounds sync — zero layer separation)
 
+    /// Current visible glass capsule frame in `PillContentView` coordinates.
+    var glassFrameInView: CGRect { glass.frame }
+
     /// Synchronizes EVERY layer in the pill (`glass`, `ink`, `bg`, `tintGradient`,
-    /// `sheen`, all three capsule masks, AND centered bar/dot/spinner geometry)
-    /// directly from `self.bounds` inside ONE `CATransaction.setDisableActions(true)`
-    /// block. Because `FlowBarPanel.setFrame(..., animated: true)` drives the
-    /// window frame smoothly and AppKit invokes `layout()` on every animation
-    /// frame, deriving every layer from `bounds` without a competing Core
-    /// Animation path transaction makes glass-vs-gradient layer separation and
-    /// resize flicker physically impossible.
+    /// `sheen`, capsule masks, AND centered bar/dot/spinner geometry) directly
+    /// from the centered capsule rect inside ONE `CATransaction` with implicit
+    /// actions disabled. In a fixed-width panel, `displayedWidth` glides smoothly
+    /// at display vsync with zero WindowServer resize stutter.
     private func layoutChrome() {
         let m = Self.glassMargin
-        let glassRect = CGRect(
-            x: m, y: 0,
-            width: max(0, bounds.width - 2 * m), height: bounds.height
-        )
+        let fallbackW = max(0, bounds.width - 2 * m)
+        let w = displayedWidth > 0 ? min(displayedWidth, fallbackW) : fallbackW
+        let x = (bounds.width - w) / 2
+        let glassRect = CGRect(x: x, y: 0, width: w, height: bounds.height)
         let radius = glassRect.height / 2
         if glass.frame != glassRect { glass.frame = glassRect }
         if glass.cornerRadius != radius { glass.cornerRadius = radius }
         if ink.frame != glass.bounds { ink.frame = glass.bounds }
 
         let inkBounds = ink.bounds
-        let w = inkBounds.width
         let h = inkBounds.height
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -442,7 +465,6 @@ final class PillContentView: NSView {
         bg.removeAllAnimations()
         capsuleMask.removeAllAnimations()
         inkMask.removeAllAnimations()
-        glassMask.removeAllAnimations()
 
         for layer in [tintGradient, sheen] {
             if layer.frame != inkBounds { layer.frame = inkBounds }
@@ -557,34 +579,67 @@ final class PillContentView: NSView {
         layoutChrome()
     }
 
-    func layout(width: CGFloat) {
-        let widthChanged = width != currentWidth
+    func layout(width: CGFloat, animated: Bool = false) {
         currentWidth = width
         if window == nil {
             // Headless unit tests construct PillContentView without an NSPanel:
             // size the view directly so test assertions inspect the target width.
+            stopWidthMorph()
+            displayedWidth = width
+            targetWidth = width
             let m = Self.glassMargin
             let targetSize = NSSize(width: width + 2 * m, height: VisualizerMath.pillHeight)
             if frame.size != targetSize {
                 setFrameSize(targetSize)
             }
             layoutChrome()
-        } else if widthChanged {
-            // Live NSPanel: FlowBarPanel.setFrame owns window/view sizing.
-            // Never call setFrameSize here (that jumps ahead of the window
-            // animator and separates NSGlassEffectView from the inner gradient).
+            return
+        }
+        if !animated || frozenMotion || displayedWidth <= 0 || abs(width - displayedWidth) < 0.5 {
+            stopWidthMorph()
+            displayedWidth = width
+            targetWidth = width
+            layoutChrome()
+            return
+        }
+        guard abs(width - targetWidth) >= 0.5 else { return }
+        morphStartWidth = displayedWidth
+        targetWidth = width
+        morphStartTime = CACurrentMediaTime()
+        if morphLink == nil {
+            let linkTarget = WeakMorphLinkTarget(owner: self)
+            let link = displayLink(target: linkTarget, selector: #selector(WeakMorphLinkTarget.tick(_:)))
+            link.add(to: .main, forMode: .common)
+            morphLink = link
+        }
+    }
+
+    fileprivate func stepWidthMorph(_ link: CADisplayLink) {
+        let elapsed = max(0, link.timestamp - morphStartTime)
+        let t = min(1, elapsed / Self.widthMorphDuration)
+        // Cubic ease-out: snappy launch, silky settle, zero overshoot clipping.
+        let eased = 1 - pow(1 - t, 3)
+        displayedWidth = morphStartWidth + (targetWidth - morphStartWidth) * eased
+        layoutChrome()
+        if t >= 1 {
+            displayedWidth = targetWidth
+            stopWidthMorph()
             layoutChrome()
         }
     }
 
+    private func stopWidthMorph() {
+        morphLink?.invalidate()
+        morphLink = nil
+    }
+
     // MARK: - Render (cheap property sets; fades ride the render server)
 
-    /// The pill carries no controls: every press inside its bounds is a
-    /// drag. Without this, presses landing on the glass's own content
-    /// view (and on the label) would be routed to those views instead of
-    /// the drag owner.
+    /// The pill carries no controls: every press inside the visible glass
+    /// capsule is a drag. Presses in the transparent canvas outside the
+    /// capsule return `nil` so clicks pass straight through to underlying apps.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
+        glass.frame.contains(point) ? self : nil
     }
 
     /// Group switch with a render-server fade. Call before `layout(width:)`
@@ -625,6 +680,7 @@ final class PillContentView: NSView {
     /// panel orders out (`hide()` / `hideNow()`). Clearing `currentVisual`
     /// guarantees the next show re-establishes visibility and motion cleanly.
     func suspendAnimations() {
+        stopWidthMorph()
         stopMotionAnimations()
         barLayers.forEach { $0.removeAllAnimations() }
         chaseLayers.forEach { $0.removeAllAnimations() }
@@ -632,6 +688,8 @@ final class PillContentView: NSView {
         spinner.stopAnimation(nil)
         spinner.isHidden = true
         currentVisual = nil
+        displayedWidth = 0
+        targetWidth = 0
     }
 
     // MARK: - Render-server motion (v5: true GPU, zero per-frame CPU)
@@ -938,9 +996,9 @@ final class PillContentView: NSView {
         tintGradient.colors = palette.bodyColors(opaque: reduceTransparency)
         bg.fillColor = palette.scrim
         CATransaction.commit()
-        // Tint is a view property, not a layer one: no render-server
-        // crossfade available, and a 26 pt capsule hides the step.
-        glass.tintColor = palette.tint
+        // Stained-glass tint: low alpha keeps NSGlassEffectView's optical
+        // refraction intact on colored pills instead of flooding solid color.
+        glass.tintColor = palette.tint?.withAlphaComponent(PillChrome.glassTintAlpha)
     }
 
     /// Group visibility with a render-server fade. Model values flip

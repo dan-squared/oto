@@ -169,8 +169,14 @@ final class FlowBarPanel {
 
     // MARK: - Pill instance
 
+    /// Fixed transparent panel canvas width: comfortably wider than the largest
+    /// message/work pill (320 pt) so state transitions morph the centered
+    /// `NSGlassEffectView` capsule purely in-panel at display vsync with zero
+    /// WindowServer resize stutter or glass re-sampling flicker.
+    nonisolated static let canvasWidth: CGFloat = 340
+
     init(width: CGFloat) {
-        let windowWidth = width + 2 * PillContentView.glassMargin
+        let windowWidth = Self.canvasWidth
         content = PillContentView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: VisualizerMath.pillHeight))
         content.autoresizingMask = [.width, .height]
         panel = Self.makePanel(
@@ -179,6 +185,7 @@ final class FlowBarPanel {
             shadow: false
         )
         currentWidth = width
+        content.layout(width: width, animated: false)
         content.dragDelegate = self
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -228,13 +235,7 @@ final class FlowBarPanel {
     /// Settings moves the live pill (Phase 8).
     func show(sessionID: UUID?, displayID: CGDirectDisplayID?, width: CGFloat, position: FlowBarPosition) {
         if sessionID == pinnedSessionID, pinnedScreen != nil {
-            // Setting flip while visible: resize() is width-gated, so a
-            // slot change at constant width needs the explicit re-slot.
-            // When the width moves too, resize() lands the slot itself —
-            // one setFrame runs per poll, never two overlapping glides.
-            // (Controller skips show() entirely mid-drag, so the finger
-            // can never fight this.)
-            if position != currentSlot, width == currentWidth {
+            if position != currentSlot {
                 moveToSlot(position)
             }
             resize(to: width, position: position)
@@ -246,16 +247,18 @@ final class FlowBarPanel {
         lastStep = step
         setFrame(for: width, on: screen, position: position, animated: false)
         currentWidth = width
+        content.layout(width: width, animated: false)
         // orderFront, never makeKeyAndOrderFront: showing must not
         // activate Oto or steal the target's focus.
         panel.orderFront(nil)
     }
 
-    /// Animated width change on the PINNED screen (no re-resolution).
+    /// Animated width change inside the fixed-width panel canvas (no OS window
+    /// resize, so Liquid Glass never stutters or re-samples mid-morph).
     func resize(to width: CGFloat, position: FlowBarPosition) {
-        guard width != currentWidth, let screen = pinnedScreen else { return }
-        setFrame(for: width, on: screen, position: position, animated: true)
+        guard width != currentWidth else { return }
         currentWidth = width
+        content.layout(width: width, animated: true)
     }
 
     /// Re-slot a live pill (setting flip while visible). Width unchanged.
@@ -265,16 +268,15 @@ final class FlowBarPanel {
     }
 
     /// Push one poll snapshot into the layers: group switch (faded on the
-    /// render server) → layout at the current width (guarded no-op) →
-    /// value sets with implicit actions disabled. No hierarchy exists to
-    /// rebuild — this is why v3 can't lag the v2 way.
+    /// render server) → in-panel width morph → value sets with implicit
+    /// actions disabled.
     func render(
         visual: PillVisual, level: Float, time: Double,
         text: String?, centerText: Bool, reduceMotion: Bool, animated: Bool,
         liveValues: Bool = false
     ) {
         content.show(visual: visual, animated: animated)
-        content.layout(width: currentWidth)
+        content.layout(width: currentWidth, animated: animated)
         content.update(
             level: level, time: time, text: text, centerText: centerText,
             reduceMotion: reduceMotion, liveValues: liveValues
@@ -384,15 +386,21 @@ final class FlowBarPanel {
     var contentAlpha: CGFloat { content.alphaValue }
 
     /// Current pill capsule frame for the catcher morph (v4): nil unless the
-    /// pill is visibly up. Inset horizontally by `glassMargin` so the morph
-    /// begins from the visible glass capsule rather than its transparent pad.
+    /// pill is visibly up. Derived from the centered glass rect inside the
+    /// fixed-width transparent panel so the morph starts from the visible capsule.
     var frameForMorph: NSRect? {
         guard panel.isVisible else { return nil }
-        return panel.frame.insetBy(dx: PillContentView.glassMargin, dy: 0)
+        let local = content.glassFrameInView
+        return NSRect(
+            x: panel.frame.origin.x + local.origin.x,
+            y: panel.frame.origin.y + local.origin.y,
+            width: local.width,
+            height: local.height
+        )
     }
 
     private func setFrame(for width: CGFloat, on screen: NSScreen, position: FlowBarPosition, animated: Bool) {
-        let windowWidth = width + 2 * PillContentView.glassMargin
+        let windowWidth = Self.canvasWidth
         let safeTop = FlowBarPosition.additionalSafeTopInset(for: screen)
         let frame = FlowBarPosition.frame(
             width: windowWidth,

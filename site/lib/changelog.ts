@@ -7,6 +7,18 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.1.5",
+    tag: "v1.1.5",
+    url: "https://github.com/dan-squared/oto/releases/tag/v1.1.5",
+    changes: [
+      "Upgraded the Flow Bar pill to native Apple Liquid Glass with optical refraction, interactive specular response, and stained-glass color tinting across all palette choices.",
+      "Eliminated pill morphing stutter and flicker by animating width transitions smoothly inside a fixed-width transparent panel.",
+      "Fixed empty and silent dictations spinning the loader and made Apple Intelligence Auto Cleanup timeouts non-blocking so the Cleaning pill never hangs.",
+      "Improved no-textbox Catcher detection on empty webpages, Electron backgrounds, and non-text web controls without triggering false Catchers in active text fields.",
+      "Polished Settings with translucent pills, empty states, and text fields, fixed Auto Cleanup segmented button hover flicker, synced Accessibility permission status live, and removed the redundant Flow Bar caption.",
+    ],
+  },
+  {
     version: "1.1.4",
     tag: "v1.1.4",
     url: "https://github.com/dan-squared/oto/releases/tag/v1.1.4",

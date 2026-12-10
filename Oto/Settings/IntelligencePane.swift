@@ -333,25 +333,20 @@ struct IntelligencePane: View {
             }
             // Custom editors (Phase 9): name + instruction below the Custom header/shortcut.
             if preset == .custom {
-                TextField("Name (e.g. Bullets)", text: $customName)
-                    .font(.system(size: 13))
-                    .accessibilityLabel("Custom transform name")
-                    .onChange(of: customName) { _, _ in scheduleCustomSave() }
-                ZStack(alignment: .topLeading) {
-                    if customInstruction.isEmpty {
-                        Text("Write what this transform should do (up to 500 characters)…")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
-                            .padding(.top, 4)
-                            .padding(.leading, 5)
-                            .allowsHitTesting(false)
-                    }
-                    TextEditor(text: $customInstruction)
-                        .font(.system(size: 12))
-                        .frame(minHeight: 56)
-                        .accessibilityLabel("Custom transform instruction")
-                        .onChange(of: customInstruction) { _, _ in scheduleCustomSave() }
+                LabeledContent("Name") {
+                    OtoInputWell(placeholder: "e.g. Bullets", text: $customName)
+                        .frame(maxWidth: 220)
+                        .accessibilityLabel("Custom transform name")
+                        .onChange(of: customName) { _, _ in scheduleCustomSave() }
                 }
+                OtoTextWell(
+                    text: $customInstruction,
+                    placeholder: "Write what this transform should do (up to 500 characters)…",
+                    font: .system(size: 12),
+                    minHeight: 56
+                )
+                .accessibilityLabel("Custom transform instruction")
+                .onChange(of: customInstruction) { _, _ in scheduleCustomSave() }
                 if customInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     // Names the LIVE shortcut, never a hardcoded ⌘4: the
                     // guidance must survive a re-record.
@@ -559,7 +554,10 @@ struct IntelligencePane: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(OtoPalette.wash, in: Capsule())
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                }
 
             OtoRowActions {
                 OtoRowButton(symbol: "pencil", help: "Edit app rule") {
@@ -694,20 +692,13 @@ private struct AppCleanupRuleEditor: View {
                             Spacer(minLength: 0)
                         }
 
-                        ZStack(alignment: .topLeading) {
-                            TextEditor(text: $customPrompt)
-                                .font(.system(size: 12))
-                                .frame(minHeight: 56)
-                                .accessibilityLabel("Per-app custom cleanup instruction")
-                            if customPrompt.isEmpty {
-                                Text("Describe how dictation should be cleaned up in this app…")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.top, 2)
-                                    .padding(.leading, 5)
-                                    .allowsHitTesting(false)
-                            }
-                        }
+                        OtoTextWell(
+                            text: $customPrompt,
+                            placeholder: "Describe how dictation should be cleaned up in this app…",
+                            font: .system(size: 12),
+                            minHeight: 56
+                        )
+                        .accessibilityLabel("Per-app custom cleanup instruction")
 
                         if sanitizedCustomPrompt.isEmpty {
                             Text("Enter an instruction or choose a starter above.")

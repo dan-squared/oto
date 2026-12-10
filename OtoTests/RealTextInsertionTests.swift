@@ -512,8 +512,9 @@ struct RealTextInsertionTests {
         #expect(EditableFocus.classify(role: "AXButton") == .noField)
         #expect(EditableFocus.classify(role: "AXStaticText") == .noField)
         #expect(EditableFocus.classify(role: "AXStaticText", hasEditableSignal: true) == .editable)
-        #expect(EditableFocus.classify(role: "AXWebArea", publishesCaret: false) == .unknown)
+        #expect(EditableFocus.classify(role: "AXWebArea", publishesCaret: false) == .noField)
         #expect(EditableFocus.classify(role: "AXWebArea", publishesCaret: true) == .unknown)
+        #expect(EditableFocus.classify(role: "AXWebArea", publishesCaret: false, hasEditableSignal: true) == .editable)
         #expect(EditableFocus.classify(role: "AXGroup", publishesCaret: false) == .unknown)
         #expect(EditableFocus.classify(role: "AXGroup", publishesCaret: true) == .unknown)
         // v7 measured shape (Windscribe): the focused element is the window

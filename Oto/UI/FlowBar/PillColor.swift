@@ -150,13 +150,15 @@ enum PillColor: String, CaseIterable, Identifiable, Sendable, Hashable {
 /// `nonisolated` so `PillColor.swatch` and the tests can build a palette off
 /// the main actor; the value is immutable after `init`.
 nonisolated struct PillPalette {
-    /// Alphas, tip → waist. Shared by every colour: density is a property of
-    /// the pill, hue is the property the user picks.
-    nonisolated static let tipAlpha: CGFloat = 0.16
-    nonisolated static let softAlpha: CGFloat = 0.34
-    nonisolated static let midAlpha: CGFloat = 0.52
-    nonisolated static let deepAlpha: CGFloat = 0.66
-    nonisolated static let waistAlpha: CGFloat = 0.74
+    /// Alphas, tip → waist. Shared by every colour: kept delicate so Apple's
+    /// `.clear` Liquid Glass optical refraction and specular rim shine through,
+    /// while chromatic hues still read as tinted liquid glass. Reduce
+    /// Transparency overrides every stop to alpha 1.
+    nonisolated static let tipAlpha: CGFloat = 0.04
+    nonisolated static let softAlpha: CGFloat = 0.10
+    nonisolated static let midAlpha: CGFloat = 0.18
+    nonisolated static let deepAlpha: CGFloat = 0.24
+    nonisolated static let waistAlpha: CGFloat = 0.28
 
     /// Stop positions along the capsule's long axis.
     nonisolated static let stops: [CGFloat] = [0.00, 0.06, 0.20, 0.42, 0.50, 0.58, 0.80, 0.94, 1.00]

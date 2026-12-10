@@ -178,20 +178,26 @@ struct DictationPane: View {
                     .accessibilityIdentifier("DoubleTapHint")
                 }
 
-                if requiresAccessibility && !uiState.axTrusted {
+                if requiresAccessibility && uiState.hasCheckedPermissions && !uiState.axTrusted {
                     HStack(spacing: 8) {
                         Label("Requires Accessibility", systemImage: "hand.raised")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 8)
-                        Button("Accessibility Settings") {
+                        OtoStatusAction(
+                            text: "Accessibility Settings",
+                            tone: .warn,
+                            help: "Open System Settings → Privacy & Security → Accessibility"
+                        ) {
                             uiState.requestAccessibilityPrompt()
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                            uiState.refreshPermissions()
+                            if !uiState.axTrusted,
+                               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                            {
                                 SettingsLinkOpener.open([url])
                             }
+                            uiState.startAccessibilityTrustPolling()
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
                 }
 
@@ -242,9 +248,12 @@ struct DictationPane: View {
             }
 
             Section {
-                TextEditor(text: $trialText)
-                    .font(.body)
-                    .frame(minHeight: 70)
+                OtoTextWell(
+                    text: $trialText,
+                    placeholder: "Click here and dictate to test…",
+                    font: .body,
+                    minHeight: 70
+                )
                 OtoPanelNote("Dictate anywhere, or here — Oto captures the frontmost app.")
             } header: {
                 Text("Try it")
@@ -440,12 +449,13 @@ struct DictationPane: View {
             LabeledContent("Model") {
                 HStack(spacing: 8) {
                     OtoStatus(text: "Ready · \(Self.formatBytes(diskBytes))", tone: .ok)
-                    Button("Remove", role: .destructive) {
+                    OtoActionPill(
+                        "Remove",
+                        destructive: true,
+                        help: "Delete the downloaded Cohere model files from disk"
+                    ) {
                         confirmDeleteCohere = true
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Delete the downloaded Cohere model files from disk")
                 }
             }
             .alert("Remove Cohere Transcribe 2 Nano?", isPresented: $confirmDeleteCohere) {

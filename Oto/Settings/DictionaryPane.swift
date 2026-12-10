@@ -195,8 +195,12 @@ private struct DictionaryRuleEditor: View {
     var body: some View {
         Form {
             Section("Rule") {
-                TextField("What you say", text: $spoken)
-                TextField("Replacement", text: $replacement)
+                LabeledContent("What you say") {
+                    OtoInputWell(placeholder: "Spoken phrase", text: $spoken)
+                }
+                LabeledContent("Replacement") {
+                    OtoInputWell(placeholder: "Written text", text: $replacement)
+                }
                 // Scope is picked, never typed: names are what people know.
                 OtoAppScopePicker(isGlobal: $scopeGlobal, bundleIDs: $bundleIDs)
                 Toggle("Enabled", isOn: $isEnabled)

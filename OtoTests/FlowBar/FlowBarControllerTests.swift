@@ -273,6 +273,18 @@ struct FlowBarControllerTests {
         #expect(!sut.controller.isPillVisible)
     }
 
+    @Test func emptyCompletedGetsNoLoaderTail() async throws {
+        // Empty/silent completions inserted nothing: skip loaderMinDwell so
+        // the pill never spins a dots loader after capturing nothing.
+        let sut = makeSUT(insertionResult: .inserted, finalText: "")
+        let id = await sut.coordinator.beginHold()
+        await waitFor(sut.coordinator) { if case .recording = $0 { true } else { false } }
+        await sut.coordinator.finish(id!)
+        await waitFor(sut.coordinator) { if case .completed = $0 { true } else { false } }
+        await sut.controller.pollOnce()
+        #expect(!sut.controller.isPillVisible)
+    }
+
     @Test func cancelledGetsNoTail() async throws {
         // Cancellation celebrates nothing: no loader tail, normal melt.
         let sut = makeSUT(insertionResult: .inserted)

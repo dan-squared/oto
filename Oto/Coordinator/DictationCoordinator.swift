@@ -137,6 +137,11 @@ actor DictationCoordinator {
         didSet { notifyObservers() }
     }
 
+    /// Session ID of the most recent completion that actually inserted text.
+    /// Lets FlowBarController skip the `.dotsSpinner` dwell tail on silent or
+    /// empty completions where nothing was captured or inserted.
+    private var lastInsertedSessionID: UUID?
+
     /// Multi-subscriber change notifications for event-driven UI (Flow Bar, Menu Bar).
     private var stateObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
 
@@ -225,6 +230,10 @@ actor DictationCoordinator {
 
     /// Current pill work feed (see `currentWork`). Nil when idle.
     func workLabel() -> WorkLabel? { currentWork }
+
+    /// True only when `sessionID` completed with an actual text insertion
+    /// (false for silent-skip and empty transcripts).
+    func didInsert(sessionID: UUID) -> Bool { lastInsertedSessionID == sessionID }
 
     /// Cancels a live hold-to-talk session at ANY age — the same-family
     /// transform chord owns this case ("combo wins"): the combination event
@@ -870,6 +879,7 @@ actor DictationCoordinator {
         log.info("PERF pressToReady=\(self.pressToReadyMs ?? -1, privacy: .public)ms finalize=\(finalizeMs, privacy: .public)ms cleanup=\(cleanupMs, privacy: .public)ms insert=\(insertMs, privacy: .public)ms")
         switch result {
         case .inserted:
+            lastInsertedSessionID = sessionID
             state = .completed(context)
             log.info("completed, inserted \(final.count, privacy: .public) chars into \(context.target.bundleIdentifier ?? "?", privacy: .public)")
         case .recoverableFailure(let reason):
@@ -906,6 +916,9 @@ actor DictationCoordinator {
     /// and in `cancel`, so no path strands the beat).
     private func cleanedText(_ clean: String, target: TargetApplication, sessionID: UUID) async -> (String, Bool) {
         guard let polish else { return (clean, false) }
+        guard clean.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else {
+            return (clean, false)
+        }
         let effective = resolveCleanup(for: target.bundleIdentifier)
         guard effective.enabled, let job = effective.job else { return (clean, false) }
         guard polish.availability() == .available else { return (clean, false) }

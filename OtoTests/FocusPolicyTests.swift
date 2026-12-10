@@ -77,13 +77,13 @@ struct FocusPolicyTests {
     }
 
     @Test func caretlessContainerDivertsOnlyWithoutACaretOrEditableSignal() {
-        // Window-furniture & list containers with neither a live caret nor an
-        // editable signal divert to `.noField` so the catcher fires on Finder
-        // lists, sidebars, and app backgrounds.
+        // Window-furniture, list, and root web-area containers with neither a
+        // live caret nor an editable signal divert to `.noField` so the catcher
+        // fires on Finder lists, sidebars, app backgrounds, and empty webpages.
         for role in [
             "AXWindow", "AXSheet", "AXDrawer", "AXScrollArea",
             "AXSplitGroup", "AXToolbar", "AXTabGroup",
-            "AXOutline", "AXList",
+            "AXOutline", "AXList", "AXWebArea", "AXRootWebArea",
         ] {
             #expect(EditableFocus.classify(role: role, publishesCaret: false, hasEditableSignal: false) == .noField)
             // Same role with a live caret stays ambiguous so custom editors proceed.
@@ -91,10 +91,10 @@ struct FocusPolicyTests {
             // Same role with positive editability signal is editable.
             #expect(EditableFocus.classify(role: role, publishesCaret: false, hasEditableSignal: true) == .editable)
         }
-        // Web/document/canvas containers stay `.unknown` (fail-open) so
-        // browsers, Electron composers, spreadsheets, and custom editors paste.
+        // Composer/spreadsheet/custom containers stay `.unknown` (fail-open) so
+        // Electron composers, spreadsheets, and custom editors never get a false catcher.
         for role in [
-            "AXGroup", "AXLayoutArea", "AXWebArea", "AXRootWebArea",
+            "AXGroup", "AXLayoutArea",
             "AXBrowser", "AXTable", "AXRow", "AXCell",
         ] {
             #expect(EditableFocus.classify(role: role, publishesCaret: false, hasEditableSignal: false) == .unknown)

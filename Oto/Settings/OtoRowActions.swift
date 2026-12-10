@@ -19,7 +19,7 @@ import SwiftUI
 struct OtoRowButton: View {
     let symbol: String
     let help: String
-    var tint: Color = OtoPalette.ink
+    var tint: Color = .primary
     /// Destructive actions read red on hover only, never at rest.
     var danger = false
     let action: () -> Void
@@ -33,7 +33,7 @@ struct OtoRowButton: View {
                 .foregroundStyle(danger && hovering ? Color.red : tint)
                 .frame(width: 22, height: 22)
                 .background(
-                    hovering ? OtoPalette.wash : Color.clear,
+                    hovering ? Color.primary.opacity(0.08) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                 )
                 .contentShape(Rectangle())

@@ -146,18 +146,14 @@ private struct SnippetEditor: View {
     var body: some View {
         Form {
             Section("Snippet") {
-                TextField("Name", text: $name)
-                ZStack(alignment: .topLeading) {
-                    if expansion.isEmpty {
-                        Text("Expansion text…")
-                            .foregroundStyle(.tertiary)
-                            .padding(.top, 4)
-                            .padding(.leading, 5)
-                            .allowsHitTesting(false)
-                    }
-                    TextEditor(text: $expansion)
-                        .frame(minHeight: 90)
+                LabeledContent("Name") {
+                    OtoInputWell(placeholder: "Trigger name", text: $name)
                 }
+                OtoTextWell(
+                    text: $expansion,
+                    placeholder: "Expansion text…",
+                    minHeight: 90
+                )
                 // Scope is picked, never typed (see DictionaryPane).
                 OtoAppScopePicker(isGlobal: $scopeGlobal, bundleIDs: $bundleIDs)
                 Toggle("Expand when dictated alone", isOn: $voiceTriggerEnabled)

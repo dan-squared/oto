@@ -414,7 +414,18 @@ final class FlowBarController {
 
         syncPermissionModal(state: state)
         await syncAnalyzer(state: state)
-        syncPanel(state: state, projection: projection, messageText: shownMessage)
+        let completedWithInsertion: Bool
+        if case .completed(let context) = state {
+            completedWithInsertion = await coordinator.didInsert(sessionID: context.id)
+        } else {
+            completedWithInsertion = false
+        }
+        syncPanel(
+            state: state,
+            projection: projection,
+            messageText: shownMessage,
+            completedWithInsertion: completedWithInsertion
+        )
     }
 
     // MARK: - Analyzer arm/disarm (recording only)
@@ -448,7 +459,8 @@ final class FlowBarController {
     private func syncPanel(
         state: DictationState,
         projection: FlowBarProjection,
-        messageText: String?
+        messageText: String?,
+        completedWithInsertion: Bool
     ) {
         // v6 vanish path: no end-state pixels. The first hidden poll after a
         // visible state melts the loader straight out (generation-guarded);
@@ -465,13 +477,12 @@ final class FlowBarController {
                 return
             }
             guard hideTask == nil else { return }
-            // Loader guarantee: a completed session holds loader pixels
-            // for loaderMinDwell even when finalizing/inserting passed
-            // between polls (or melted instantly). Once per session id
-            // (state persists until the next begin); cancelled/failed and
-            // recovery routes keep their existing paths.
-            if case .completed(let context) = state, lastRouteKey == nil,
-               loaderTailedSession != context.id
+            // Loader guarantee: a completed session that actually inserted text
+            // holds loader pixels for loaderMinDwell even when finalizing/inserting
+            // passed between polls (or melted instantly). Silent/empty completions
+            // skip this tail so the pill melts out immediately with no stray spin.
+            if case .completed(let context) = state, completedWithInsertion,
+               lastRouteKey == nil, loaderTailedSession != context.id
             {
                 loaderTailedSession = context.id
                 let panel = ensurePanel(width: VisualizerMath.panelWidth(for: .inserting))
@@ -551,9 +562,6 @@ final class FlowBarController {
         let panel = ensurePanel(width: width)
         let position = FlowBarPosition.current()
         let dragging = panel.isDragging
-        // Shrink transitions play no fade-out (v4 F1b): the outgoing group
-        // would overflow the already-narrower frame mid-fade.
-        let shrink = width < panel.currentWidth
         if !dragging {
             panel.show(
                 sessionID: projection.sessionID,
@@ -578,7 +586,7 @@ final class FlowBarController {
                 text: projection.workText ?? (projection.state == .message ? messageText : nil),
                 centerText: projection.workText == nil && projection.state == .message,
                 reduceMotion: model.motionFrozen,
-                animated: !shrink,
+                animated: !model.motionFrozen,
                 liveValues: live
             )
         }

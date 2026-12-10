@@ -76,10 +76,7 @@ struct AccessibilityRow: View {
                     {
                         SettingsLinkOpener.open([url])
                     }
-                    Task {
-                        try? await Task.sleep(for: .seconds(2))
-                        uiState.refreshPermissions()
-                    }
+                    uiState.startAccessibilityTrustPolling()
                 }
             }
         }

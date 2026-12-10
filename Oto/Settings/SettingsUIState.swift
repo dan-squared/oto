@@ -43,6 +43,7 @@ final class SettingsUIState {
     // again — typo'd states are unrepresentable, not silent.
     var micPermission: PermissionsManager.MicrophoneStatus?
     var axTrusted = false
+    var hasCheckedPermissions = false
     var speechReadiness: SpeechReadiness?
     // Mic devices (moved verbatim from DictationPane).
     var inputDevices: [AudioInputDevice] = []
@@ -65,6 +66,8 @@ final class SettingsUIState {
     private let stallHintDelayNanoseconds: UInt64
     private var speechRefreshTask: Task<Void, Never>?
     private var cohereObserveTask: Task<Void, Never>?
+    private var axObserveTask: Task<Void, Never>?
+    private var axPollTask: Task<Void, Never>?
     private var speechRefreshGeneration = 0
     private var prepareTask: Task<Void, Never>?
     private var prepareStallTask: Task<Void, Never>?
@@ -102,6 +105,21 @@ final class SettingsUIState {
                     guard !Task.isCancelled, let self else { break }
                     self.cohereModelState = newState
                 }
+            }
+        }
+        // Observe macOS Accessibility TCC changes in real time so granting or
+        // revoking trust in System Settings updates Dictation and Privacy panes
+        // immediately, even while Settings sits side-by-side in the background.
+        self.axObserveTask = Task { [weak self] in
+            let notifications = DistributedNotificationCenter.default().notifications(
+                named: NSNotification.Name("com.apple.accessibility.api")
+            )
+            for await _ in notifications {
+                guard !Task.isCancelled, let self else { break }
+                self.refreshPermissions()
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { break }
+                self.refreshPermissions()
             }
         }
     }
@@ -193,6 +211,22 @@ final class SettingsUIState {
         if micPermission != mic { micPermission = mic }
         let ax = AXIsProcessTrusted()
         if axTrusted != ax { axTrusted = ax }
+        if !hasCheckedPermissions { hasCheckedPermissions = true }
+    }
+
+    /// Short-lived poll after opening System Settings → Accessibility so the
+    /// UI flips as soon as macOS updates TCC trust, even if the distributed
+    /// notification is delayed or Settings stays in the background.
+    func startAccessibilityTrustPolling() {
+        axPollTask?.cancel()
+        axPollTask = Task { [weak self] in
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { break }
+                self.refreshPermissions()
+                if self.axTrusted { break }
+            }
+        }
     }
 
     func refreshMicrophones() {

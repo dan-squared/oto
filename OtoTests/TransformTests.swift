@@ -598,6 +598,32 @@ struct TransformTests {
         await polish.streamGate.setOpen(true)
     }
 
+    @Test func boundedRaceReturnsImmediatelyWhenStreamIgnoresCancellation() async {
+        // Simulates a FoundationModels stream that does not unwind promptly on
+        // cancellation: racePolishText must still return nil at the timeout
+        // instead of hanging inside a structured task group.
+        final class HungPolishService: PolishServing, Sendable {
+            nonisolated func availability() -> PolishAvailability { .available }
+            nonisolated func streamCleanup(_ text: String, job: PolishJob) -> AsyncStream<String> {
+                AsyncStream { _ in /* intentionally never finishes */ }
+            }
+            nonisolated func prewarm() {}
+            nonisolated func lastRunStats() -> PolishRunStats? { nil }
+        }
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let result = await racePolishText(
+            polish: HungPolishService(),
+            text: "hello",
+            job: .cleanup(.light),
+            timeout: .milliseconds(60)
+        )
+        let elapsed = start.duration(to: clock.now)
+        #expect(result == nil)
+        #expect(elapsed < .milliseconds(500))
+    }
+
     @Test func workTextAndGate() {
         // One verb max, always: Cleaning for Auto Cleanup, the preset's
         // own pill verb for transforms.

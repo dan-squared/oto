@@ -154,10 +154,6 @@ struct GeneralPane: View {
                     note: "A short tone when dictation starts, when your words land, and when something needs you.",
                     identifier: "FeedbackSoundsToggle"
                 )
-                OtoPanelNote(
-                    "Top places the pill under the menu bar. Bottom places it above the Dock. "
-                        + "Drag the pill to move it and it snaps into place."
-                )
             } header: {
                 Text("Flow Bar")
             }

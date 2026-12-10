@@ -539,28 +539,83 @@ private nonisolated func wordCount(_ text: String) -> Int {
 /// Bounded polish race shared by Auto Cleanup (coordinator, pre-insertion)
 /// and Transforms (runner, on selection). First finisher wins; timeout /
 /// error / empty ⇒ nil (callers fail open: raw inserts / selection stands).
-/// Structured: cancelling the caller cancels the race; the sleep task bounds
-/// every path. A timed-out live stream keeps generating in the background
-/// until the model finishes (bounded by the token cap, results discarded) —
-/// single-flight would end this properly (deferred, 7c).
+/// Non-blocking on timeout and outer cancellation: unlike `withTaskGroup`,
+/// returning on timeout never waits for a stalled `FoundationModels` stream
+/// to unwind cancellation, so `currentWork` ("Cleaning") can never hang past
+/// the bound.
 nonisolated func racePolishText(
     polish: any PolishServing, text: String, job: PolishJob, timeout: Duration
 ) async -> String? {
-    await withTaskGroup(of: String?.self, returning: String?.self) { group in
-        group.addTask {
-            var last: String?
-            for await snapshot in polish.streamCleanup(text, job: job) {
-                last = snapshot
+    struct RaceState {
+        var continuation: CheckedContinuation<String?, Never>?
+        var settled = false
+        var pendingResult: String?
+        var streamTask: Task<Void, Never>?
+        var timeoutTask: Task<Void, Never>?
+    }
+    let state = Mutex(RaceState())
+
+    @Sendable func settle(with value: String?) {
+        let toResume: (CheckedContinuation<String?, Never>?, Task<Void, Never>?, Task<Void, Never>?) = state.withLock { s in
+            guard !s.settled else { return (nil, nil, nil) }
+            s.settled = true
+            let cont = s.continuation
+            s.continuation = nil
+            if cont == nil {
+                s.pendingResult = value
             }
-            return (last?.isEmpty == false) ? last : nil
+            let st = s.streamTask
+            let tt = s.timeoutTask
+            s.streamTask = nil
+            s.timeoutTask = nil
+            return (cont, st, tt)
         }
-        group.addTask {
-            try? await Task.sleep(for: timeout)
-            return nil
+        toResume.1?.cancel()
+        toResume.2?.cancel()
+        toResume.0?.resume(returning: value)
+    }
+
+    return await withTaskCancellationHandler {
+        await withCheckedContinuation { continuation in
+            let alreadySettled: (Bool, String?) = state.withLock { s in
+                if s.settled {
+                    return (true, s.pendingResult)
+                }
+                s.continuation = continuation
+                return (false, nil)
+            }
+            if alreadySettled.0 {
+                continuation.resume(returning: alreadySettled.1)
+                return
+            }
+
+            let streamTask = Task {
+                var last: String?
+                for await snapshot in polish.streamCleanup(text, job: job) {
+                    if Task.isCancelled { break }
+                    last = snapshot
+                }
+                let result = (last?.isEmpty == false) ? last : nil
+                settle(with: result)
+            }
+            let timeoutTask = Task {
+                try? await Task.sleep(for: timeout)
+                settle(with: nil)
+            }
+
+            let cancelNow = state.withLock { s -> Bool in
+                if s.settled { return true }
+                s.streamTask = streamTask
+                s.timeoutTask = timeoutTask
+                return false
+            }
+            if cancelNow {
+                streamTask.cancel()
+                timeoutTask.cancel()
+            }
         }
-        let first = await group.next() ?? nil
-        group.cancelAll()
-        return first
+    } onCancel: {
+        settle(with: nil)
     }
 }
 

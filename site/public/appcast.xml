@@ -7,18 +7,25 @@
         <description>Beta updates for Oto.</description>
         <language>en</language>
         <item>
+            <title>1.1.5</title>
+            <pubDate>Thu, 10 Dec 2026 22:11:59 +0300</pubDate>
+            <link>https://oto.dani.et</link>
+            <sparkle:version>8</sparkle:version>
+            <sparkle:shortVersionString>1.1.5</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://oto.dani.et/updates/Oto-1.1.5-8.zip" length="4230048" type="application/octet-stream" sparkle:edSignature="G7m6CavtaDCbLMFcTRPhlhD/2oyHTWtgi7yoZinaSgq/x0/5++mNnZf5h1pAZiNJQF8F4oXBaDIstHfTxRDCCA=="/>
+            <sparkle:deltas>
+                <enclosure url="https://oto.dani.et/updates/Oto8-7.delta" sparkle:deltaFrom="7" length="285398" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="QMJ/hfqxkiMMWaD3iw47Xvr1xItH/lmSXFVsSN7UAGj1ztC7GnE80nACLtXYH24jexvZl1czh1CyH+LEAjUVCA=="/>
+                <enclosure url="https://oto.dani.et/updates/Oto8-6.delta" sparkle:deltaFrom="6" length="320106" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="MUzPWiPS21zl90bOmLqm7wVgZcgN69XRNkGLCRrUiNJwazi408lLreL4ZgztqChcZZ9ViR6vv1wRY8tq73ljCQ=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.1.4</title>
             <pubDate>Thu, 10 Dec 2026 12:56:45 +0300</pubDate>
             <link>https://oto.dani.et</link>
             <sparkle:version>7</sparkle:version>
             <sparkle:shortVersionString>1.1.4</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-            <description><![CDATA[<h3>What's New in Oto 1.1.4</h3>
-<ul>
-  <li><strong>Instant Settings Window:</strong> Eliminated lag and slow element pop-in when switching Settings panes, returning from other apps, or reopening Settings.</li>
-  <li><strong>Cleaner Sidebar &amp; Frosted Glass:</strong> Removed the border stroke on the active sidebar selection pill and upgraded the window to a richer frosted glass material.</li>
-</ul>
-]]></description>
             <enclosure url="https://oto.dani.et/updates/Oto-1.1.4-7.zip" length="4219877" type="application/octet-stream" sparkle:edSignature="HnH7flk7xNGsNFmAhMm2vxaL2coUHKNaSCgsHmLxW87gRyL7fhJE8Hb1gT82k0/JZHDXxiMpIMPBuUYpUzBSBQ=="/>
             <sparkle:deltas>
                 <enclosure url="https://oto.dani.et/updates/Oto7-6.delta" sparkle:deltaFrom="6" length="198558" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="DXOtRqkBb74x7+yWF9j4aFY6XfLVJHgQO2M2ukaMLrJT0SLw3tecyS+m5sl7qzGD7N7ASU/3+HusnKpweQQ7Dg=="/>
@@ -32,21 +39,6 @@
             <sparkle:shortVersionString>1.1.3</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
             <enclosure url="https://oto.dani.et/updates/Oto-1.1.3-6.zip" length="4219395" type="application/octet-stream" sparkle:edSignature="JF7acGssNlCm8L80tKcNrEaYiC6trD0Df338hpwRUdjFVjvQMmagNYuyjxKdicZI/oOtOOgUrbY/tWRE7zHrBg=="/>
-        </item>
-        <item>
-            <title>1.1.2</title>
-            <pubDate>Tue, 08 Dec 2026 23:25:10 +0300</pubDate>
-            <link>https://oto.dani.et</link>
-            <sparkle:version>5</sparkle:version>
-            <sparkle:shortVersionString>1.1.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-            <description><![CDATA[<h3>What's New in Oto 1.1.2</h3>
-<ul>
-  <li><strong>Onboarding Now Shows Once:</strong> Fixed onboarding reappearing on every launch or update. Dismissing or finishing onboarding now persists immediately, and returning users with existing Oto data are never re-prompted unless the app is reset.</li>
-  <li><strong>Includes all 1.1 / 1.1.1 improvements:</strong> Cohere Transcribe 2 Nano on Apple Neural Engine (0% GPU, instant first load via post-download ANE optimization + silent pre-warm), resumable model downloads, Remove confirmation, fixed "Not prepared" readiness state, Menu Bar Language sync, and Accessibility update guidance.</li>
-</ul>
-]]></description>
-            <enclosure url="https://oto.dani.et/updates/Oto-1.1.2-5.zip" length="4178712" type="application/octet-stream" sparkle:edSignature="gFpis95nxmorutHTWaF2QGvRmgsttIS2UXO5+OYDVaL8vXdiqlxgJ+XQNn7DzApeMFcyFklAos5xig/fd+AUCg=="/>
         </item>
     </channel>
 </rss>

@@ -204,13 +204,18 @@ enum EditableFocus: Equatable, Sendable {
 
     /// Structural and document container roles that divert to `.noField` when
     /// they have neither a positive editability signal nor a live caret range.
-    /// Deliberately excludes web/document/canvas containers (`AXWebArea`,
-    /// `AXRootWebArea`, `AXGroup`, `AXTable`, `AXRow`, `AXCell`, `AXBrowser`,
-    /// `AXLayoutArea`), `AXUnknown`, and `AXApplication` so browsers, Electron
-    /// composers, spreadsheets, and custom GPU surfaces fail open and paste.
+    /// Includes `AXWebArea` / `AXRootWebArea` so clicking an empty webpage or
+    /// Electron background launches the catcher (any editable `designMode`
+    /// document still resolves to `.editable` via `hasEditableSignal`).
+    /// Deliberately excludes `AXGroup`, `AXTable`, `AXRow`, `AXCell`,
+    /// `AXBrowser`, `AXLayoutArea`, `AXUnknown`, and `AXApplication` so
+    /// Electron/web composers, spreadsheets, and custom GPU surfaces fail open
+    /// and never trigger a false catcher.
     nonisolated static let nonEditableContainerRoles: Set<String> = caretlessContainerRoles.union([
         kAXOutlineRole as String,
         kAXListRole as String,
+        "AXWebArea",
+        "AXRootWebArea",
     ])
 
     /// AX-error mapping (unit-tested). `noValue` diverts for desktop shells
@@ -241,23 +246,18 @@ enum EditableFocus: Equatable, Sendable {
     /// Hard AX IPC timeout applied to every AXUIElement touched by focus checks.
     nonisolated static let axTimeoutSeconds: Float = 0.25
 
-    /// True when the element itself has an explicit `AXEditableAncestor`
-    /// (published by WebKit and Chromium on nodes inside `contenteditable`
-    /// editors). Unlike earlier versions, merely living under an `AXWebArea`
-    /// does NOT suppress `.noField` — clicking an empty webpage or a web
-    /// button must trigger the catcher.
     /// True when:
     /// 1. `element` has an explicit `AXEditableAncestor` or `AXHighestEditableAncestor`,
     /// 2. `element` reports `AXIsEditable == true`, or
-    /// 3. `element` is a child node (not the root `AXWebArea` itself and not static
-    ///    read-only text/image) nested inside an `AXWebArea` / `AXBrowser` ancestor
-    ///    (within 8 parent hops — covering WebKit/Electron composers like Muse that
-    ///    collapse a `contenteditable` composer into a leaf `AXButton` under `AXWebArea`).
+    /// 3. `element` is a leaf `AXButton` nested inside an `AXWebArea` / `AXBrowser`
+    ///    ancestor (within 24 parent hops — covering WebKit/Electron composers like
+    ///    Muse that collapse a `contenteditable` composer into a leaf `AXButton`).
     ///
-    /// Because the parent walk only runs when `element` itself is NOT `AXWebArea` /
-    /// `AXRootWebArea`, clicking an empty webpage or background in Spotify, Chrome,
-    /// or Electron (where the root `AXWebArea` itself is focused) still returns
-    /// `false` and diverts to the catcher.
+    /// Restricting the parent-walk fallback to `AXButton` ensures non-text web
+    /// controls (`AXCheckBox`, `AXRadioButton`, `AXSlider`, `AXPopUpButton`,
+    /// `AXTabGroup`, `AXScrollBar`, `AXList`, `AXOutline`, etc.) and empty
+    /// `AXWebArea` backgrounds still divert honestly to the catcher, while
+    /// `AXGroup` composers continue to fail open via `classify()`.
     nonisolated static func webContentHidesEditable(element: AXUIElement) -> Bool {
         AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
         for attr in [kAXEditableAncestorAttribute as String, "AXHighestEditableAncestor"] {
@@ -279,10 +279,7 @@ enum EditableFocus: Equatable, Sendable {
         {
             return true
         }
-        let selfRole = role(of: element)
-        if let selfRole,
-           selfRole == "AXWebArea" || selfRole == "AXRootWebArea" || readOnlyContentRoles.contains(selfRole)
-        {
+        guard role(of: element) == kAXButtonRole as String else {
             return false
         }
         var current = parent(of: element)
