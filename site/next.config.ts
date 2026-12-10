@@ -16,6 +16,16 @@ const nextConfig: NextConfig = {
           },
         ],
       },
+      {
+        source: "/og-video.mp4",
+        headers: [
+          { key: "Content-Type", value: "video/mp4" },
+          {
+            key: "Cache-Control",
+            value: "public, max-age=86400, stale-while-revalidate=604800",
+          },
+        ],
+      },
     ];
   },
 };

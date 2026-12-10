@@ -25,6 +25,16 @@ const FEATURES = [
     ),
   },
   {
+    title: "Cohere Transcribe 2 Nano",
+    description: "14-language model on Apple Neural Engine.",
+    icon: (
+      <svg {...ICON_PROPS}>
+        <rect x="4.5" y="4.5" width="7" height="7" rx="1.4" />
+        <path d="M6.5 2v2.5M9.5 2v2.5M6.5 11.5V14M9.5 11.5V14M2 6.5h2.5M2 9.5h2.5M11.5 6.5H14M11.5 9.5H14" />
+      </svg>
+    ),
+  },
+  {
     title: "Local AI cleanup",
     description: "Strips filler words on-device.",
     icon: (
@@ -61,17 +71,6 @@ const FEATURES = [
       <svg {...ICON_PROPS}>
         <path d="M3.5 3h7.5a1.5 1.5 0 0 1 1.5 1.5v8.5H5a1.5 1.5 0 0 0-1.5 1.5V3z" />
         <path d="M3.5 11.5h9" />
-      </svg>
-    ),
-  },
-  {
-    title: "Audio ducking",
-    description: "Lowers music while you speak.",
-    icon: (
-      <svg {...ICON_PROPS}>
-        <path d="M3 6.5h2.4l3.1-2.5v8l-3.1-2.5H3v-3z" />
-        <path d="M11 6.2a2.6 2.6 0 0 1 0 3.6" />
-        <path d="M12.8 4.6a4.8 4.8 0 0 1 0 6.8" />
       </svg>
     ),
   },
