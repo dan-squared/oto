@@ -2,7 +2,7 @@
 //  LocaleSnapshotCache.swift
 //  Oto
 //
-//  P3 (plan/p3-locale-cache.md): cached locale resolution for the press path.
+//  Cached locale resolution for the press path.
 //
 //  `AppleSpeechService.prepare()` awaited `supportedLocales` and
 //  `installedLocales` on every key press. Those sets change at human speed

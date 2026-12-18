@@ -209,7 +209,7 @@ final class MediaDuck: MediaDucking {
     /// fails), because the stop tone plays immediately after it: a parked
     /// restore left the output muted and swallowed the 0.43 s cue. A
     /// follow-on session re-ducks instead — a brief media resume, which is
-    /// the honest shape (see plan/stop-tone-audible-through-media-duck.md).
+    /// the honest shape.
 
     init(
         defaults: UserDefaults = .standard,

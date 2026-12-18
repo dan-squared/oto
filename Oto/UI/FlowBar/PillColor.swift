@@ -71,8 +71,7 @@ enum PillColor: String, CaseIterable, Identifiable, Sendable, Hashable {
     /// The waist colour — the deepest, most saturated pixel of the body.
     /// Hues are picked at comparable luminance (0.10–0.21 relative) so the
     /// white bars keep the same weight in every pill: crimson 5.2 : 1,
-    /// pink 4.0 : 1, ocean 4.0 : 1, violet 7.0 : 1 against white (sRGB,
-    /// computed from these literals — see plan/pill-color-palette.md).
+    /// pink 4.0 : 1, ocean 4.0 : 1, violet 7.0 : 1 against white (sRGB).
     nonisolated var base: NSColor {
         switch self {
         case .graphite: NSColor(srgbRed: 0.10, green: 0.10, blue: 0.11, alpha: 1)

@@ -2,7 +2,7 @@
 //  LocaleSnapshotCacheTests.swift
 //  OtoTests
 //
-//  P3 (plan/p3-locale-cache.md): pure press-path decision + flag seam.
+//  Pure press-path locale cache decision + flag seam.
 //  No system locale calls (candidates are synthetic), no hardware, no TCC.
 //  Instance tests use fresh `LocaleSnapshotCache()` per test — the `shared`
 //  singleton is never touched, so no test can poison another.

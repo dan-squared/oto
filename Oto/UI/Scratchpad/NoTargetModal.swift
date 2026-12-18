@@ -106,8 +106,7 @@ final class NoTargetModalController {
     nonisolated static let width: CGFloat = 464
     nonisolated static let height: CGFloat = 168
     nonisolated static let cornerRadius: CGFloat = 22
-    /// Morph length (plan/catcher-morph-parity.md): the reference's own
-    /// 420 ms, not a rounded 0.4 — the curve's tail (last 3 % of travel
+    /// Morph length: 420 ms — the curve's tail (last 3 % of travel
     /// between 51.6 % and 67.3 % of the time) is where the "settles like
     /// liquid" read comes from, and cutting it short turns the same curve
     /// into a snap. Duration-only knob, by design.

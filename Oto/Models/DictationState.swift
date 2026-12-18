@@ -9,7 +9,7 @@ import CoreGraphics
 import Foundation
 
 /// Which user gesture owns the session. Both modes share one coordinator
-/// and one finalization/insertion pipeline (Docs/OTO_REBUILD_PLAN/02).
+/// and one finalization/insertion pipeline.
 /// Plain value semantics: equality is `nonisolated` so the background
 /// coordinator actor can use it without a MainActor hop (Swift 6, default
 /// MainActor isolation).
@@ -112,12 +112,11 @@ enum DictationFailure: Equatable, Sendable {
     /// viewer): nowhere to paste. Kept transcript + catcher, never void.
     case noTextField
     /// Zero buffers reached the feeder all session (dead/zombie mic).
-    /// Fails loud instead of completing empty (bt-sco-flap.md).
+    /// Fails loud instead of completing empty.
     case noAudioCaptured
 }
 
-/// Coordinator-owned session state (Docs/START_HERE_PRODUCT.md canonical
-/// enum; `starting` is 02's `preparing`). Only the coordinator mutates it.
+/// Coordinator-owned session state. Only the coordinator mutates it.
 enum DictationState: Equatable, Sendable {
     // Explicit: `@Sendable` predicates (e.g. test wait-helpers) inherit no
     // isolation, so the synthesized conformance is unusable there (Swift 6).

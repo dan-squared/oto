@@ -55,7 +55,7 @@ struct VisualizerMathTests {
         var twice = VisualizerMath.smoothLevel(current: 0, target: 1, dt: 1.0 / 120)
         twice = VisualizerMath.smoothLevel(current: twice, target: 1, dt: 1.0 / 120)
         #expect(abs(once - twice) < 0.0001)
-        // Asymmetric by design (plan/pill-wave-sensitivity.md): a rising
+        // Asymmetric by design: a rising
         // target moves by (1 − attackKeeper) per 60 fps frame, a falling one
         // by (1 − releaseKeeper) — asserted against the constants so a
         // recalibration can't leave this test asserting yesterday's value.

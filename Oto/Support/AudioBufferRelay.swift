@@ -22,7 +22,7 @@ nonisolated final class AudioBufferRelay: Sendable {
     /// ~4096 frames each; 125 is roughly 10 seconds at the tuned 48 kHz.
     /// A ceiling in case the transcriber never becomes ready, so we never
     /// grow without bound. Halved with bufferSize 2048→4096 to preserve
-    /// exact time-equivalence (plan/buffer-size.md).
+    /// exact time-equivalence.
     static let maximumPending = 125
 
     /// Past this many dropped buffers the transcript is untrustworthy;

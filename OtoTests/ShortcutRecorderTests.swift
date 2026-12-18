@@ -38,7 +38,7 @@ struct ShortcutRecorderTests {
         // 241 (0xF1) is outside every kVK_ constant: a bare press is
         // plainKey-invalid (beep + hint), never a capture. The
         // invalid-path log line is the standing trap that names it on
-        // device (plan/241-key-identification.md).
+        // device.
         #expect(
             ShortcutRecorderRules.classify(keyCode: 241, modifiers: [], systemShortcuts: []) == .invalid(reason: .plainKey)
         )

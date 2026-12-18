@@ -12,9 +12,9 @@
 //
 //  Colour: the body ramp, the veil and the frost tint are one
 //  `PillPalette` (PillColor.swift) resolved from the user's pill colour —
-//  graphite (black glass) by default, six swatches in Settings → General
-//  (plan/pill-color-palette.md). Every colour shares the same stop count,
-//  locations and alphas; only hue moves.
+//  graphite (black glass) by default, six swatches in Settings → General.
+//  Every colour shares the same stop count, locations and alphas; only hue
+//  moves.
 //
 //  Hierarchy (AppKit only guarantees the glass CONTENT view sits inside the
 //  glass, so the artwork is reparented, never layered underneath it):
@@ -34,7 +34,7 @@
 //  Chrome rule (v3): no stroked layer touches the silhouette. Every edge is
 //  either a mask's antialiasing or a gradient stop — a hard 1 pt rim on a
 //  26 pt pill reads as a drawn outline, which is exactly what the previous
-//  rimStroke/rimGradient pair produced (plan/pill-liquid-chrome-v3.md).
+//  rimStroke/rimGradient pair produced.
 //
 //  Geometry: relaxed compact (80.85×26.4 recording). Elements shrink, count
 //  stays: 10 thin bars, 9 chase dots. No record dot — it was removed on
@@ -63,8 +63,8 @@ enum PillChrome {
 
     /// The veil stops this far inside the silhouette. A capsule that reaches
     /// the edge puts its own dark antialiasing exactly on the rim, where the
-    /// material is most translucent — the rim then reads dark instead of lit
-    /// (`plan/pill-liquid-chrome-v3.md` D3). 1 pt in, the body covers it.
+    /// material is most translucent — the rim then reads dark instead of lit.
+    /// 1 pt in, the body covers it.
     nonisolated static let scrimInset: CGFloat = 1.0
 
     /// Colour crossfade when the user picks another pill colour. Long enough
@@ -76,9 +76,9 @@ enum PillChrome {
     //
     // The ramp itself lives in `PillPalette` (PillColor.swift): hue is the
     // user's choice, density is the pill's. It used to be six hard-coded red
-    // stops here (plan/pill-red-glass.md); that recipe is now the crimson
-    // case of the same five-stop math, reproduced to within a couple of
-    // points, so nothing about the shipped red look was lost in the move.
+    // stops here; that recipe is now the crimson case of the same five-stop
+    // math, reproduced to within a couple of points, so nothing about the
+    // shipped red look was lost in the move.
     //
     // The structure is unchanged and still measured from the inspiration:
     // hue constant, only lightness moves — deepest at the horizontal middle,
@@ -214,11 +214,10 @@ final class PillContentView: NSView {
     private let glass = NSGlassEffectView()
     private let ink = NSView()
     private let bg = CAShapeLayer()
-    /// Glass stack (plan/pill-red-glass.md, v3 in
-    /// plan/pill-liquid-chrome-v3.md). `tintGradient` is the axial body ramp;
-    /// `sheen` is its only sublayer, so ONE capsule mask (`capsuleMask`)
-    /// clips both — a mask clips its layer's whole subtree, so no per-layer
-    /// mask bookkeeping and only one antialiased silhouette edge.
+    /// Glass stack: `tintGradient` is the axial body ramp; `sheen` is its only
+    /// sublayer, so ONE capsule mask (`capsuleMask`) clips both — a mask clips
+    /// its layer's whole subtree, so no per-layer mask bookkeeping and only
+    /// one antialiased silhouette edge.
     private let tintGradient = CAGradientLayer()
     private let sheen = CAGradientLayer()
     private let capsuleMask = CAShapeLayer()
@@ -317,11 +316,11 @@ final class PillContentView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        // NO rect clip on the pill (plan/pill-liquid-chrome-v3.md D2): the
-        // glass capsule touches the bounds at its left/right extremes, so a
-        // rectangular clip chops the material's own outer edge there. Overflow
-        // is caged instead by `inkMask` — the same capsule, one level down —
-        // which clips with the silhouette's shape instead of a box.
+        // NO rect clip on the pill: the glass capsule touches the bounds at
+        // its left/right extremes, so a rectangular clip chops the material's
+        // own outer edge there. Overflow is caged instead by `inkMask` — the
+        // same capsule, one level down — which clips with the silhouette's
+        // shape instead of a box.
         clipsToBounds = false
         layer?.masksToBounds = false
         layer?.backgroundColor = NSColor.clear.cgColor
@@ -1209,8 +1208,7 @@ final class PillContentView: NSView {
     }
     /// Chrome rule pin: no stroked layer touches the silhouette. Every edge
     /// must be a mask's antialiasing or a gradient stop — a 1 pt round stroke
-    /// on a 26 pt pill is exactly what read as a drawn black outline
-    /// (plan/pill-liquid-chrome-v3.md D1).
+    /// on a 26 pt pill reads as a drawn black outline.
     func chromeHasNoStrokedOutline() -> Bool {
         func isStrokedShape(_ layer: CALayer) -> Bool {
             guard let shape = layer as? CAShapeLayer else { return false }

@@ -299,21 +299,18 @@ actor AppleAudioCapture: AudioCaptureServing {
         // Capture the handler (not self): the tap closure runs on the
         // realtime thread and must not touch actor state.
         // format: nil — the tap uses the node's LIVE format. Passing our
-        // just-read format reintroduces the crash class that killed PID
-        // 19574: on a flapping device the read is stale by install time
-        // and installTap raises an uncatchable NSException on mismatch
-        // (plan/installtap-crash.md). Nil has zero behavioral delta when
+        // just-read format risks crashing on a flapping device where the read
+        // is stale by install time and installTap raises an uncatchable
+        // NSException on mismatch. Nil has zero behavioral delta when
         // stable (it IS the hardware format); the downstream converter
         // adapts arbitrary input by design.
-        // S5 (plan/s5-audiotap.md): throwing installAudioTap; the block
-        // receives a Sendable read-only struct, bridged to an owned buffer
-        // via the sanctioned init(copying:). One small copy per block; the
-        // relay owns it from here, and the realtime thread never touches
-        // it again.
+        // Throwing installAudioTap: the block receives a Sendable read-only
+        // struct, bridged to an owned buffer via init(copying:). One small
+        // copy per block; the relay owns it from here, and the realtime thread
+        // never touches it again.
         let handler = bufferHandler
-        // bufferSize 4096 (plan/buffer-size.md): power-of-2 inside the
-        // documented [100, 400] ms request range for the BT rate
-        // (256 ms @16 kHz; 85 ms @48 kHz).
+        // bufferSize 4096: power-of-2 inside the documented [100, 400] ms
+        // request range for the BT rate (256 ms @16 kHz; 85 ms @48 kHz).
         try input.installAudioTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] readOnly, _ in
             let owned = AVAudioPCMBuffer(copying: readOnly)
             handler?(owned)
@@ -345,8 +342,7 @@ actor AppleAudioCapture: AudioCaptureServing {
     ///
     /// Flurries (Bluetooth SCO bring-up renegotiates in bursts) coalesce:
     /// at most one rebuild per quiet window, scheduled after the link
-    /// settles — tearing down on every flutter is how gaps multiply
-    /// (plan/bt-sco-flap.md, device-proven 2026-09-21).
+    /// settles — tearing down on every flutter is how gaps multiply.
     private func handleConfigurationChange() {
         // Rebuilding can itself emit another change; never re-enter, and
         // ignore changes once stopped.

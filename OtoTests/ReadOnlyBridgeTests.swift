@@ -2,10 +2,9 @@
 //  ReadOnlyBridgeTests.swift
 //  OtoTests
 //
-//  plan/s5-audiotap.md: the tap delivers Sendable read-only structs;
-//  the relay chain eats owned AVAudioPCMBuffers. The sanctioned bridge
-//  (init(copying:) both directions) must preserve audio bit-exactly —
-//  proven here headless, no hardware, no tap.
+//  The tap delivers Sendable read-only structs; the relay chain eats owned
+//  AVAudioPCMBuffers. The sanctioned bridge (init(copying:) both directions)
+//  must preserve audio bit-exactly — proven here headless, no hardware, no tap.
 //
 
 import AVFoundation

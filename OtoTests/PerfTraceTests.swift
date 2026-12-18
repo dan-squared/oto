@@ -2,7 +2,7 @@
 //  PerfTraceTests.swift
 //  OtoTests
 //
-//  P1 (plan/p1-perf-signposts.md): pure contracts of the measurement layer.
+//  Pure contracts of the measurement layer.
 //  Signpost emission itself is NOT headless-testable (it needs Instruments /
 //  a recording session) — so these tests pin what is pinnable: the phase
 //  vocabulary (Instruments filter contract) and the ms() formatting contract.

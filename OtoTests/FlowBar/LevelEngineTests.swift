@@ -40,8 +40,7 @@ struct LevelEngineTests {
     @Test func levelMatchesTheDBMapping() {
         // One source of truth: the engine's output equals
         // VisualizerMath.level(rms:). A 0.05 amplitude sine has RMS
-        // 0.03536 (−29.0 dBFS); the window was re-centred on 2026-11-01
-        // (−52…−22 dB, plan/pill-wave-sensitivity.md), so it maps to
+        // 0.03536 (−29.0 dBFS); across the −52…−22 dB window it maps to
         // ≈ 0.766. Expected value derived from the constants, never a
         // copied number, so a recalibration can't leave this stale.
         let engine = LevelEngine()

@@ -10,8 +10,8 @@ import Speech
 
 /// Readiness of the Apple Speech path. Checked on every `prepare()`; the
 /// shortcut path inspects readiness only and fails with a recovery message —
-/// it NEVER downloads (START_HERE_PRODUCT.md). Download happens exclusively
-/// via `SpeechAssetPreparer` (explicit Settings action).
+/// it NEVER downloads. Download happens exclusively via `SpeechAssetPreparer`
+/// (explicit Settings action).
 enum SpeechReadiness: Error, Equatable, Sendable {
     case unsupportedLocale
     case assetsNotPrepared

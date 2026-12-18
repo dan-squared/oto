@@ -41,7 +41,7 @@ struct KeptRecovery: Equatable, Sendable {
 }
 
 /// Insertion outcome. Success is never claimed from merely sending a paste
-/// event — only the insertion boundary decides (START_HERE_PRODUCT.md).
+/// event — only the insertion boundary decides.
 enum InsertionResult: Equatable, Sendable {
     case inserted
     case recoverableFailure(reason: String)

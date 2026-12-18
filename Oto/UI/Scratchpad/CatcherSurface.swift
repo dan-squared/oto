@@ -2,9 +2,8 @@
 //  CatcherSurface.swift
 //  Oto
 //
-//  The catcher's card surface + its pill→card reveal (plan/
-//  catcher-morph-parity.md). Replaces the old "animate the window frame"
-//  morph, which had three visible defects: the hosting view entered as a
+//  The catcher's card surface + its pill→card reveal. Replaces the old
+//  "animate the window frame" morph, which had three visible defects: the hosting view entered as a
 //  square-cornered sliver (window geometry led, the mask lagged a tick),
 //  the whole surface faded in instead of being revealed, and the corner
 //  radius jumped 13 → 22 mid-flight.

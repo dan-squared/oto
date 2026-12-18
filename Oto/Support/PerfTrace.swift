@@ -2,13 +2,12 @@
 //  PerfTrace.swift
 //  Oto
 //
-//  P1 (plan/p1-perf-signposts.md). The ONLY measurement layer on the
-//  dictation hot path. Wraps os_signpost so call sites stay one-liners and
-//  Instruments does the aggregation natively.
+//  The ONLY measurement layer on the dictation hot path. Wraps os_signpost so
+//  call sites stay one-liners and Instruments does the aggregation natively.
 //
-//  Hard rule (plan, risks section): NOTHING in the ship path may branch on
-//  these values. Observation only — zero behavior change. Signpost macros
-//  compile to near-nothing unless a recording is active.
+//  Hard rule: NOTHING in the ship path may branch on these values. Observation
+//  only — zero behavior change. Signpost macros compile to near-nothing unless
+//  a recording is active.
 //
 
 import Foundation

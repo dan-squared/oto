@@ -67,9 +67,9 @@ actor DictationCoordinator {
     /// guard). Nil until the starting→recording transition; cleared on
     /// every begin so a stale instant can never green-light a new session.
     private var recordingBeganAt: ContinuousClock.Instant?
-    /// P1 (plan/p1-perf-signposts.md): the press instant + its live signpost
-    /// handle, so the press→ready span ends exactly at the .recording
-    /// transition. Observation only — no branch reads these.
+    /// Press instant + live signpost handle so the press→ready span ends
+    /// exactly at the .recording transition. Observation only — no branch
+    /// reads these.
     private var pressReceivedAt: ContinuousClock.Instant?
     private var pressToReadyID: OSSignpostID?
     /// P1: measured press→ready ms, kept for the end-of-session summary.
