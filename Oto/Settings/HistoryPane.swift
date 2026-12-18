@@ -25,6 +25,7 @@ struct HistoryPane: View {
     @State private var feedbackTask: Task<Void, Never>?
     @State private var historyPage = 1
     @State private var searchQuery = ""
+    @FocusState private var searchFocused: Bool
     @State private var infoEntryID: UUID?
     @State private var copyFlash = OtoCopyFlash()
 
@@ -145,9 +146,9 @@ struct HistoryPane: View {
         let pageCount = HistoryPage.pageCount(total: filtered.count)
         return VStack(spacing: 0) {
             self.searchBar
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
-                .padding(.bottom, 4)
+                .padding(.horizontal, 34)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
 
             if filtered.isEmpty {
                 OtoPaneCanvas {
@@ -247,7 +248,7 @@ struct HistoryPane: View {
                     .monospacedDigit()
             }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 34)
         .padding(.vertical, 10)
         .background(Color.clear)
     }
@@ -255,26 +256,45 @@ struct HistoryPane: View {
     private var searchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
-            TextField("Search transcripts or apps", text: $searchQuery)
-                .textFieldStyle(.plain)
-                .accessibilityLabel("Search transcripts or apps")
+            TextField(
+                "",
+                text: $searchQuery,
+                prompt: Text("Search transcripts or apps").foregroundStyle(.tertiary)
+            )
+            .labelsHidden()
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .focused($searchFocused)
+            .frame(maxWidth: .infinity)
+            .accessibilityLabel("Search transcripts or apps")
             if !searchQuery.isEmpty {
                 Button {
                     searchQuery = ""
+                    searchFocused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
                         .foregroundStyle(.tertiary)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
             }
         }
-        .font(.system(size: 13))
-        .padding(.horizontal, 10)
-        .frame(height: 22)
-        .background(.quaternary, in: Capsule())
-        .overlay(Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.7))
+        .padding(.horizontal, 12)
+        .frame(height: 32)
+        .background(Color.primary.opacity(0.06), in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(
+                searchFocused ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.10),
+                lineWidth: searchFocused ? 1.2 : 0.75
+            )
+        )
+        .contentShape(Capsule())
+        .onTapGesture {
+            searchFocused = true
+        }
     }
 
     private func row(for entry: HistoryEntry) -> some View {

@@ -15,10 +15,12 @@ protocol SpeechServing: Sendable {
     func finish() async throws -> String
     func cancel() async
     func setContextualStrings(_ terms: [String]) async
+    func setPartialHandler(_ handler: (@Sendable (SpeechPartialUpdate) -> Void)?) async
 }
 
 extension SpeechServing {
     func setContextualStrings(_ terms: [String]) async {}
+    func setPartialHandler(_ handler: (@Sendable (SpeechPartialUpdate) -> Void)?) async {}
 }
 
 /// Scriptable fake for Phase 1 coordinator tests. The preparation gate lets
@@ -39,6 +41,7 @@ actor FakeSpeechService: SpeechServing {
     private(set) var finishCalls = 0
     private(set) var cancelCalls = 0
     private(set) var contextualStringsHistory: [[String]] = []
+    private var partialHandler: (@Sendable (SpeechPartialUpdate) -> Void)?
 
     /// When false, `prepare()` suspends until `openPrepareGate()`.
     private var prepareGateOpen: Bool
@@ -94,6 +97,15 @@ actor FakeSpeechService: SpeechServing {
 
     func setContextualStrings(_ terms: [String]) async {
         contextualStringsHistory.append(terms)
+    }
+
+    func setPartialHandler(_ handler: (@Sendable (SpeechPartialUpdate) -> Void)?) async {
+        partialHandler = handler
+    }
+
+    /// Test hook: emits a scripted live streaming update into the attached handler.
+    func emitPartial(_ update: SpeechPartialUpdate) {
+        partialHandler?(update)
     }
 
     func closePrepareGate() {

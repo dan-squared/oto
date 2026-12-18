@@ -148,4 +148,108 @@ struct InsertionExperimentTests {
         #expect(SmartSpacing.apply(to: ". Done", characterBeforeCaret: "a") == ". Done")
         #expect(SmartSpacing.apply(to: " already spaced", characterBeforeCaret: "a") == " already spaced")
     }
+
+    @Test func cursorAwareMidSentenceInsertionAdaptsCasingSpacingAndTrailingPeriod() {
+        // Mid-sentence after space: lowercases leading word, keeps period at end of line.
+        #expect(
+            SmartSpacing.apply(
+                to: "Going home.",
+                context: CaretContext(prefix: "I was thinking about ", suffix: "")
+            ) == "going home."
+        )
+
+        // Mid-sentence directly after word (no space): adds leading space + lowercases.
+        #expect(
+            SmartSpacing.apply(
+                to: "Going home.",
+                context: CaretContext(prefix: "I was thinking about", suffix: "")
+            ) == " going home."
+        )
+
+        // Mid-sentence with text continuing after caret: lowercases and strips stray period.
+        #expect(
+            SmartSpacing.apply(
+                to: "We should ship.",
+                context: CaretContext(prefix: "I think ", suffix: " tomorrow")
+            ) == "we should ship"
+        )
+
+        // Mid-sentence squeezed right before next word: adds trailing space too.
+        #expect(
+            SmartSpacing.apply(
+                to: "We should ship.",
+                context: CaretContext(prefix: "I think ", suffix: "tomorrow")
+            ) == "we should ship "
+        )
+
+        // Mid-sentence before comma: strips stray period, adds no trailing space.
+        #expect(
+            SmartSpacing.apply(
+                to: "We should ship.",
+                context: CaretContext(prefix: "I think ", suffix: ", right?")
+            ) == "we should ship"
+        )
+
+        // Trailing spaces at end of line (no real text after caret): keeps trailing period.
+        #expect(
+            SmartSpacing.apply(
+                to: "Going home.",
+                context: CaretContext(prefix: "I was thinking about ", suffix: "   \nNext line")
+            ) == "going home."
+        )
+
+        // Question marks and ellipses are never stripped mid-sentence.
+        #expect(
+            SmartSpacing.apply(
+                to: "Should we ship?",
+                context: CaretContext(prefix: "I asked, ", suffix: " or wait")
+            ) == "should we ship?"
+        )
+
+        // Protects pronoun "I", acronyms, camelCase/PascalCase, and proper nouns.
+        #expect(
+            SmartSpacing.apply(
+                to: "I'm ready.",
+                context: CaretContext(prefix: "Well, ", suffix: "")
+            ) == "I'm ready."
+        )
+        #expect(
+            SmartSpacing.apply(
+                to: "SwiftUI works great.",
+                context: CaretContext(prefix: "We found ", suffix: "")
+            ) == "SwiftUI works great."
+        )
+        #expect(
+            SmartSpacing.apply(
+                to: "API keys are safe.",
+                context: CaretContext(prefix: "All ", suffix: "")
+            ) == "API keys are safe."
+        )
+        #expect(
+            SmartSpacing.apply(
+                to: "Monday morning.",
+                context: CaretContext(prefix: "See you ", suffix: "")
+            ) == "Monday morning."
+        )
+
+        // Sentence boundaries, bullets, and line starts preserve capitalization.
+        #expect(
+            SmartSpacing.apply(
+                to: "Next sentence.",
+                context: CaretContext(prefix: "Done. ", suffix: "")
+            ) == "Next sentence."
+        )
+        #expect(
+            SmartSpacing.apply(
+                to: "First item.",
+                context: CaretContext(prefix: "- ", suffix: "")
+            ) == "First item."
+        )
+        #expect(
+            SmartSpacing.apply(
+                to: "New line.",
+                context: CaretContext(prefix: "Hello world\n", suffix: "")
+            ) == "New line."
+        )
+    }
 }

@@ -54,13 +54,19 @@ struct TranscriptPipeline: Sendable {
 
     let dictionaryRules: [DictionaryRule]
     let snippets: [Snippet]
+    let defaultCleanupSettings: SpeechCleanupSettings
     private let compiledRules: [CompiledRule]
 
     /// Value init: `nonisolated` so the background coordinator can rebuild
     /// the pipeline on rule/snippet updates without a MainActor hop (Swift 6).
-    nonisolated init(dictionaryRules: [DictionaryRule] = [], snippets: [Snippet] = []) {
+    nonisolated init(
+        dictionaryRules: [DictionaryRule] = [],
+        snippets: [Snippet] = [],
+        cleanupSettings: SpeechCleanupSettings = .disabled
+    ) {
         self.dictionaryRules = dictionaryRules
         self.snippets = snippets
+        self.defaultCleanupSettings = cleanupSettings
         self.compiledRules = dictionaryRules.compactMap { rule in
             guard rule.isEnabled else { return nil }
             let spoken = DictionaryRule.normalizeSpoken(rule.spoken)
@@ -99,16 +105,34 @@ struct TranscriptPipeline: Sendable {
         return value.localizedLowercase
     }
 
-    /// Pure opt-in exact-utterance snippet expansion + trim + dictionary
-    /// (Swift 6: `nonisolated` for the background coordinator).
-    nonisolated func processDetailed(_ raw: String, for target: TargetApplication) -> ProcessedTranscript {
+    /// Checks whether `raw` matches an opt-in voice-triggered snippet (exact
+    /// match or after stripping leading vocal fillers).
+    nonisolated func matchVoiceSnippet(
+        _ raw: String,
+        for target: TargetApplication,
+        locale: Locale? = nil,
+        cleanupSettings: SpeechCleanupSettings? = nil
+    ) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return ProcessedTranscript(text: "", matchedSnippet: false)
+        guard !trimmed.isEmpty else { return nil }
+        let effectiveCleanup = cleanupSettings ?? defaultCleanupSettings
+
+        let snippetCandidates: [String]
+        let rawNormalized = Self.normalizeTriggerPhrase(trimmed)
+        if effectiveCleanup.removeFillers {
+            let fillerStripped = Self.normalizeTriggerPhrase(
+                SpeechCleanupEngine.stripLeadingFillers(trimmed, locale: locale)
+            )
+            if !fillerStripped.isEmpty, fillerStripped != rawNormalized {
+                snippetCandidates = [rawNormalized, fillerStripped]
+            } else {
+                snippetCandidates = rawNormalized.isEmpty ? [] : [rawNormalized]
+            }
+        } else {
+            snippetCandidates = rawNormalized.isEmpty ? [] : [rawNormalized]
         }
 
-        let normalizedUtterance = Self.normalizeTriggerPhrase(trimmed)
-        if !normalizedUtterance.isEmpty {
+        for candidate in snippetCandidates {
             let matchingSnippets = snippets.filter { snippet in
                 guard snippet.voiceTriggerEnabled else { return false }
                 if !snippet.bundleIDs.isEmpty {
@@ -116,7 +140,7 @@ struct TranscriptPipeline: Sendable {
                           DictionaryRule.scopeMatches(snippet.bundleIDs, target: targetID)
                     else { return false }
                 }
-                return Self.normalizeTriggerPhrase(snippet.name) == normalizedUtterance
+                return Self.normalizeTriggerPhrase(snippet.name) == candidate
             }
             if let matched = matchingSnippets.min(by: { lhs, rhs in
                 let lhsScoped = !lhs.bundleIDs.isEmpty
@@ -124,17 +148,86 @@ struct TranscriptPipeline: Sendable {
                 if lhsScoped != rhsScoped { return lhsScoped }
                 return lhs.id.uuidString < rhs.id.uuidString
             }) {
-                return ProcessedTranscript(text: matched.expansion, matchedSnippet: true)
+                return matched.expansion
             }
         }
+        return nil
+    }
 
-        let text = applyDictionary(to: trimmed, for: target)
+    /// Applies deterministic dictionary replacements to already-cleaned text
+    /// (used after neural `CleanupV3Engine` output).
+    nonisolated func applyDictionaryOnly(to text: String, for target: TargetApplication) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return applyDictionary(to: trimmed, for: target)
+    }
+
+    /// Pure opt-in exact-utterance snippet expansion + deterministic speech
+    /// cleanup + dictionary (Swift 6: `nonisolated` for the background coordinator).
+    nonisolated func processDetailed(
+        _ raw: String,
+        for target: TargetApplication,
+        locale: Locale? = nil,
+        cleanupSettings: SpeechCleanupSettings? = nil
+    ) -> ProcessedTranscript {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ProcessedTranscript(text: "", matchedSnippet: false)
+        }
+
+        let effectiveCleanup = cleanupSettings ?? defaultCleanupSettings
+        if let expansion = matchVoiceSnippet(
+            trimmed,
+            for: target,
+            locale: locale,
+            cleanupSettings: effectiveCleanup
+        ) {
+            return ProcessedTranscript(text: expansion, matchedSnippet: true)
+        }
+
+        let cleaned = effectiveCleanup.isAnyEnabled
+            ? SpeechCleanupEngine.clean(
+                trimmed,
+                locale: locale,
+                settings: effectiveCleanup,
+                isStreamingPartial: false
+            )
+            : trimmed
+        let text = applyDictionary(to: cleaned, for: target)
         return ProcessedTranscript(text: text, matchedSnippet: false)
     }
 
+    /// Lightweight streaming formatter: runs deterministic cleanup + dictionary
+    /// rules without snippet expansion (snippets only trigger on exact finals).
+    nonisolated func processStreaming(
+        _ raw: String,
+        for target: TargetApplication,
+        locale: Locale? = nil,
+        cleanupSettings: SpeechCleanupSettings? = nil,
+        isStreamingPartial: Bool
+    ) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let effectiveCleanup = cleanupSettings ?? defaultCleanupSettings
+        let cleaned = effectiveCleanup.isAnyEnabled
+            ? SpeechCleanupEngine.clean(
+                trimmed,
+                locale: locale,
+                settings: effectiveCleanup,
+                isStreamingPartial: isStreamingPartial
+            )
+            : trimmed
+        return applyDictionary(to: cleaned, for: target)
+    }
+
     /// Pure trim + snippet/dictionary convenience returning just the final text.
-    nonisolated func process(_ raw: String, for target: TargetApplication) -> String {
-        processDetailed(raw, for: target).text
+    nonisolated func process(
+        _ raw: String,
+        for target: TargetApplication,
+        locale: Locale? = nil,
+        cleanupSettings: SpeechCleanupSettings? = nil
+    ) -> String {
+        processDetailed(raw, for: target, locale: locale, cleanupSettings: cleanupSettings).text
     }
 
     private nonisolated func applyDictionary(to trimmed: String, for target: TargetApplication) -> String {

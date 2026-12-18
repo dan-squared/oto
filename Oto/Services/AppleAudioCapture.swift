@@ -65,10 +65,12 @@ actor AppleAudioCapture: AudioCaptureServing {
     private var handlingConfigChange = false
     private var lastRebuild: ContinuousClock.Instant?
     private var pendingRebuild: Task<Void, Never>?
-    /// Voice-presence signal (silent-skip workstream): peak absolute
-    /// sample seen since `start`. Guarded by `Synchronization.Mutex` so the
-    /// realtime tap thread never touches actor state.
-    private let sessionPeak = Mutex<(peak: Float, received: Bool)>((0, false))
+    /// Voice-presence signal (silent-skip workstream) + adaptive post-release
+    /// tail tracker. Guarded by `Synchronization.Mutex` so the realtime tap
+    /// thread never touches actor state or allocates.
+    private let sessionPeak = Mutex<(peak: Float, received: Bool, tail: ReleaseTailTracker)>(
+        (0, false, ReleaseTailTracker())
+    )
     private var rebuildFailureCount = 0
 
     init(
@@ -89,6 +91,20 @@ actor AppleAudioCapture: AudioCaptureServing {
 
     func stop() async {
         teardown()
+    }
+
+    func drainReleaseTail() async {
+        guard isRunning else { return }
+        sessionPeak.withLock { $0.tail.markReleased() }
+        let releaseStart = ContinuousClock.now
+        while isRunning && !Task.isCancelled {
+            let elapsedMs = PerfTrace.ms(releaseStart.duration(to: .now))
+            let decision = sessionPeak.withLock { $0.tail.decision(elapsedSinceReleaseMs: elapsedMs) }
+            if decision == .stopNow {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
     }
 
     func cancel() async {
@@ -208,14 +224,24 @@ actor AppleAudioCapture: AudioCaptureServing {
             peak = 1.0
         }
 
+        let sampleRate = buffer.format.sampleRate
+        let durationMs = sampleRate > 0
+            ? max(1, Int((Double(frames) / sampleRate * 1000.0).rounded()))
+            : 20
+
         sessionPeak.withLock { state in
             state.received = true
             if peak > state.peak { state.peak = peak }
+            state.tail.observeBuffer(peak: peak, durationMs: durationMs)
         }
     }
 
     nonisolated func resetSessionPeak() {
-        sessionPeak.withLock { $0 = (0, false) }
+        sessionPeak.withLock { state in
+            state.peak = 0
+            state.received = false
+            state.tail.reset()
+        }
     }
 
     // MARK: - Private

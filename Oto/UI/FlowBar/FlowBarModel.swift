@@ -25,6 +25,9 @@ final class FlowBarModel {
     /// Set by the controller from the Reduce Motion indicator each poll.
     /// Frozen: levels ignored (bars hold statically), animations off.
     var motionFrozen = false
+    /// Live streaming transcript while recording (nil when off, idle, or before
+    /// the first live word arrives). Display-only.
+    private(set) var liveTranscript: LiveTranscriptSnapshot?
 
     // Per-frame clock state: the display link touches these at 60/120 Hz,
     // so they are @ObservationIgnored — a notify per vsync would churn
@@ -45,6 +48,11 @@ final class FlowBarModel {
     func setMotionFrozen(_ frozen: Bool) {
         guard frozen != motionFrozen else { return }
         motionFrozen = frozen
+    }
+
+    func updateLiveTranscript(_ snapshot: LiveTranscriptSnapshot?) {
+        guard snapshot != liveTranscript else { return }
+        liveTranscript = snapshot
     }
 
     /// Analyzer target (buffer cadence, ~12 Hz). Frozen motion ignores input

@@ -71,6 +71,8 @@ struct GeneralPane: View {
     // Key owned by FeedbackSoundSettings; the literal is pinned equal to it
     // by FeedbackSoundsTests.
     @AppStorage("app.Oto.feedbackSounds") private var feedbackSounds = true
+    // Live preview in the expanded Liquid Glass Flow Bar.
+    @AppStorage(LiveStreamingSettings.enabledKey) private var livePreview = true
 
     var body: some View {
         OtoPaneForm {
@@ -149,6 +151,11 @@ struct GeneralPane: View {
                     PillColorPicker(selection: $pillColor)
                 }
                 .accessibilityIdentifier("PillColorRow")
+                self.toggle(
+                    "Live preview", isOn: $livePreview,
+                    note: "Show your words in the Flow Bar as you speak.",
+                    identifier: "LivePreviewToggle"
+                )
                 self.toggle(
                     "Play sounds while dictating", isOn: $feedbackSounds,
                     note: "A short tone when dictation starts, when your words land, and when something needs you.",

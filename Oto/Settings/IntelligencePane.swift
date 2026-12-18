@@ -158,9 +158,9 @@ struct IntelligencePane: View {
                 symbol: "sparkles",
                 title: self.unavailableCopy == nil ? "Apple Intelligence is off" : "Not available",
                 message: self.unavailableCopy
-                    ?? "Oto can tidy your words on this Mac — fillers, grammar, and a light rewrite. Nothing is uploaded.",
+                    ?? "Polish phrasing, adapt tone per app, or rewrite selected text on this Mac with Apple Intelligence. Nothing is uploaded.",
                 chips: [
-                    .init(symbol: "wand.and.stars", label: "Cleanup", color: .crimson),
+                    .init(symbol: "wand.and.stars", label: "Writing Polish", color: .crimson),
                     .init(symbol: "arrow.triangle.2.circlepath", label: "Transforms", color: .ocean),
                     .init(symbol: "cpu", label: "On-device", color: .violet),
                 ],
@@ -203,7 +203,7 @@ struct IntelligencePane: View {
                     .foregroundStyle(.secondary)
                 OtoPanelNote(cleanupFooting(historyEnabled: historyEnabled))
             } header: {
-                Text("Auto Cleanup")
+                Text("Writing Polish")
             }
             .disabled(!enabled || availability != .available)
 
@@ -595,9 +595,9 @@ struct IntelligencePane: View {
 
     private var cleanupDescription: String {
         switch level.wrappedValue {
-        case .none: "Exact words, mistakes included"
-        case .light: "Fixes fillers and grammar"
-        case .medium: "Tightens for clarity too"
+        case .none: "Off — keep speech cleanup output as-is"
+        case .light: "Light polish — refines grammar and flow"
+        case .medium: "Clear & concise — tightens phrasing for clarity"
         }
     }
 

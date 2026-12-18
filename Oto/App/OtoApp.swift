@@ -19,6 +19,7 @@ final class DockRestoreDelegate: NSObject, NSApplicationDelegate {
     static var onboarding: OnboardingWindowController?
     static var settings: OtoSettingsWindowController?
     static var dispatch: ShortcutDispatch?
+    static var airPodsStereo: AirPodsStereoService?
     private var wakeObserver: NSObjectProtocol?
 
     /// Quit during dictation must not leave the Mac muted. The launch
@@ -26,6 +27,7 @@ final class DockRestoreDelegate: NSObject, NSApplicationDelegate {
     /// relaunch — restore synchronously before the process goes.
     func applicationWillTerminate(_ notification: Notification) {
         MediaDuck.restoreIfCrashed()
+        Self.airPodsStereo?.shutdownSync()
         // If the user quits or macOS TCC triggers "Quit & Reopen" while
         // onboarding is open, windowWillClose is never called — persist seen
         // when the user already reached the permission step so relaunching
@@ -112,6 +114,9 @@ struct OtoApp: App {
     private let preparer = SpeechAssetPreparer()
     private let cohereModels = CohereModelManager()
     private let cohereSpeech: CohereSpeechService?
+    private let cleanupV3Models = CleanupV3ModelManager()
+    private let cleanupV3Engine: CleanupV3Engine
+    private let airPodsStereo = AirPodsStereoService()
     private let permissions = PermissionsManager()
     private let login: any LoginItemManaging = LiveLoginItemManager()
     // One instance shared by the coordinator pipeline and the menu Retry
@@ -179,6 +184,16 @@ struct OtoApp: App {
         // brand-new installs.
         let hadSparkleLaunchedBefore = UserDefaults.standard.bool(forKey: "SUHasLaunchedBefore")
         self.updater = AppUpdater()
+        let cleanupV3Engine = CleanupV3Engine(modelManager: cleanupV3Models)
+        self.cleanupV3Engine = cleanupV3Engine
+        let cleanupModelsRef = cleanupV3Models
+        Task {
+            await cleanupModelsRef.setWillDeleteHandler { cleanupV3Engine.unload() }
+            await cleanupModelsRef.setInstalledHandler { _ in cleanupV3Engine.prewarmIfInstalled() }
+            if SpeechCleanupSettings.current().neuralCleanupEnabled {
+                cleanupV3Engine.prewarmIfInstalled()
+            }
+        }
         let relay = AudioBufferRelay()
         let levelBox = LevelFeedBox()
         let audio: any AudioCaptureServing
@@ -195,7 +210,14 @@ struct OtoApp: App {
                 levelBox.offer(buffer)
             })
             let appleSpeech = AppleSpeechService(relay: relay)
-            let cohereSpeech = CohereSpeechService(relay: relay, modelManager: cohereModels)
+            let cohereSpeech = CohereSpeechService(
+                relay: relay,
+                modelManager: cohereModels,
+                neuralCleanupActiveProvider: {
+                    let settings = SpeechCleanupSettings.current()
+                    return settings.neuralCleanupEnabled && cleanupV3Engine.isInstalled
+                }
+            )
             let models = cohereModels
             Task {
                 await models.setWillDeleteHandler { await cohereSpeech.unloadModels(reason: "model deleted") }
@@ -213,7 +235,14 @@ struct OtoApp: App {
             levelBox.offer(buffer)
         })
         let appleSpeech = AppleSpeechService(relay: relay)
-        let cohereSpeech = CohereSpeechService(relay: relay, modelManager: cohereModels)
+        let cohereSpeech = CohereSpeechService(
+            relay: relay,
+            modelManager: cohereModels,
+            neuralCleanupActiveProvider: {
+                let settings = SpeechCleanupSettings.current()
+                return settings.neuralCleanupEnabled && cleanupV3Engine.isInstalled
+            }
+        )
         let models = cohereModels
         Task {
             await models.setWillDeleteHandler { await cohereSpeech.unloadModels(reason: "model deleted") }
@@ -261,6 +290,38 @@ struct OtoApp: App {
         // `ShortcutDispatch`, and preparing a player on that path would add
         // ~105 ms cold. Built here, before any trigger is live.
         let feedbackSounds = FeedbackSoundPlayer()
+        let airPodsStereoRef = self.airPodsStereo
+        DockRestoreDelegate.airPodsStereo = airPodsStereoRef
+        airPodsStereoRef.reconcile()
+
+        // Post-paste correction learner: observes manual fixes right after
+        // dictation and feeds newly learned rules back into DictionaryStore +
+        // DictationCoordinator (box avoids init-order cycle).
+        nonisolated final class CoordinatorRef: @unchecked Sendable {
+            weak var value: DictationCoordinator?
+        }
+        let coordinatorBox = CoordinatorRef()
+        let correctionWatcher = CorrectionWatcher(
+            existingRulesProvider: {
+                await MainActor.run { dictionaryStore.rules }
+            },
+            onLearn: { learned in
+                var addedAny = false
+                for item in learned {
+                    let result = await dictionaryStore.add(
+                        spoken: item.spoken,
+                        replacement: item.replacement
+                    )
+                    if case .success = result {
+                        addedAny = true
+                    }
+                }
+                if addedAny, let coord = coordinatorBox.value {
+                    let freshRules = await MainActor.run { dictionaryStore.rules }
+                    await coord.setDictionaryRules(freshRules)
+                }
+            }
+        )
         let coordinator = DictationCoordinator(
             audio: audio,
             speech: speech,
@@ -270,6 +331,24 @@ struct OtoApp: App {
             mediaDuck: MediaDuck(),
             polish: polishService,
             cleanupProvider: { bundleID in EffectiveCleanup.resolve(for: bundleID) },
+            speechCleanupProvider: { SpeechCleanupSettings.current() },
+            localeProvider: {
+                switch SpeechEngine.current() {
+                case .appleSpeech:
+                    return SpeechLocalePreference.effectiveLocale()
+                case .cohereNano:
+                    let pref = CohereLanguagePreference.current()
+                    return pref.cohereCode.map { Locale(identifier: $0) }
+                }
+            },
+            engineProvider: { SpeechEngine.current() },
+            cleanupV3: cleanupV3Engine,
+            screenVocabularyProvider: { target, known in
+                guard let pid = target.processIdentifier else { return [] }
+                return ScreenVocabulary.captureForTarget(pid: pid, excluding: known)
+            },
+            correctionWatcher: correctionWatcher,
+            airPodsStereo: airPodsStereoRef,
             feedback: { cue in
                 // Coordinator outcomes hop to the player once, per cue — never
                 // per event stream. `play` is synchronous and allocation-free.
@@ -281,6 +360,7 @@ struct OtoApp: App {
             // user ever hears.
             startTone: feedbackSounds.startCueLength
         )
+        coordinatorBox.value = coordinator
 #if DEBUG
         DemoDriver.driveAuto(coordinator: coordinator)
 #endif
@@ -350,6 +430,8 @@ struct OtoApp: App {
             preparer: preparer,
             permissions: permissions,
             cohereModels: cohereModels,
+            cleanupV3Models: cleanupV3Models,
+            airPodsStereo: airPodsStereoRef,
             onSpeechEngineChanged: { engine in
                 Task { @MainActor in
                     dispatch.refreshAvailability()

@@ -53,6 +53,8 @@ final class SettingsUIState {
     var selectedEngine: SpeechEngine = SpeechEngine.current()
     var cohereLanguage: CohereLanguagePreference = CohereLanguagePreference.current()
     var cohereModelState: CohereModelState = .notInstalled
+    // Neural Cleanup Tagger v3.1 lifecycle (~30 MB INT8 ModernBERT Core ML).
+    var cleanupV3ModelState: CleanupV3ModelState = .notInstalled
 
     typealias PrepareHandler = @Sendable (@escaping @Sendable (Double?) -> Void) async -> PrepareOutcome
     typealias NetworkConditionProvider = @Sendable () async -> NetworkPathCondition
@@ -60,12 +62,15 @@ final class SettingsUIState {
     private let preparer: SpeechAssetPreparer
     private let permissions: PermissionsManager
     private let cohereModels: CohereModelManager?
+    private let cleanupV3Models: CleanupV3ModelManager?
+    private let airPodsStereo: AirPodsStereoService?
     private let onSpeechEngineChanged: (@Sendable (SpeechEngine) -> Void)?
     private let prepareHandler: PrepareHandler
     private let networkConditionProvider: NetworkConditionProvider
     private let stallHintDelayNanoseconds: UInt64
     private var speechRefreshTask: Task<Void, Never>?
     private var cohereObserveTask: Task<Void, Never>?
+    private var cleanupV3ObserveTask: Task<Void, Never>?
     private var axObserveTask: Task<Void, Never>?
     private var axPollTask: Task<Void, Never>?
     private var speechRefreshGeneration = 0
@@ -82,6 +87,8 @@ final class SettingsUIState {
         preparer: SpeechAssetPreparer,
         permissions: PermissionsManager,
         cohereModels: CohereModelManager? = nil,
+        cleanupV3Models: CleanupV3ModelManager? = nil,
+        airPodsStereo: AirPodsStereoService? = nil,
         onSpeechEngineChanged: (@Sendable (SpeechEngine) -> Void)? = nil,
         prepareHandler: PrepareHandler? = nil,
         networkConditionProvider: NetworkConditionProvider? = nil,
@@ -90,6 +97,8 @@ final class SettingsUIState {
         self.preparer = preparer
         self.permissions = permissions
         self.cohereModels = cohereModels
+        self.cleanupV3Models = cleanupV3Models
+        self.airPodsStereo = airPodsStereo
         self.onSpeechEngineChanged = onSpeechEngineChanged
         self.prepareHandler = prepareHandler ?? { onProgress in
             await preparer.prepareDefaultWithOutcome(onProgress: onProgress)
@@ -104,6 +113,15 @@ final class SettingsUIState {
                 for await newState in stream {
                     guard !Task.isCancelled, let self else { break }
                     self.cohereModelState = newState
+                }
+            }
+        }
+        if let cleanupV3Models {
+            self.cleanupV3ObserveTask = Task { [weak self] in
+                let stream = await cleanupV3Models.stateUpdates()
+                for await newState in stream {
+                    guard !Task.isCancelled, let self else { break }
+                    self.cleanupV3ModelState = newState
                 }
             }
         }
@@ -139,6 +157,7 @@ final class SettingsUIState {
         refreshMicrophones()
         refreshSpeechInBackground()
         refreshCohereModelState()
+        refreshCleanupV3ModelState()
     }
 
     /// Lightweight activation refresh when returning from another app (e.g.
@@ -162,6 +181,7 @@ final class SettingsUIState {
                 refreshSpeechInBackground()
             }
             refreshCohereModelState()
+            refreshCleanupV3ModelState()
         }
     }
 
@@ -199,6 +219,31 @@ final class SettingsUIState {
     func deleteCohereModel() {
         guard let cohereModels else { return }
         Task { await cohereModels.deleteModel() }
+    }
+
+    func refreshCleanupV3ModelState() {
+        guard let cleanupV3Models else { return }
+        Task {
+            let state = await cleanupV3Models.refreshStateFromDisk()
+            if self.cleanupV3ModelState != state {
+                self.cleanupV3ModelState = state
+            }
+        }
+    }
+
+    func startCleanupV3Download() {
+        guard let cleanupV3Models else { return }
+        Task { await cleanupV3Models.startDownload() }
+    }
+
+    func cancelCleanupV3Download() {
+        guard let cleanupV3Models else { return }
+        Task { await cleanupV3Models.cancelDownload() }
+    }
+
+    func deleteCleanupV3Model() {
+        guard let cleanupV3Models else { return }
+        Task { await cleanupV3Models.deleteModel() }
     }
 
     func refreshSpeechInBackground() {
@@ -521,5 +566,9 @@ final class SettingsUIState {
 
     var currentInputName: String {
         inputDevices.first(where: { $0.uid == defaultInputUID })?.name ?? "System default"
+    }
+
+    func reconcileAirPodsStereo() {
+        airPodsStereo?.reconcile()
     }
 }

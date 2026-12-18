@@ -23,10 +23,14 @@ protocol AudioCaptureServing: Sendable {
     /// Distinguishes digital silence on a live mic from a dead/zombie mic that
     /// delivered 0 buffers so `noAudioCaptured` is never masked by silent-skip.
     func hasReceivedAudio() async -> Bool
+    /// Captures a short speech-aware trailing audio window after shortcut
+    /// release so the final syllable never clips. Never called on cancel.
+    func drainReleaseTail() async
 }
 
 extension AudioCaptureServing {
     func hasReceivedAudio() async -> Bool { true }
+    func drainReleaseTail() async {}
 }
 
 /// Scriptable fake for Phase 1 coordinator tests. No audio hardware used.

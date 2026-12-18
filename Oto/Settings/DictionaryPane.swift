@@ -22,6 +22,7 @@ struct DictionaryPane: View {
     @State private var addingRule = false
     @State private var showClearDictionaryConfirm = false
     @State private var infoRuleID: UUID?
+    @AppStorage(CorrectionLearnerSettings.defaultsKey) private var learnFromCorrections = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -51,6 +52,15 @@ struct DictionaryPane: View {
                     }
 
                     Section {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Toggle("Learn from corrections", isOn: $learnFromCorrections)
+                                .accessibilityIdentifier("LearnFromCorrectionsToggle")
+                                .frame(maxWidth: .infinity)
+                            Text("Automatically adds names and terms you manually fix right after dictating.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         HStack(spacing: 12) {
                             Spacer(minLength: 0)
                             Button("Clear") { showClearDictionaryConfirm = true }

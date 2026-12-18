@@ -1,0 +1,505 @@
+//
+//  TechTermsCorrector.swift
+//  Oto
+//
+//  Deterministic, zero-model tech & acronym normalizer adapted from
+//  anomalyco/hex `src/dictation/tech_words.rs` (MIT License).
+//
+//  Two sub-millisecond passes over English transcripts:
+//  1. Joins spoken letter runs into standard acronyms/terms ("a p i" -> "API",
+//     "p r s" -> "PRs", "c i c d" -> "CI/CD", "Air P O D s" -> "AirPods").
+//     Never joins pure "a"/"I" runs; longest matching run wins ("a p r" -> "a PR").
+//  2. Recases unambiguous tech/brand spellings ("github" -> "GitHub",
+//     "swiftui" -> "SwiftUI", "npm" -> "npm", "macos" -> "macOS", "api" -> "API")
+//     while leaving ambiguous English words ("cd", "ram", "id", "os"), URLs,
+//     emails, file paths, and inline `code` untouched. User Dictionary always wins.
+//
+
+import Foundation
+
+nonisolated enum TechTermsCorrector: Sendable {
+    private struct Term: Sendable {
+        let written: String
+        let recase: Bool
+        let plural: Bool
+        let lettersKey: String
+
+        init(_ written: String, recase: Bool, plural: Bool) {
+            self.written = written
+            self.recase = recase
+            self.plural = plural
+            self.lettersKey = written.lowercased().filter(\.isLetter)
+        }
+    }
+
+    private static let builtInTerms: [Term] = [
+        // Acronyms & protocols
+        Term("AI", recase: false, plural: true),
+        Term("ANE", recase: true, plural: false),
+        Term("API", recase: true, plural: true),
+        Term("AWS", recase: true, plural: false),
+        Term("CD", recase: false, plural: true),
+        Term("CDN", recase: true, plural: true),
+        Term("CI", recase: false, plural: false),
+        Term("CI/CD", recase: true, plural: false),
+        Term("CLI", recase: true, plural: true),
+        Term("CPU", recase: true, plural: true),
+        Term("CSS", recase: true, plural: false),
+        Term("CSV", recase: true, plural: true),
+        Term("DNS", recase: true, plural: false),
+        Term("DOM", recase: false, plural: false),
+        Term("EOF", recase: true, plural: false),
+        Term("FPS", recase: true, plural: false),
+        Term("GCP", recase: true, plural: false),
+        Term("GPU", recase: true, plural: true),
+        Term("gRPC", recase: true, plural: false),
+        Term("GUI", recase: true, plural: true),
+        Term("HFP", recase: true, plural: false),
+        Term("HTML", recase: true, plural: false),
+        Term("HTTP", recase: true, plural: false),
+        Term("HTTPS", recase: true, plural: false),
+        Term("IDE", recase: true, plural: false),
+        Term("iOS", recase: true, plural: false),
+        Term("IP", recase: false, plural: true),
+        Term("iPadOS", recase: true, plural: false),
+        Term("JSON", recase: true, plural: false),
+        Term("JWT", recase: true, plural: true),
+        Term("LLM", recase: true, plural: true),
+        Term("macOS", recase: true, plural: false),
+        Term("MCP", recase: true, plural: true),
+        Term("ML", recase: false, plural: false),
+        Term("NDA", recase: true, plural: true),
+        Term("NPU", recase: true, plural: true),
+        Term("OAuth", recase: true, plural: false),
+        Term("OCR", recase: true, plural: false),
+        Term("OS", recase: false, plural: false),
+        Term("PDF", recase: true, plural: true),
+        Term("PNG", recase: true, plural: true),
+        Term("PR", recase: false, plural: true),
+        Term("QA", recase: false, plural: false),
+        Term("RAM", recase: false, plural: false),
+        Term("REST", recase: false, plural: false),
+        Term("RGB", recase: true, plural: false),
+        Term("SDK", recase: true, plural: true),
+        Term("SEO", recase: true, plural: false),
+        Term("SQL", recase: true, plural: false),
+        Term("SSH", recase: true, plural: false),
+        Term("SSL", recase: true, plural: false),
+        Term("SSO", recase: true, plural: false),
+        Term("SVG", recase: true, plural: true),
+        Term("TCC", recase: true, plural: false),
+        Term("TCP", recase: true, plural: false),
+        Term("TLS", recase: true, plural: false),
+        Term("UDP", recase: true, plural: false),
+        Term("UI", recase: false, plural: true),
+        Term("URI", recase: true, plural: true),
+        Term("URL", recase: true, plural: true),
+        Term("USB", recase: true, plural: false),
+        Term("UTF", recase: true, plural: false),
+        Term("UUID", recase: true, plural: true),
+        Term("UX", recase: true, plural: false),
+        Term("VM", recase: false, plural: true),
+        Term("VPN", recase: true, plural: true),
+        Term("WASM", recase: true, plural: false),
+        Term("XML", recase: true, plural: false),
+        Term("YAML", recase: true, plural: false),
+
+        // Unambiguous brands, tools, and frameworks
+        Term("AirPods", recase: true, plural: false),
+        Term("Anthropic", recase: true, plural: false),
+        Term("AppKit", recase: true, plural: false),
+        Term("AVFoundation", recase: true, plural: false),
+        Term("Cloudflare", recase: true, plural: false),
+        Term("CoreAudio", recase: true, plural: false),
+        Term("CoreML", recase: true, plural: false),
+        Term("Docker", recase: false, plural: false),
+        Term("FastAPI", recase: true, plural: false),
+        Term("Figma", recase: true, plural: false),
+        Term("GitHub", recase: true, plural: false),
+        Term("GitLab", recase: true, plural: false),
+        Term("GraphQL", recase: true, plural: false),
+        Term("Homebrew", recase: true, plural: false),
+        Term("iCloud", recase: true, plural: false),
+        Term("iMessage", recase: true, plural: false),
+        Term("iPad", recase: true, plural: true),
+        Term("iPhone", recase: true, plural: true),
+        Term("JavaScript", recase: true, plural: false),
+        Term("kubectl", recase: true, plural: false),
+        Term("Kubernetes", recase: true, plural: false),
+        Term("LinkedIn", recase: true, plural: false),
+        Term("MacBook", recase: true, plural: true),
+        Term("MongoDB", recase: true, plural: false),
+        Term("MySQL", recase: true, plural: false),
+        Term("Next.js", recase: true, plural: false),
+        Term("Node.js", recase: true, plural: false),
+        Term("npm", recase: true, plural: false),
+        Term("NumPy", recase: true, plural: false),
+        Term("OpenAI", recase: true, plural: false),
+        Term("pnpm", recase: true, plural: false),
+        Term("PostgreSQL", recase: true, plural: false),
+        Term("PyTorch", recase: true, plural: false),
+        Term("Redis", recase: true, plural: false),
+        Term("SQLite", recase: true, plural: false),
+        Term("Supabase", recase: true, plural: false),
+        Term("SwiftUI", recase: true, plural: false),
+        Term("Tailwind", recase: false, plural: false),
+        Term("TestFlight", recase: true, plural: false),
+        Term("TypeScript", recase: true, plural: false),
+        Term("Vercel", recase: true, plural: false),
+        Term("Vite", recase: false, plural: false),
+        Term("VSCode", recase: true, plural: false),
+        Term("WebAssembly", recase: true, plural: false),
+        Term("WebGPU", recase: true, plural: false),
+        Term("WebSocket", recase: true, plural: true),
+        Term("WhatsApp", recase: true, plural: false),
+        Term("Xcode", recase: true, plural: false),
+        Term("YouTube", recase: true, plural: false),
+    ]
+
+    private static let byLetters: [String: Term] = {
+        var map: [String: Term] = [:]
+        for term in builtInTerms {
+            map[term.lettersKey] = term
+        }
+        return map
+    }()
+
+    /// Multi-word spoken phrases with a unique standard spelling.
+    private static let multiWordPhrases: [(tokens: [String], written: String)] = [
+        (["air", "p", "o", "d", "s"], "AirPods"),
+        (["air", "p", "o", "d"], "AirPods"),
+        (["air", "pods"], "AirPods"),
+        (["air", "pod"], "AirPod"),
+        (["c", "i", "c", "d"], "CI/CD"),
+        (["ci", "cd"], "CI/CD"),
+        (["core", "m", "l"], "Core ML"),
+        (["core", "ml"], "Core ML"),
+        (["swift", "u", "i"], "SwiftUI"),
+        (["swift", "ui"], "SwiftUI"),
+        (["next", "j", "s"], "Next.js"),
+        (["node", "j", "s"], "Node.js"),
+        (["vs", "code"], "VS Code"),
+        (["v", "s", "code"], "VS Code"),
+        (["open", "a", "i"], "OpenAI"),
+        (["open", "ai"], "OpenAI"),
+        (["git", "hub"], "GitHub"),
+        (["git", "lab"], "GitLab"),
+        (["graph", "q", "l"], "GraphQL"),
+        (["type", "script"], "TypeScript"),
+        (["java", "script"], "JavaScript"),
+        (["mac", "o", "s"], "macOS"),
+        (["mac", "os"], "macOS"),
+        (["i", "o", "s"], "iOS"),
+        (["x", "code"], "Xcode"),
+        (["chat", "g", "p", "t"], "ChatGPT"),
+    ]
+
+    private static let protectedSpanRegex = try! NSRegularExpression(
+        pattern: "`[^`]+`|(?:https?://|www\\.)[^\\s<>()\"']+|[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}|(?:~|\\.{1,2})?/[\\p{L}\\p{N}._\\-+%@:,/]+",
+        options: [.caseInsensitive]
+    )
+
+    private struct Token {
+        let range: Range<String.Index>
+        let raw: String
+        let leadPunct: String
+        let core: String
+        let possessive: String
+        let trailPunct: String
+        let lowerCore: String
+        /// True when `raw` looks like a single spoken letter ("a", "P.", "i").
+        let singleLetter: Character?
+        let isProtected: Bool
+    }
+
+    static func apply(
+        to text: String,
+        userVocabulary: [String] = [],
+        locale: Locale? = nil
+    ) -> String {
+        guard !text.isEmpty else { return text }
+        let lang = locale?.language.languageCode?.identifier.lowercased() ?? "en"
+        guard lang == "en" else { return text }
+
+        // User-listed terms override built-in spellings when their letters match.
+        var userByLetters: [String: String] = [:]
+        for term in userVocabulary {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased().filter(\.isLetter)
+            if !key.isEmpty, userByLetters[key] == nil {
+                userByLetters[key] = trimmed
+            }
+        }
+
+        let protectedRanges = findProtectedRanges(in: text)
+        let tokens = tokenize(text, protectedRanges: protectedRanges)
+        guard !tokens.isEmpty else { return text }
+
+        var output = ""
+        output.reserveCapacity(text.count)
+        var cursor = text.startIndex
+        var i = 0
+
+        while i < tokens.count {
+            let token = tokens[i]
+            if token.isProtected {
+                i += 1
+                continue
+            }
+
+            // 1. Multi-word spoken phrase match ("air p o d" -> "AirPods", "ci cd" -> "CI/CD").
+            if let (span, replacement) = matchMultiWord(tokens: tokens, at: i, userByLetters: userByLetters) {
+                let first = tokens[i]
+                let last = tokens[i + span - 1]
+                output.append(contentsOf: text[cursor..<first.range.lowerBound])
+                output.append(first.leadPunct)
+                output.append(replacement)
+                output.append(last.possessive)
+                output.append(last.trailPunct)
+                cursor = last.range.upperBound
+                i += span
+                continue
+            }
+
+            // 2. Spoken letter runs ("a p i", "A. P. I.", "p r s" -> "API", "PRs").
+            if let (span, replacement) = matchSpokenLetters(tokens: tokens, at: i, userByLetters: userByLetters) {
+                let first = tokens[i]
+                let last = tokens[i + span - 1]
+                // Drop the abbreviation dot on dotted runs ("A. P. I. keys" -> "API keys")
+                // unless it terminates the sentence (end of text or next word starts capitalized).
+                let nextIndex = i + span
+                let dropAbbrevDot = first.trailPunct == "."
+                    && last.trailPunct == "."
+                    && nextIndex < tokens.count
+                    && tokens[nextIndex].core.first?.isLowercase == true
+                output.append(contentsOf: text[cursor..<first.range.lowerBound])
+                output.append(first.leadPunct)
+                output.append(replacement)
+                output.append(last.possessive)
+                if !dropAbbrevDot {
+                    output.append(last.trailPunct)
+                }
+                cursor = last.range.upperBound
+                i += span
+                continue
+            }
+
+            // 3. Single-token unambiguous recase ("github" -> "GitHub", "apis" -> "APIs").
+            if let replacement = matchSingleToken(token, userByLetters: userByLetters) {
+                if replacement != token.core {
+                    output.append(contentsOf: text[cursor..<token.range.lowerBound])
+                    output.append(token.leadPunct)
+                    output.append(replacement)
+                    output.append(token.possessive)
+                    output.append(token.trailPunct)
+                    cursor = token.range.upperBound
+                }
+            }
+
+            i += 1
+        }
+
+        if cursor == text.startIndex {
+            return text
+        }
+        output.append(contentsOf: text[cursor..<text.endIndex])
+        return output
+    }
+
+    // MARK: - Private matching
+
+    private static func matchMultiWord(
+        tokens: [Token],
+        at start: Int,
+        userByLetters: [String: String]
+    ) -> (span: Int, replacement: String)? {
+        for phrase in multiWordPhrases {
+            let count = phrase.tokens.count
+            guard start + count <= tokens.count else { continue }
+            var matched = true
+            for offset in 0..<count {
+                let tok = tokens[start + offset]
+                if tok.isProtected { matched = false; break }
+                if offset > 0 && !tok.leadPunct.isEmpty { matched = false; break }
+                if offset < count - 1 {
+                    let allowedInner = tok.trailPunct.isEmpty || tok.trailPunct == "."
+                    if !allowedInner || !tok.possessive.isEmpty { matched = false; break }
+                }
+                if tok.lowerCore != phrase.tokens[offset] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                let key = phrase.written.lowercased().filter(\.isLetter)
+                return (count, userByLetters[key] ?? phrase.written)
+            }
+        }
+        return nil
+    }
+
+    private static func matchSpokenLetters(
+        tokens: [Token],
+        at start: Int,
+        userByLetters: [String: String]
+    ) -> (span: Int, replacement: String)? {
+        guard tokens[start].singleLetter != nil else { return nil }
+        let maxRun = min(6, tokens.count - start)
+        guard maxRun >= 2 else { return nil }
+
+        // Try longest run first so "a p r" matches "PR" after skipping "a",
+        // while "a p i" matches "API" as a 3-letter run.
+        var best: (span: Int, replacement: String)?
+        for len in stride(from: maxRun, through: 2, by: -1) {
+            var letters = ""
+            var valid = true
+            var allAOrI = true
+            for offset in 0..<len {
+                let tok = tokens[start + offset]
+                if tok.isProtected { valid = false; break }
+                if offset > 0 && !tok.leadPunct.isEmpty { valid = false; break }
+                if offset < len - 1 {
+                    let allowedInner = tok.trailPunct.isEmpty || tok.trailPunct == "."
+                    if !allowedInner || !tok.possessive.isEmpty { valid = false; break }
+                }
+                guard let ch = tok.singleLetter else { valid = false; break }
+                if ch != "a" && ch != "i" { allAOrI = false }
+                letters.append(ch)
+            }
+            guard valid, !allAOrI else { continue }
+
+            // Direct acronym match (user dictionary wins over built-in list).
+            if let userWritten = userByLetters[letters] {
+                best = (len, userWritten)
+                break
+            }
+            if let term = byLetters[letters] {
+                best = (len, term.written)
+                break
+            }
+            // Spoken plural acronym ("p r s" -> "PRs", "a p i s" -> "APIs").
+            if letters.count >= 3, letters.hasSuffix("s") {
+                let singular = String(letters.dropLast())
+                if let term = byLetters[singular], term.plural {
+                    best = (len, term.written + "s")
+                    break
+                }
+            }
+        }
+        return best
+    }
+
+    private static func matchSingleToken(
+        _ token: Token,
+        userByLetters: [String: String]
+    ) -> String? {
+        let lower = token.lowerCore
+        guard lower.count >= 2 else { return nil }
+
+        // Compact dotted acronym like "a.p.i." or "u.r.l."
+        if token.core.contains(".") {
+            let parts = lower.split(separator: ".", omittingEmptySubsequences: true)
+            if parts.count >= 2, parts.allSatisfy({ $0.count == 1 && $0.first?.isLetter == true }) {
+                let joined = parts.joined()
+                if let userWritten = userByLetters[joined] { return userWritten }
+                if let term = byLetters[joined] { return term.written }
+            }
+        }
+
+        guard lower.allSatisfy(\.isLetter) else { return nil }
+        // Don't override a user-listed exact vocabulary spelling.
+        if let userWritten = userByLetters[lower] {
+            return userWritten
+        }
+        if let term = byLetters[lower], term.recase {
+            return term.written
+        }
+        if lower.hasSuffix("s") {
+            let singular = String(lower.dropLast())
+            if let term = byLetters[singular], term.recase, term.plural {
+                return term.written + "s"
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Tokenization & span protection
+
+    private static func findProtectedRanges(in text: String) -> [Range<String.Index>] {
+        let nsText = text as NSString
+        let full = NSRange(location: 0, length: nsText.length)
+        return protectedSpanRegex.matches(in: text, options: [], range: full).compactMap {
+            Range($0.range, in: text)
+        }
+    }
+
+    private static func tokenize(_ text: String, protectedRanges: [Range<String.Index>]) -> [Token] {
+        var result: [Token] = []
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            while idx < text.endIndex, text[idx].isWhitespace {
+                idx = text.index(after: idx)
+            }
+            guard idx < text.endIndex else { break }
+            let start = idx
+            while idx < text.endIndex, !text[idx].isWhitespace {
+                idx = text.index(after: idx)
+            }
+            let range = start..<idx
+            let raw = String(text[range])
+            let isProtected = protectedRanges.contains { $0.overlaps(range) }
+                || raw.contains("://")
+                || raw.contains("@")
+                || raw.contains("/")
+                || raw.hasPrefix("--")
+            let (lead, coreWithPoss, trail) = peelPunctuation(raw)
+            let (core, poss) = peelPossessive(coreWithPoss)
+            let lowerCore = core.lowercased()
+            let singleLetter: Character? = {
+                if lowerCore.count == 1, let ch = lowerCore.first, ch.isLetter, poss.isEmpty {
+                    return ch
+                }
+                return nil
+            }()
+            result.append(Token(
+                range: range,
+                raw: raw,
+                leadPunct: lead,
+                core: core,
+                possessive: poss,
+                trailPunct: trail,
+                lowerCore: lowerCore,
+                singleLetter: singleLetter,
+                isProtected: isProtected
+            ))
+        }
+        return result
+    }
+
+    private static func peelPunctuation(_ raw: String) -> (lead: String, core: String, trail: String) {
+        let leadChars = Set<Character>(["(", "[", "{", "\"", "'", "“", "‘"])
+        let trailChars = Set<Character>([",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "'", "”", "’"])
+        var start = raw.startIndex
+        var end = raw.endIndex
+        while start < end, leadChars.contains(raw[start]) {
+            start = raw.index(after: start)
+        }
+        while end > start {
+            let prev = raw.index(before: end)
+            if trailChars.contains(raw[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return (String(raw[..<start]), String(raw[start..<end]), String(raw[end...]))
+    }
+
+    private static func peelPossessive(_ core: String) -> (base: String, possessive: String) {
+        for suffix in ["'s", "’s"] where core.count > 2 && core.hasSuffix(suffix) {
+            return (String(core.dropLast(2)), suffix)
+        }
+        return (core, "")
+    }
+}

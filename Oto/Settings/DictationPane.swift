@@ -36,9 +36,13 @@ struct DictationPane: View {
     @State private var handsFreeKind: ShortcutTrigger.Kind
     @State private var fnUsage: SystemFnUsage = SystemFnUsage.read()
     @AppStorage(SmartSpacing.defaultsKey) private var smartSpacingEnabled = true
+    @AppStorage(SpeechCleanupSettings.smartCleanupKey) private var smartCleanupEnabled = true
+    @AppStorage(SpeechCleanupSettings.spokenFormattingKey) private var spokenFormatting = false
+    @AppStorage(AirPodsStereoSettings.defaultsKey) private var keepAirPodsInStereo = false
 
     @State private var trialText = ""
     @State private var confirmDeleteCohere = false
+    @State private var confirmDeleteCleanupV3 = false
 
     init(dispatch: ShortcutDispatch, uiState: SettingsUIState) {
         self.dispatch = dispatch
@@ -235,14 +239,48 @@ struct DictationPane: View {
                 .disabled(uiState.inputDevices.isEmpty)
                 .help("Choose the Mac's default input device")
                 MicStatusRow(uiState: uiState, title: "Status")
+                toggleRow(
+                    "Keep AirPods in stereo",
+                    isOn: $keepAirPodsInStereo,
+                    note: "Keeps supported AirPods in high-quality stereo while dictating instead of switching to call audio.",
+                    identifier: "AirPodsStereoToggle"
+                )
+                .onChange(of: keepAirPodsInStereo) { _, _ in
+                    uiState.reconcileAirPodsStereo()
+                }
                 OtoPanelNote("Sets the Mac's input — every app follows it.")
             } header: {
                 Text("Microphone")
             }
 
             Section {
-                Toggle("Smart spacing", isOn: $smartSpacingEnabled)
-                OtoPanelNote("Automatically adds a leading space when dictating after a word or punctuation mark.")
+                toggleRow(
+                    "Clean up speech",
+                    isOn: $smartCleanupEnabled,
+                    note: "Removes filler words, self-corrections, and repeated words, and fixes punctuation automatically.",
+                    identifier: "SmartCleanupToggle"
+                )
+                if smartCleanupEnabled {
+                    cleanupV3ModelRow
+                    OtoPanelNote(cleanupV3Footnote)
+                }
+            } header: {
+                Text("Speech Cleanup")
+            }
+
+            Section {
+                toggleRow(
+                    "Smart spacing",
+                    isOn: $smartSpacingEnabled,
+                    note: "Adds spaces and matches mid-sentence capitalization at your cursor.",
+                    identifier: "SmartSpacingToggle"
+                )
+                toggleRow(
+                    "Spoken line breaks",
+                    isOn: $spokenFormatting,
+                    note: "Say “new line” or “new paragraph” to insert line breaks.",
+                    identifier: "SpokenFormattingToggle"
+                )
             } header: {
                 Text("Formatting")
             }
@@ -496,6 +534,125 @@ struct DictationPane: View {
             return "Runs locally on the Apple Neural Engine (0% GPU). Automatically unloads after 15 minutes idle and works with Dictionary, Snippets, and Auto Cleanup."
         case .notInstalled:
             return "On-device 14-language model for Apple Neural Engine (~530 MB). Downloads never start automatically on shortcut press."
+        }
+    }
+
+    private func toggleRow(
+        _ title: String,
+        isOn: Binding<Bool>,
+        note: String,
+        identifier: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Toggle(title, isOn: isOn)
+                .accessibilityIdentifier(identifier)
+                .frame(maxWidth: .infinity)
+            Text(note)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var cleanupV3ModelRow: some View {
+        switch uiState.cleanupV3ModelState {
+        case .notInstalled:
+            LabeledContent("Model") {
+                OtoStatusAction(
+                    text: "Download (\(Self.formatBytes(CleanupV3ModelArtifact.expectedBytes)))",
+                    tone: .warn,
+                    help: "Download the 30 MB on-device cleanup model for best accuracy"
+                ) {
+                    uiState.startCleanupV3Download()
+                }
+            }
+
+        case .downloading(let done, let total):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Model")
+                    Spacer(minLength: 8)
+                    if done == 0 {
+                        Text("Connecting…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("\(Self.formatBytes(done)) of \(Self.formatBytes(total)) · \(Int((uiState.cleanupV3ModelState.progressFraction * 100).rounded()))%")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Button("Cancel") {
+                        uiState.cancelCleanupV3Download()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                if done == 0 {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView(value: uiState.cleanupV3ModelState.progressFraction)
+                        .progressViewStyle(.linear)
+                }
+            }
+
+        case .verifying:
+            LabeledContent("Model") {
+                OtoStatusAction(text: "Verifying…", tone: .idle, busy: true) {}
+            }
+
+        case .compiling:
+            LabeledContent("Model") {
+                OtoStatusAction(text: "Optimizing…", tone: .idle, busy: true) {}
+            }
+
+        case .installed(let diskBytes):
+            LabeledContent("Model") {
+                HStack(spacing: 8) {
+                    OtoStatus(text: "Ready · \(Self.formatBytes(diskBytes))", tone: .ok)
+                    OtoActionPill(
+                        "Remove",
+                        destructive: true,
+                        help: "Delete the downloaded speech cleanup model from disk"
+                    ) {
+                        confirmDeleteCleanupV3 = true
+                    }
+                }
+            }
+            .alert("Remove Speech Cleanup Model?", isPresented: $confirmDeleteCleanupV3) {
+                Button("Cancel", role: .cancel) {}
+                Button("Remove", role: .destructive) {
+                    uiState.deleteCleanupV3Model()
+                }
+            } message: {
+                Text("This removes the \(Self.formatBytes(diskBytes)) on-device cleanup model from your Mac. You can re-download it anytime.")
+            }
+
+        case .failed:
+            LabeledContent("Model") {
+                OtoStatusAction(
+                    text: "Retry download",
+                    tone: .warn,
+                    help: "Retry downloading the 30 MB on-device cleanup model"
+                ) {
+                    uiState.startCleanupV3Download()
+                }
+            }
+        }
+    }
+
+    private var cleanupV3Footnote: String {
+        switch uiState.cleanupV3ModelState {
+        case .failed(let reason):
+            return "Download failed: \(reason)"
+        case .installed:
+            return "Runs locally on this Mac in milliseconds. Works offline and adapts automatically to chat and writing apps."
+        case .downloading, .verifying, .compiling:
+            return "Installing the 30 MB on-device cleanup model. You can close Settings while it finishes."
+        case .notInstalled:
+            return "Download the 30 MB on-device model for best accuracy on fillers, self-corrections, punctuation, and numbers."
         }
     }
 

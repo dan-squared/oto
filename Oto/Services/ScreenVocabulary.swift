@@ -1,0 +1,313 @@
+//
+//  ScreenVocabulary.swift
+//  Oto
+//
+//  Active-window ephemeral vocabulary extraction via macOS Accessibility,
+//  adapted from anomalyco/hex `src/dictation/screen_vocabulary.rs` (MIT License).
+//
+//  Zero Screen Recording permission: reads only accessible text and document/
+//  window titles from the target app's AX tree (same Accessibility permission
+//  Oto already uses), skips Oto's own process and secure password fields, runs
+//  in the background while you speak (zero press-to-ready latency), and never
+//  persists or logs any extracted text.
+//
+
+import ApplicationServices
+import Foundation
+
+nonisolated enum ScreenVocabulary: Sendable {
+    static let maxTerms = 24
+    private static let minChars = 3
+    private static let maxChars = 32
+    private static let minAcronymChars = 2
+    private static let maxAcronymChars = 6
+    private static let maxAXNodes = 80
+    private static let maxAXTextBytes = 8_192
+    private static let axTimeoutSeconds: Float = 0.08
+    private static let captureBudgetSeconds: TimeInterval = 0.12
+
+    private static let uiStopwords: Set<String> = [
+        "recent", "sidebar", "settings", "search", "home", "file", "edit", "view",
+        "window", "help", "new", "open", "save", "close", "share", "more", "today",
+        "yesterday", "tomorrow", "cancel", "done", "delete", "remove", "copy", "paste",
+        "info", "debug", "error", "warn", "warning", "todo", "fixme", "note", "trace",
+        "inbox", "drafts", "sent", "trash", "archive", "notifications", "general",
+        "account", "profile", "preferences", "untitled", "loading", "back", "next",
+    ]
+
+    private static let commonShortEnglish: Set<String> = [
+        "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her",
+        "was", "one", "our", "out", "day", "get", "has", "him", "his", "how", "man",
+        "now", "old", "see", "two", "way", "who", "did", "its", "let", "put", "say",
+        "she", "too", "use", "that", "with", "have", "this", "will", "your", "from",
+        "they", "know", "want", "been", "good", "much", "some", "time", "very", "when",
+        "come", "here", "just", "like", "long", "make", "many", "more", "only", "over",
+        "such", "take", "than", "them", "well", "were", "what", "into", "year", "work",
+        "then", "also", "back", "even", "most", "give", "find", "here", "keep", "last",
+    ]
+
+    private static let unitSuffixes: Set<String> = [
+        "fps", "khz", "mhz", "ghz", "px", "kb", "mb", "gb", "tb", "ms", "hz", "db",
+        "kw", "cm", "mm", "km", "kg", "mg", "ml", "ns", "us", "ps", "s", "x", "p",
+        "m", "g", "h", "w", "v", "k", "b",
+    ]
+
+    private struct Candidate {
+        let term: String
+        var count: Int
+        let tier: Int
+        let firstIndex: Int
+    }
+
+    /// Pure extraction of up to `maxTerms` uncommon names, camelCase/PascalCase
+    /// identifiers, and acronyms from `text` and `documentNames`, excluding any
+    /// term already in `known` (case-insensitive).
+    static func extract(
+        from text: String,
+        documentNames: [String] = [],
+        excluding known: [String] = []
+    ) -> [String] {
+        let knownSet = Set(known.map { $0.lowercased() })
+        var slots: [String: Int] = [:]
+        var candidates: [Candidate] = []
+        var tokenIndex = 0
+
+        func ingest(_ source: String, boost: Int) {
+            var nextStartsSentence = true
+            var idx = source.startIndex
+            while idx < source.endIndex {
+                while idx < source.endIndex, source[idx].isWhitespace {
+                    if source[idx] == "\n" || source[idx] == "\r" {
+                        nextStartsSentence = true
+                    }
+                    idx = source.index(after: idx)
+                }
+                guard idx < source.endIndex else { break }
+                let start = idx
+                while idx < source.endIndex, !source[idx].isWhitespace {
+                    idx = source.index(after: idx)
+                }
+                let raw = String(source[start..<idx])
+                let (core, endsSentence) = peelToken(raw)
+                let startsSentence = nextStartsSentence
+                nextStartsSentence = endsSentence
+                tokenIndex += 1
+
+                guard !core.isEmpty,
+                      !raw.contains("://"),
+                      !raw.contains("@"),
+                      !raw.hasPrefix("--")
+                else { continue }
+
+                // Split file-like tokens ("DictationCoordinator.swift" -> "DictationCoordinator").
+                let subTokens = core.contains(".") && !core.hasPrefix(".")
+                    ? core.split(separator: ".").map(String.init)
+                    : [core]
+
+                for piece in subTokens {
+                    guard let tier = classify(piece, startsSentence: startsSentence) else { continue }
+                    let key = piece.lowercased()
+                    guard !knownSet.contains(key),
+                          !uiStopwords.contains(key),
+                          !(piece.count <= 4 && commonShortEnglish.contains(key))
+                    else { continue }
+
+                    if let existingIdx = slots[key] {
+                        candidates[existingIdx].count += boost
+                    } else {
+                        slots[key] = candidates.count
+                        candidates.append(Candidate(
+                            term: piece,
+                            count: boost,
+                            tier: tier,
+                            firstIndex: tokenIndex
+                        ))
+                    }
+                }
+            }
+        }
+
+        for doc in documentNames {
+            ingest(doc, boost: 2)
+        }
+        ingest(text, boost: 1)
+
+        candidates.sort { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
+            return lhs.firstIndex < rhs.firstIndex
+        }
+        return Array(candidates.prefix(maxTerms).map(\.term))
+    }
+
+    /// Reads accessible text and window/document title from `pid`'s focused
+    /// window within a strict 120 ms / 80-node budget. Never touches Screen
+    /// Recording, never reads Oto itself, and skips secure password fields.
+    static func captureForTarget(
+        pid: pid_t,
+        excluding known: [String] = []
+    ) -> [String] {
+        guard pid > 0,
+              pid != ProcessInfo.processInfo.processIdentifier,
+              AXIsProcessTrusted()
+        else { return [] }
+
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(captureBudgetSeconds * 1000)))
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, axTimeoutSeconds)
+
+        var windowRaw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            app, kAXFocusedWindowAttribute as CFString, &windowRaw
+        ) == .success,
+            let winRef = windowRaw,
+            CFGetTypeID(winRef) == AXUIElementGetTypeID()
+        else { return [] }
+
+        let window = unsafeDowncast(winRef, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(window, axTimeoutSeconds)
+
+        var documentNames: [String] = []
+        if let title = copyString(window, attr: kAXTitleAttribute as CFString), !title.isEmpty {
+            documentNames.append(title)
+        }
+        if let doc = copyString(window, attr: kAXDocumentAttribute as CFString), !doc.isEmpty {
+            if let url = URL(string: doc) {
+                documentNames.append(url.lastPathComponent)
+            } else {
+                documentNames.append((doc as NSString).lastPathComponent)
+            }
+        }
+
+        // BFS over accessible text nodes in the focused window (bounded nodes + bytes + deadline).
+        var collected = ""
+        collected.reserveCapacity(2048)
+        var queue: [AXUIElement] = [window]
+        var visited = 0
+
+        while !queue.isEmpty,
+              visited < maxAXNodes,
+              collected.utf8.count < maxAXTextBytes,
+              ContinuousClock.now < deadline
+        {
+            let node = queue.removeFirst()
+            visited += 1
+            AXUIElementSetMessagingTimeout(node, axTimeoutSeconds)
+
+            if copyString(node, attr: kAXSubroleAttribute as CFString) == (kAXSecureTextFieldSubrole as String) {
+                continue
+            }
+
+            for attr in [
+                kAXValueAttribute as CFString,
+                kAXTitleAttribute as CFString,
+                kAXDescriptionAttribute as CFString,
+            ] {
+                if let str = copyString(node, attr: attr), !str.isEmpty {
+                    if !collected.isEmpty { collected.append("\n") }
+                    collected.append(String(str.prefix(1024)))
+                    if collected.utf8.count >= maxAXTextBytes { break }
+                }
+            }
+
+            if visited < maxAXNodes,
+               let children = copyChildren(node),
+               !children.isEmpty
+            {
+                let remaining = maxAXNodes - visited
+                queue.append(contentsOf: children.prefix(min(remaining, 24)))
+            }
+        }
+
+        return extract(from: collected, documentNames: documentNames, excluding: known)
+    }
+
+    // MARK: - Classification helpers
+
+    private static func classify(_ token: String, startsSentence: Bool) -> Int? {
+        let count = token.count
+        guard count <= maxChars else { return nil }
+        guard token.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "'" || $0 == "’" || $0 == "-" }) else {
+            return nil
+        }
+        guard token.contains(where: \.isLetter) else { return nil }
+        if isUnitMeasurement(token) { return nil }
+
+        // Tier 0: camelCase / PascalCase identifier ("DictationCoordinator", "SwiftUI", "iPhone").
+        let hasInnerUpper = token.dropFirst().contains(where: \.isUppercase)
+        let hasLower = token.contains(where: \.isLowercase)
+        if hasInnerUpper && hasLower && count >= minChars {
+            return 0
+        }
+
+        // Tier 0: Alphanumeric technical token ("GPT4", "B2B", "M4Max", "H2").
+        if token.contains(where: \.isNumber) && token.contains(where: \.isLetter) && count >= 2 {
+            return 0
+        }
+
+        // Tier 0: All-caps acronym (2..6 letters, e.g., "AI", "UI", "API", "CoreML", "NVIDIA").
+        if token.allSatisfy({ $0.isLetter && $0.isUppercase }),
+           (minAcronymChars...maxAcronymChars).contains(count)
+        {
+            return 0
+        }
+
+        // Tier 1: Mid-sentence capitalized proper noun ("Krzysztof", "Supabase", "Vercel").
+        if !startsSentence,
+           count >= minChars,
+           token.first?.isUppercase == true,
+           hasLower
+        {
+            return 1
+        }
+
+        return nil
+    }
+
+    private static func isUnitMeasurement(_ token: String) -> Bool {
+        guard token.first?.isNumber == true else { return false }
+        let suffix = token.drop(while: { $0.isNumber || $0 == "." }).lowercased()
+        return !suffix.isEmpty && unitSuffixes.contains(suffix)
+    }
+
+    private static func peelToken(_ raw: String) -> (String, Bool) {
+        let lead = Set<Character>(["(", "[", "{", "\"", "'", "“", "‘", "`"])
+        let trail = Set<Character>([",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "'", "”", "’", "`"])
+        let enders = Set<Character>([".", "?", "!", ":"])
+        var start = raw.startIndex
+        var end = raw.endIndex
+        while start < end, lead.contains(raw[start]) {
+            start = raw.index(after: start)
+        }
+        var endsSentence = false
+        while end > start {
+            let prev = raw.index(before: end)
+            let ch = raw[prev]
+            if trail.contains(ch) {
+                if enders.contains(ch) { endsSentence = true }
+                end = prev
+            } else {
+                break
+            }
+        }
+        var core = String(raw[start..<end])
+        for poss in ["'s", "’s"] where core.count > 2 && core.hasSuffix(poss) {
+            core = String(core.dropLast(2))
+        }
+        return (core, endsSentence)
+    }
+
+    private static func copyString(_ element: AXUIElement, attr: CFString) -> String? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr, &raw) == .success else { return nil }
+        return raw as? String
+    }
+
+    private static func copyChildren(_ element: AXUIElement) -> [AXUIElement]? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &raw) == .success,
+              let list = raw as? [AXUIElement]
+        else { return nil }
+        return list
+    }
+}

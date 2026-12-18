@@ -83,11 +83,11 @@ enum SettingsPane: String, Hashable, CaseIterable, Identifiable {
         let terms: String
         switch self {
         case .general:
-            terms = "launch login dock flow bar position catcher media mute"
+            terms = "launch login dock flow bar position colour live preview captions streaming catcher media mute sounds"
         case .dictation:
-            terms = "speech engine cohere model download shortcut microphone permissions offline"
+            terms = "speech engine cohere model download shortcut microphone airpods stereo permissions offline speech cleanup filler punctuation reversals self-corrections formatting smart spacing spoken line breaks"
         case .dictionary:
-            terms = "spoken words replacements rules apps"
+            terms = "spoken words replacements rules apps learn corrections sound-alike"
         case .snippets:
             terms = "saved text expansion clipboard apps"
         case .history:
@@ -95,7 +95,7 @@ enum SettingsPane: String, Hashable, CaseIterable, Identifiable {
         case .privacy:
             terms = "microphone accessibility speech local data"
         case .intelligence:
-            terms = "apple intelligence writing cleanup transforms"
+            terms = "apple intelligence writing polish rewrite cleanup transforms per-app"
         case .about:
             terms = "about version build bundle identifier copyright"
         }

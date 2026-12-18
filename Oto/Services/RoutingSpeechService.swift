@@ -60,6 +60,11 @@ actor RoutingSpeechService: SpeechServing {
         await service(for: engine).cancel()
     }
 
+    func setPartialHandler(_ handler: (@Sendable (SpeechPartialUpdate) -> Void)?) async {
+        await apple.setPartialHandler(handler)
+        await cohere.setPartialHandler(handler)
+    }
+
     func setContextualStrings(_ terms: [String]) async {
         await apple.setContextualStrings(terms)
         await cohere.setContextualStrings(terms)

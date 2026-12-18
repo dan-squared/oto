@@ -34,7 +34,7 @@ struct OnboardingChapterCopy {
             .init(
                 tag: "What Oto does", symbol: "waveform",
                 title: "Speak. It lands.",
-                subtitle: "Your voice becomes text in whatever app you're in."
+                subtitle: "See a live preview as you speak — your words land cleanly in whatever app you're in."
             )
         case .catcher:
             .init(
@@ -44,9 +44,9 @@ struct OnboardingChapterCopy {
             )
         case .intelligence:
             .init(
-                tag: "Apple Intelligence", symbol: "sparkles",
+                tag: "Smart Cleanup", symbol: "sparkles",
                 title: "Cleaned up as you speak",
-                subtitle: "Filler words go. The meaning stays. All on this Mac."
+                subtitle: "Fillers and self-corrections vanish automatically — with optional Apple Intelligence polish, all on this Mac."
             )
         case .dictionary:
             .init(

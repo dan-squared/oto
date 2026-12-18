@@ -108,6 +108,29 @@ actor DictationCoordinator {
     private let polish: (any PolishServing)?
     private let behaviorProvider: (@Sendable () -> CleanupBehavior)?
     private let cleanupProvider: (@Sendable (String?) -> EffectiveCleanup)?
+    /// Fast deterministic speech cleanup settings (fillers, auto-punctuation,
+    /// reversals, repetitions). Nil in legacy tests -> pipeline's default
+    /// (`.disabled`); production reads live `SpeechCleanupSettings.current()`.
+    private let speechCleanupProvider: (@Sendable () -> SpeechCleanupSettings)?
+    /// Active dictation locale for locale-aware filler & punctuation rules.
+    private let localeProvider: (@Sendable () -> Locale?)?
+    /// Active speech engine (feeds `<asr:apple>` vs `<asr:qwen3>` into CleanupV3).
+    private let engineProvider: (@Sendable () -> SpeechEngine)?
+    /// State-of-the-art on-device ModernBERT Span-CRF + ITN token tagger
+    /// (`Hex CleanupTaggerV3.1`, ~15–30 ms on CPU, zero hallucinations).
+    /// Nil in legacy tests; falls back seamlessly to `SpeechCleanupEngine`.
+    private let cleanupV3: (any CleanupV3Cleaning)?
+    /// Background AX vocabulary extractor for the focused window (zero Screen
+    /// Recording permission, ephemeral per-session). Nil in legacy tests.
+    private let screenVocabularyProvider: (@Sendable (TargetApplication, [String]) -> [String])?
+    /// Post-paste manual correction observer that learns misheard names/terms
+    /// into Dictionary. Nil in legacy tests.
+    private let correctionWatcher: CorrectionWatcher?
+    /// Opt-in AirPods Stereo HFP lifecycle coordinator (defers release during
+    /// active recording). Nil in legacy tests.
+    private let airPodsStereo: AirPodsStereoService?
+    /// Ephemeral per-session background read of visible AX vocabulary.
+    private var sessionScreenVocabTask: Task<[String], Never>?
     /// Feedback sounds sink. Nil in tests and when unwired. Only outcomes come
     /// through here — the press cue belongs to the shortcut layer, which owns
     /// the key event. Every call site is optional, so a session without a sink
@@ -142,8 +165,17 @@ actor DictationCoordinator {
     /// empty completions where nothing was captured or inserted.
     private var lastInsertedSessionID: UUID?
 
+    /// Live cleaned streaming transcript while recording (display-only; never
+    /// persisted to HistoryStore or recovery). Cleared on every begin, finish,
+    /// cancel, or failure.
+    private(set) var liveTranscript: LiveTranscriptSnapshot?
+    private var liveTranscriptSequence: UInt64 = 0
+
     /// Multi-subscriber change notifications for event-driven UI (Flow Bar, Menu Bar).
     private var stateObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    /// Dedicated live-transcript stream so word-by-word updates never wake
+    /// state-only observers like `MenuBarStatus`.
+    private var liveTranscriptObservers: [UUID: AsyncStream<LiveTranscriptSnapshot?>.Continuation] = [:]
 
     init(
         audio: any AudioCaptureServing,
@@ -157,6 +189,13 @@ actor DictationCoordinator {
         polish: (any PolishServing)? = nil,
         behaviorProvider: (@Sendable () -> CleanupBehavior)? = nil,
         cleanupProvider: (@Sendable (String?) -> EffectiveCleanup)? = nil,
+        speechCleanupProvider: (@Sendable () -> SpeechCleanupSettings)? = nil,
+        localeProvider: (@Sendable () -> Locale?)? = nil,
+        engineProvider: (@Sendable () -> SpeechEngine)? = nil,
+        cleanupV3: (any CleanupV3Cleaning)? = nil,
+        screenVocabularyProvider: (@Sendable (TargetApplication, [String]) -> [String])? = nil,
+        correctionWatcher: CorrectionWatcher? = nil,
+        airPodsStereo: AirPodsStereoService? = nil,
         feedback: (@Sendable (DictationCue) -> Void)? = nil,
         startTone: Duration = .zero
     ) {
@@ -171,6 +210,13 @@ actor DictationCoordinator {
         self.polish = polish
         self.behaviorProvider = behaviorProvider
         self.cleanupProvider = cleanupProvider
+        self.speechCleanupProvider = speechCleanupProvider
+        self.localeProvider = localeProvider
+        self.engineProvider = engineProvider
+        self.cleanupV3 = cleanupV3
+        self.screenVocabularyProvider = screenVocabularyProvider
+        self.correctionWatcher = correctionWatcher
+        self.airPodsStereo = airPodsStereo
         self.feedback = feedback
         self.startTone = startTone
     }
@@ -180,19 +226,56 @@ actor DictationCoordinator {
     /// and enabled replacement terms are forwarded to speech recognition as
     /// contextual strings.
     func setDictionaryRules(_ rules: [DictionaryRule]) async {
-        pipeline = TranscriptPipeline(dictionaryRules: rules, snippets: pipeline.snippets)
+        pipeline = TranscriptPipeline(
+            dictionaryRules: rules,
+            snippets: pipeline.snippets,
+            cleanupSettings: pipeline.defaultCleanupSettings
+        )
         let terms = Self.contextualStrings(from: rules)
         await speech.setContextualStrings(terms)
     }
 
     /// Live snippet refresh from the snippets store (Snippets pane saves).
     func setSnippets(_ snippets: [Snippet]) async {
-        pipeline = TranscriptPipeline(dictionaryRules: pipeline.dictionaryRules, snippets: snippets)
+        pipeline = TranscriptPipeline(
+            dictionaryRules: pipeline.dictionaryRules,
+            snippets: snippets,
+            cleanupSettings: pipeline.defaultCleanupSettings
+        )
     }
 
     /// Most recent non-empty finalized transcript in memory (nil before the
     /// first non-empty dictation). Never persisted to disk.
     func lastTranscriptText() -> String? { lastTranscript }
+
+    /// Current live streaming transcript snapshot (nil outside `.recording` or
+    /// before the first live word arrives).
+    func currentLiveTranscript() -> LiveTranscriptSnapshot? { liveTranscript }
+
+    /// Dedicated change stream for live streaming transcript updates.
+    func liveTranscriptChanges() -> AsyncStream<LiveTranscriptSnapshot?> {
+        let id = UUID()
+        let initial = liveTranscript
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            liveTranscriptObservers[id] = continuation
+            continuation.yield(initial)
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeLiveTranscriptObserver(id) }
+            }
+        }
+    }
+
+    private func removeLiveTranscriptObserver(_ id: UUID) {
+        liveTranscriptObservers.removeValue(forKey: id)
+    }
+
+    private func setLiveTranscript(_ snapshot: LiveTranscriptSnapshot?) {
+        guard liveTranscript != snapshot else { return }
+        liveTranscript = snapshot
+        for continuation in liveTranscriptObservers.values {
+            continuation.yield(snapshot)
+        }
+    }
 
     /// Event-driven change stream yielding whenever `state`, `currentWork`,
     /// `recovery`, or `lastTranscript` changes. Supports multiple concurrent
@@ -299,6 +382,7 @@ actor DictationCoordinator {
             finishRequested = true
             log.info("finish requested during starting \(sessionID.uuidString.prefix(8), privacy: .public) — will finalize when ready")
         case .recording:
+            setLiveTranscript(nil)
             state = .finalizing(context)
             log.info("finalizing \(sessionID.uuidString.prefix(8), privacy: .public)")
             await finalizeSession(sessionID: sessionID, context: context)
@@ -326,6 +410,10 @@ actor DictationCoordinator {
         // while the awaits below settle.
         currentSessionID = nil
         currentWork = nil
+        setLiveTranscript(nil)
+        sessionScreenVocabTask?.cancel()
+        sessionScreenVocabTask = nil
+        airPodsStereo?.noteDictationFinished()
         state = .cancelled(context)
         log.info("cancelled \(sessionID.uuidString.prefix(8), privacy: .public)")
         let prior = teardownTask
@@ -460,10 +548,23 @@ actor DictationCoordinator {
         pressToReadyMs = nil
         recovery = nil
         currentWork = nil
+        setLiveTranscript(nil)
+        sessionScreenVocabTask?.cancel()
+        sessionScreenVocabTask = nil
+        if let watcher = correctionWatcher {
+            Task { await watcher.cancelActiveWatch() }
+        }
+        airPodsStereo?.noteDictationStarted()
         state = .starting(context)
         log.info("begin \(context.id.uuidString.prefix(8), privacy: .public) mode=\(String(describing: interaction), privacy: .public) target=\(context.target.bundleIdentifier ?? "?", privacy: .public)")
         prewarmForSession(for: target)
         prewarmAccessibility(for: target)
+        if let provider = screenVocabularyProvider {
+            let known = Self.contextualStrings(from: pipeline.dictionaryRules)
+            sessionScreenVocabTask = Task.detached(priority: .utility) {
+                provider(target, known)
+            }
+        }
 
         Task { await self.runPreparation(sessionID: context.id) }
         return context.id
@@ -505,6 +606,9 @@ actor DictationCoordinator {
             guard currentSessionID == sessionID else { return }
             closePressToReady()
             currentSessionID = nil
+            sessionScreenVocabTask?.cancel()
+            sessionScreenVocabTask = nil
+            airPodsStereo?.noteDictationFinished()
             state = .failed(context, .microphoneDenied)
             // No duck ever ran on this path, so the tone is audible now.
             announce(.failed)
@@ -519,6 +623,9 @@ actor DictationCoordinator {
             guard currentSessionID == sessionID else { return }
             closePressToReady()
             currentSessionID = nil
+            sessionScreenVocabTask?.cancel()
+            sessionScreenVocabTask = nil
+            airPodsStereo?.noteDictationFinished()
             state = .failed(context, .audioCapture(error.localizedDescription))
             announce(.failed)
             return
@@ -527,6 +634,16 @@ actor DictationCoordinator {
         guard currentSessionID == sessionID else {
             // Only tear down if no newer session has already claimed audio;
             // route through teardownTask so any subsequent begin() waits.
+            if currentSessionID == nil {
+                scheduleOrphanTeardown(audio: true, speech: false)
+            }
+            return
+        }
+
+        await speech.setPartialHandler { [weak self] update in
+            Task { await self?.handlePartialUpdate(update, sessionID: sessionID) }
+        }
+        guard currentSessionID == sessionID else {
             if currentSessionID == nil {
                 scheduleOrphanTeardown(audio: true, speech: false)
             }
@@ -544,10 +661,13 @@ actor DictationCoordinator {
             }
             closePressToReady()
             await audio.stop()
+            airPodsStereo?.noteDictationFinished()
             // Suspension crossed: cancel may have won mid-stop. Re-check
             // before failing, or cancel gets overwritten (cancel-wins).
             guard currentSessionID == sessionID else { return }
             currentSessionID = nil
+            sessionScreenVocabTask?.cancel()
+            sessionScreenVocabTask = nil
             // Distinct mic recovery (02 table): readiness errors map
             // precisely, everything else keeps the preparation bucket.
             if let readiness = error as? SpeechReadiness,
@@ -702,6 +822,14 @@ actor DictationCoordinator {
     /// Gated on enabled + a real job + availability — all synchronous
     /// property reads, never a download, never a prompt.
     private func prewarmForSession(for target: TargetApplication) {
+        if let cleanupV3,
+           let settings = speechCleanupProvider?(),
+           settings.neuralCleanupEnabled,
+           settings.isAnyEnabled,
+           cleanupV3.isInstalled
+        {
+            cleanupV3.prewarmIfInstalled()
+        }
         guard let polish else { return }
         let effective = resolveCleanup(for: target.bundleIdentifier)
         guard effective.enabled, let job = effective.job else { return }
@@ -721,7 +849,13 @@ actor DictationCoordinator {
     }
 
     private func finalizeSession(sessionID: UUID, context: SessionContext) async {
+        // Capture a brief speech-aware release tail before tearing down the
+        // audio tap so the final syllable/consonant never clips on key-up.
+        await audio.drainReleaseTail()
+        guard currentSessionID == sessionID else { return }
+
         await audio.stop()
+        airPodsStereo?.noteDictationFinished()
 
         guard currentSessionID == sessionID else { return }
 
@@ -794,7 +928,10 @@ actor DictationCoordinator {
         PerfTrace.end(.finalizeAwait, tFinal)
         let finalizeMs = PerfTrace.ms(finalizeBeganAt.duration(to: .now))
 
-        let processed = pipeline.processDetailed(raw, for: context.target)
+        let processed = await processFinalTranscript(raw, for: context.target)
+        guard currentSessionID == sessionID,
+              case .finalizing = state
+        else { return }
         let clean = processed.text
         guard !clean.isEmpty else {
             // Empty final: complete without insertion (02 timeline).
@@ -881,6 +1018,11 @@ actor DictationCoordinator {
         case .inserted:
             lastInsertedSessionID = sessionID
             state = .completed(context)
+            if let watcher = correctionWatcher {
+                let insertedText = final
+                let targetApp = context.target
+                Task { await watcher.startWatching(inserted: insertedText, target: targetApp) }
+            }
             log.info("completed, inserted \(final.count, privacy: .public) chars into \(context.target.bundleIdentifier ?? "?", privacy: .public)")
         case .recoverableFailure(let reason):
             // No false success: the transcript stays recoverable.
@@ -930,5 +1072,206 @@ actor DictationCoordinator {
             return (clean, false)
         }
         return (polished, true)
+    }
+
+    /// Final transcript processing:
+    /// 1. Exact voice-triggered snippets always win verbatim.
+    /// 2. When `CleanupTaggerV3.1` is installed & enabled for English, runs the
+    ///    ModernBERT Span-CRF + bilinear punctuation + ITN tagger (~15–30 ms on
+    ///    CPU) with Oto's enabled dictionary terms protected, then applies
+    ///    dictionary replacements.
+    /// 3. Otherwise (or on deadline/non-English/not installed), falls back
+    ///    seamlessly to deterministic `<0.5 ms` `SpeechCleanupEngine` + dictionary.
+    private func processFinalTranscript(
+        _ raw: String,
+        for target: TargetApplication
+    ) async -> ProcessedTranscript {
+        let locale = localeProvider?()
+        let settings = speechCleanupProvider?() ?? pipeline.defaultCleanupSettings
+        let screenTerms: [String]
+        if let vocabTask = sessionScreenVocabTask {
+            sessionScreenVocabTask = nil
+            screenTerms = await vocabTask.value
+        } else {
+            screenTerms = []
+        }
+
+        if let expansion = pipeline.matchVoiceSnippet(
+            raw,
+            for: target,
+            locale: locale,
+            cleanupSettings: settings
+        ) {
+            return ProcessedTranscript(text: expansion, matchedSnippet: true)
+        }
+
+        let userTerms = Self.contextualStrings(from: pipeline.dictionaryRules)
+        let combinedVocabulary = userTerms + screenTerms
+        let langCode = locale?.language.languageCode?.identifier.lowercased() ?? "en"
+
+        var text: String?
+        if let cleanupV3,
+           settings.neuralCleanupEnabled,
+           settings.isAnyEnabled,
+           langCode == "en",
+           cleanupV3.isInstalled
+        {
+            let engine = engineProvider?() ?? .appleSpeech
+            let casual = CleanupStylePolicy.isCasual(bundleIdentifier: target.bundleIdentifier)
+            if let neuralCleaned = await cleanupV3.clean(
+                raw,
+                engine: engine,
+                casual: casual,
+                protectedTerms: combinedVocabulary
+            ) {
+                var candidate = neuralCleaned
+                if settings.spokenFormatting {
+                    var fmtOnly = SpeechCleanupSettings.disabled
+                    fmtOnly.spokenFormatting = true
+                    candidate = SpeechCleanupEngine.clean(candidate, locale: locale, settings: fmtOnly)
+                }
+                text = candidate
+            }
+        }
+
+        if text == nil {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return ProcessedTranscript(text: "", matchedSnippet: false)
+            }
+            text = settings.isAnyEnabled
+                ? SpeechCleanupEngine.clean(
+                    trimmed,
+                    locale: locale,
+                    settings: settings,
+                    isStreamingPartial: false
+                )
+                : trimmed
+        }
+
+        var working = text ?? ""
+        if settings.removeFillers || settings.autoPunctuation || settings.neuralCleanupEnabled {
+            working = TechTermsCorrector.apply(
+                to: working,
+                userVocabulary: userTerms,
+                locale: locale
+            )
+            if !combinedVocabulary.isEmpty {
+                working = SoundAlikeVocabulary.apply(
+                    terms: combinedVocabulary,
+                    to: working,
+                    locale: locale
+                )
+            }
+        }
+
+        let final = pipeline.applyDictionaryOnly(to: working, for: target)
+        return ProcessedTranscript(text: final, matchedSnippet: false)
+    }
+
+    // MARK: - Live streaming partials
+
+    private func handlePartialUpdate(_ update: SpeechPartialUpdate, sessionID: UUID) {
+        guard currentSessionID == sessionID,
+              case .recording(let context) = state
+        else { return }
+
+        let rawCommitted = update.committedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawVolatile = update.volatileText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawCommitted.isEmpty || !rawVolatile.isEmpty else { return }
+
+        let locale = localeProvider?()
+        let cleanup = speechCleanupProvider?() ?? pipeline.defaultCleanupSettings
+        let (committed, volatile) = Self.formatLiveTranscript(
+            rawCommitted: rawCommitted,
+            rawVolatile: rawVolatile,
+            pipeline: pipeline,
+            target: context.target,
+            locale: locale,
+            cleanup: cleanup
+        )
+        guard !committed.isEmpty || !volatile.isEmpty else { return }
+
+        if let existing = liveTranscript,
+           existing.sessionID == sessionID,
+           existing.committedText == committed,
+           existing.volatileText == volatile
+        {
+            return
+        }
+        liveTranscriptSequence &+= 1
+        setLiveTranscript(LiveTranscriptSnapshot(
+            sessionID: sessionID,
+            committedText: committed,
+            volatileText: volatile,
+            sequence: liveTranscriptSequence
+        ))
+    }
+
+    /// Formats committed + volatile spans together so fillers and reversals
+    /// spanning the seam resolve cleanly in real time while preserving the
+    /// sharp committed prefix vs blurred volatile tail boundary.
+    nonisolated static func formatLiveTranscript(
+        rawCommitted: String,
+        rawVolatile: String,
+        pipeline: TranscriptPipeline,
+        target: TargetApplication,
+        locale: Locale?,
+        cleanup: SpeechCleanupSettings
+    ) -> (committed: String, volatile: String) {
+        let joinedRaw: String
+        if rawCommitted.isEmpty {
+            joinedRaw = rawVolatile
+        } else if rawVolatile.isEmpty {
+            joinedRaw = rawCommitted
+        } else {
+            joinedRaw = rawCommitted + " " + rawVolatile
+        }
+
+        let cleanedCombined = pipeline.processStreaming(
+            joinedRaw,
+            for: target,
+            locale: locale,
+            cleanupSettings: cleanup,
+            isStreamingPartial: true
+        )
+        guard !cleanedCombined.isEmpty else { return ("", "") }
+
+        if rawCommitted.isEmpty {
+            return ("", cleanedCombined)
+        }
+        if rawVolatile.isEmpty {
+            return (cleanedCombined, "")
+        }
+
+        let cleanedCommitted = pipeline.processStreaming(
+            rawCommitted,
+            for: target,
+            locale: locale,
+            cleanupSettings: cleanup,
+            isStreamingPartial: true
+        )
+        guard !cleanedCommitted.isEmpty else {
+            return ("", cleanedCombined)
+        }
+
+        // Fast path: combined text still begins with the cleaned committed prefix.
+        if cleanedCombined.hasPrefix(cleanedCommitted) {
+            let tail = String(cleanedCombined.dropFirst(cleanedCommitted.count))
+                .trimmingCharacters(in: .whitespaces)
+            return (cleanedCommitted, tail)
+        }
+
+        // Reversal or punctuation rewrite shifted the seam: split at the
+        // longest matching word prefix so only the newly rewritten tail blurs.
+        let committedWords = cleanedCommitted.split(whereSeparator: \.isWhitespace).map(String.init)
+        let combinedWords = cleanedCombined.split(whereSeparator: \.isWhitespace).map(String.init)
+        let shared = CohereStreamingStabilizer.longestAgreedPrefixCount(
+            previous: committedWords,
+            current: combinedWords
+        )
+        let sharp = combinedWords.prefix(shared).joined(separator: " ")
+        let blurred = combinedWords.dropFirst(shared).joined(separator: " ")
+        return (sharp, blurred)
     }
 }

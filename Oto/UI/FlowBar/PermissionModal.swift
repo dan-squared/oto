@@ -152,7 +152,9 @@ final class PermissionCardView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         revealMask.fillColor = NSColor.black.cgColor
-        layer?.mask = revealMask
+        // Only mask during the morph reveal so the glass capsule's outer edge
+        // is never clipped into a dark hairline at rest.
+        layer?.mask = nil
 
         // The pill's hierarchy, verbatim: a real glass capsule whose content
         // view carries the scrim, the ramp and every subview.
@@ -291,13 +293,21 @@ final class PermissionCardView: NSView {
             roundedRect: rect,
             cornerWidth: Self.cardRadius, cornerHeight: Self.cardRadius, transform: nil
         )
-        bg.path = path
+        let inset = PillChrome.scrimInset
+        let innerW = max(0, rect.width - inset * 2)
+        let innerH = max(0, rect.height - inset * 2)
+        let innerR = max(0, min(innerH / 2, Self.cardRadius - inset))
+        bg.path = CGPath(
+            roundedRect: CGRect(x: inset, y: inset, width: innerW, height: innerH),
+            cornerWidth: innerR, cornerHeight: innerR, transform: nil
+        )
         capsule.path = path
         capsule.frame = rect
         ramp.frame = rect
         revealMask.frame = bounds
         if !isMorphing {
             revealMask.path = path
+            layer?.mask = nil
         }
 
         let midY = h / 2
@@ -364,6 +374,7 @@ final class PermissionCardView: NSView {
             isMorphing = false
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            layer?.mask = nil
             revealMask.frame = bounds
             revealMask.path = finalPath
             title.alphaValue = 1
@@ -393,6 +404,7 @@ final class PermissionCardView: NSView {
         CATransaction.setDisableActions(true)
         revealMask.frame = bounds
         revealMask.path = finalPath
+        layer?.mask = revealMask
         title.alphaValue = 0
         button.alphaValue = 0
         CATransaction.commit()
@@ -418,6 +430,7 @@ final class PermissionCardView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             self.revealMask.path = MorphGeometry.path(self.bounds, radius: Self.cardRadius)
+            self.layer?.mask = nil
             self.title.alphaValue = 1
             self.button.alphaValue = 1
             CATransaction.commit()
@@ -508,7 +521,8 @@ final class PermissionModalController {
             contentWidth = card.contentSize.width
             panel = FlowBarPanel.makePanel(
                 contentView: card,
-                size: NSSize(width: contentWidth, height: Self.height)
+                size: NSSize(width: contentWidth, height: Self.height),
+                shadow: false
             )
         }
     }

@@ -133,9 +133,13 @@ struct InsertionEvents: Sendable {
     /// running bundle's embedded Chromium framework dynamically).
     var prefersDirectTyping: @Sendable (pid_t) -> Bool = { _ in false }
     /// Character immediately before the focused field's insertion point, for
-    /// Hex-style Smart Spacing. Default nil in scripted tests; `.live` reads
-    /// via `SmartSpacing.charBeforeCaret(pid:)` when `SmartSpacing.isEnabled()`.
+    /// Hex-style Smart Spacing. Default nil in scripted tests; `.live` uses
+    /// `caretContext` below to get both prefix and suffix in one AX lookup.
     var charBeforeCaret: @Sendable (pid_t) -> Character? = { _ in nil }
+    /// Surrounding caret context (`prefix` before caret + `suffix` after caret)
+    /// for Smart Spacing + cursor-aware mid-sentence insertion. Nil in legacy
+    /// scripted tests so `charBeforeCaret` mocks continue to work identically.
+    var caretContext: (@Sendable (pid_t) -> CaretContext?)? = nil
     var sleep: @Sendable (UInt64) async -> Void
 
     static var live: InsertionEvents {
@@ -164,6 +168,10 @@ struct InsertionEvents: Sendable {
             charBeforeCaret: { pid in
                 guard SmartSpacing.isEnabled() else { return nil }
                 return SmartSpacing.charBeforeCaret(pid: pid)
+            },
+            caretContext: { pid in
+                guard SmartSpacing.isEnabled() else { return nil }
+                return SmartSpacing.caretContext(pid: pid)
             },
             sleep: { try? await Task.sleep(nanoseconds: $0) }
         )
@@ -366,10 +374,17 @@ final class RealTextInsertion: TextInserting {
             return result
         case .ready(let pid):
             let caretOpaque = CaretOpaqueApps.isOpaque(target.bundleIdentifier)
-            let formatted = SmartSpacing.apply(
-                to: text,
-                characterBeforeCaret: caretOpaque ? nil : events.charBeforeCaret(pid)
-            )
+            let formatted: String
+            if caretOpaque {
+                formatted = text
+            } else if let contextProvider = events.caretContext {
+                formatted = SmartSpacing.apply(to: text, context: contextProvider(pid))
+            } else {
+                formatted = SmartSpacing.apply(
+                    to: text,
+                    characterBeforeCaret: events.charBeforeCaret(pid)
+                )
+            }
             if let direct = await postDirectIfPreferred(formatted, pid: pid, context: .insert) {
                 return direct
             }
@@ -1253,11 +1268,29 @@ enum DirectTextTyping: Sendable {
     }
 }
 
-/// Optional Smart Spacing (borrowed from Hex `with_smart_spacing` +
-/// `char_before_caret`): inspects the single character immediately before the
-/// focused element's insertion point via `AXSelectedTextRange` and
-/// `AXStringForRange`, prepending a single leading space when dictating right
-/// after a word, number, or sentence/closing punctuation mark.
+/// Lightweight text window immediately around the focused field's insertion
+/// point, read in a single AX lookup when `SmartSpacing.isEnabled()`.
+nonisolated struct CaretContext: Equatable, Sendable {
+    /// Up to 32 UTF-16 units immediately before the caret.
+    let prefix: String
+    /// Up to 8 UTF-16 units immediately after the caret.
+    let suffix: String
+
+    nonisolated init(prefix: String, suffix: String = "") {
+        self.prefix = prefix
+        self.suffix = suffix
+    }
+
+    nonisolated static func == (lhs: CaretContext, rhs: CaretContext) -> Bool {
+        lhs.prefix == rhs.prefix && lhs.suffix == rhs.suffix
+    }
+}
+
+/// Optional Smart Spacing & Cursor-Aware Mid-Sentence Insertion:
+/// inspects the text immediately around the focused element's insertion point
+/// via `AXSelectedTextRange` and `AXStringForRange`, prepending a leading space
+/// when needed, matching mid-sentence capitalization, and stripping stray
+/// trailing periods when text continues on the same line after the cursor.
 enum SmartSpacing: Sendable {
     nonisolated static let defaultsKey = "app.Oto.smartSpacing"
     nonisolated static let axTimeoutSeconds: Float = 0.20
@@ -1278,6 +1311,119 @@ enum SmartSpacing: Sendable {
         }
         return " " + text
     }
+
+    /// Full cursor-aware spacing + mid-sentence adaptation.
+    nonisolated static func apply(to text: String, context: CaretContext?) -> String {
+        guard !text.isEmpty, let context else { return text }
+
+        var adapted = text
+        let midSentence = isMidSentence(prefix: context.prefix)
+        if midSentence {
+            adapted = lowercaseLeadingWordIfAppropriate(adapted)
+        }
+
+        let sameLineSuffix = sameLineFollowingText(context.suffix)
+        let hasTextAfterCaret = sameLineSuffix.contains { !$0.isWhitespace }
+        if midSentence && hasTextAfterCaret {
+            adapted = stripSingleTrailingPeriod(adapted)
+        }
+
+        if let previous = context.prefix.last, needsLeadingSpace(previous: previous, text: adapted) {
+            adapted = " " + adapted
+        }
+
+        if hasTextAfterCaret,
+           let next = sameLineSuffix.first,
+           needsTrailingSpace(text: adapted, nextCharacter: next)
+        {
+            adapted += " "
+        }
+
+        return adapted
+    }
+
+    /// True when the current line before the caret ends in the middle of a
+    /// sentence/clause (after a word, number, comma, or semicolon — never at
+    /// line start or after terminal punctuation, colons, dashes, or openers).
+    nonisolated static func isMidSentence(prefix: String) -> Bool {
+        let currentLine: Substring
+        if let nl = prefix.lastIndex(where: { $0 == "\n" || $0 == "\r" }) {
+            currentLine = prefix[prefix.index(after: nl)...]
+        } else {
+            currentLine = prefix[...]
+        }
+        guard let lastNonSpace = currentLine.last(where: { !$0.isWhitespace }) else {
+            return false
+        }
+        if lastNonSpace.isLetter || lastNonSpace.isNumber {
+            return true
+        }
+        return lastNonSpace == "," || lastNonSpace == ";"
+    }
+
+    private nonisolated static func sameLineFollowingText(_ suffix: String) -> Substring {
+        if let nl = suffix.firstIndex(where: { $0 == "\n" || $0 == "\r" }) {
+            return suffix[..<nl]
+        }
+        return suffix[...]
+    }
+
+    private nonisolated static func lowercaseLeadingWordIfAppropriate(_ text: String) -> String {
+        guard let first = text.first, first.isUppercase else { return text }
+
+        var wordEnd = text.startIndex
+        while wordEnd < text.endIndex {
+            let ch = text[wordEnd]
+            if ch.isLetter || ch == "'" || ch == "’" || ch == "-" {
+                wordEnd = text.index(after: wordEnd)
+            } else {
+                break
+            }
+        }
+        let firstWord = String(text[..<wordEnd])
+        guard !firstWord.isEmpty else { return text }
+
+        // Preserve pronoun "I" and its contractions ("I'm", "I've", "I'll", "I'd").
+        if protectedPronounI.contains(firstWord) {
+            return text
+        }
+        // Preserve acronyms & camelCase / PascalCase tokens ("API", "SwiftUI", "GitHub").
+        if firstWord.dropFirst().contains(where: \.isUppercase) {
+            return text
+        }
+        // Preserve common proper nouns (days, months, languages, Apple/Oto terms).
+        if protectedProperNouns.contains(firstWord) {
+            return text
+        }
+
+        let loweredFirst = String(first).lowercased()
+        return loweredFirst + text.dropFirst()
+    }
+
+    private nonisolated static func stripSingleTrailingPeriod(_ text: String) -> String {
+        guard text.hasSuffix("."), !text.hasSuffix("..") else { return text }
+        let stripped = String(text.dropLast())
+        return stripped.isEmpty ? text : stripped
+    }
+
+    private nonisolated static func needsTrailingSpace(text: String, nextCharacter: Character) -> Bool {
+        guard let last = text.last, !last.isWhitespace else { return false }
+        return nextCharacter.isLetter || nextCharacter.isNumber
+    }
+
+    private nonisolated static let protectedPronounI: Set<String> = [
+        "I", "I'm", "I’m", "I've", "I’ve", "I'll", "I’ll", "I'd", "I’d",
+    ]
+
+    private nonisolated static let protectedProperNouns: Set<String> = [
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+        "English", "French", "Spanish", "German", "Italian", "Portuguese",
+        "Japanese", "Chinese", "Korean", "Arabic", "Russian", "Hindi",
+        "Apple", "Google", "Microsoft", "Amazon", "Meta", "OpenAI", "Anthropic",
+        "Mac", "Xcode", "Safari", "Slack", "Zoom", "Oto",
+    ]
 
     nonisolated static func needsLeadingSpace(previous: Character, text: String) -> Bool {
         guard let first = text.first else { return false }
@@ -1304,9 +1450,15 @@ enum SmartSpacing: Sendable {
 
     /// Reads the single character immediately before the insertion point of
     /// `pid`'s focused text element (ported from Hex `accessibility.rs:514-529`).
-    /// Returns `nil` for Oto's own process, secure password fields, non-zero
-    /// selections, caret at index 0, or apps that do not expose `AXStringForRange`.
     nonisolated static func charBeforeCaret(pid: pid_t) -> Character? {
+        caretContext(pid: pid)?.prefix.last
+    }
+
+    /// Reads up to 32 UTF-16 units before and 8 UTF-16 units after the caret
+    /// in a single focused-element AX lookup. Returns `nil` for Oto's own
+    /// process, secure password fields, non-zero selections, or apps that do
+    /// not expose `AXStringForRange`.
+    nonisolated static func caretContext(pid: pid_t) -> CaretContext? {
         guard pid > 0,
               pid != ProcessInfo.processInfo.processIdentifier,
               AXIsProcessTrusted()
@@ -1346,25 +1498,53 @@ enum SmartSpacing: Sendable {
 
         var selection = CFRange()
         guard AXValueGetValue(unsafeDowncast(rangeVal, to: AXValue.self), .cfRange, &selection),
-              selection.length == 0,
-              selection.location > 0
+              selection.length == 0
         else { return nil }
 
-        let maxUnits = min(2, selection.location)
-        for units in 1...maxUnits {
-            var queryRange = CFRange(location: selection.location - units, length: units)
-            guard let param = AXValueCreate(.cfRange, &queryRange) else { continue }
-            var strRaw: CFTypeRef?
-            let status = AXUIElementCopyParameterizedAttributeValue(
-                focused,
-                kAXStringForRangeParameterizedAttribute as CFString,
-                param,
-                &strRaw
-            )
-            if status == .success, let str = strRaw as? String, let last = str.last {
-                return last
+        var prefix = ""
+        if selection.location > 0 {
+            let candidates = [min(32, selection.location), min(8, selection.location), min(2, selection.location), 1]
+            var tried = Set<Int>()
+            for units in candidates where units > 0 && tried.insert(units).inserted {
+                if let str = axString(for: focused, location: selection.location - units, length: units),
+                   !str.isEmpty
+                {
+                    prefix = str
+                    break
+                }
             }
         }
-        return nil
+
+        var suffix = ""
+        for units in [8, 2, 1] {
+            if let str = axString(for: focused, location: selection.location, length: units) {
+                suffix = str
+                break
+            }
+        }
+
+        if prefix.isEmpty && suffix.isEmpty && selection.location > 0 {
+            return nil
+        }
+        return CaretContext(prefix: prefix, suffix: suffix)
+    }
+
+    private nonisolated static func axString(
+        for element: AXUIElement,
+        location: Int,
+        length: Int
+    ) -> String? {
+        guard location >= 0, length > 0 else { return nil }
+        var queryRange = CFRange(location: location, length: length)
+        guard let param = AXValueCreate(.cfRange, &queryRange) else { return nil }
+        var strRaw: CFTypeRef?
+        let status = AXUIElementCopyParameterizedAttributeValue(
+            element,
+            kAXStringForRangeParameterizedAttribute as CFString,
+            param,
+            &strRaw
+        )
+        guard status == .success, let str = strRaw as? String else { return nil }
+        return str
     }
 }

@@ -65,6 +65,7 @@ final class FlowBarController {
     private var panel: FlowBarPanel?
     private var isStarted = false
     private var coordinatorTask: Task<Void, Never>?
+    private var liveTranscriptTask: Task<Void, Never>?
     private var runnerTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var deadlineTask: Task<Void, Never>?
@@ -125,6 +126,7 @@ final class FlowBarController {
 
     isolated deinit {
         coordinatorTask?.cancel()
+        liveTranscriptTask?.cancel()
         runnerTask?.cancel()
         refreshTask?.cancel()
         deadlineTask?.cancel()
@@ -165,6 +167,15 @@ final class FlowBarController {
             }
         }
 
+        liveTranscriptTask = Task { [weak self] in
+            let stream = await coord.liveTranscriptChanges()
+            for await snapshot in stream {
+                guard !Task.isCancelled, let self else { break }
+                self.model.updateLiveTranscript(snapshot)
+                self.triggerRefresh()
+            }
+        }
+
         if let runner {
             runnerTask = Task { [weak self] in
                 let stream = await runner.workChanges()
@@ -201,14 +212,17 @@ final class FlowBarController {
     func stop() async {
         isStarted = false
         coordinatorTask?.cancel()
+        liveTranscriptTask?.cancel()
         runnerTask?.cancel()
         refreshTask?.cancel()
         deadlineTask?.cancel()
         hideTask?.cancel()
         if let coordinatorTask { _ = await coordinatorTask.value }
+        if let liveTranscriptTask { _ = await liveTranscriptTask.value }
         if let runnerTask { _ = await runnerTask.value }
         if let refreshTask { _ = await refreshTask.value }
         coordinatorTask = nil
+        liveTranscriptTask = nil
         runnerTask = nil
         refreshTask = nil
         deadlineTask = nil
@@ -293,12 +307,16 @@ final class FlowBarController {
     var isContentFull: Bool { (panel?.contentAlpha ?? 1) >= 1 }
     /// Test hook: active pill content width (0 if panel not yet created).
     var currentPillWidth: CGFloat { panel?.currentWidth ?? 0 }
+    /// Test hook: active pill content height (0 if panel not yet created).
+    var currentPillHeight: CGFloat { panel?.currentHeight ?? 0 }
 
     /// Snapshot refresh. Event-driven in production (`start()`), and callable
     /// directly from headless transition tests (`@testable`).
     func pollOnce() async {
         let state = await coordinator.state
         let recovery = await coordinator.recoveryText()
+        let liveSnapshot = await coordinator.currentLiveTranscript()
+        model.updateLiveTranscript(liveSnapshot)
         let baseProjection = FlowBarProjection.project(state, recoveryAvailable: recovery != nil)
         if baseProjection.state != .hidden {
             // Any live session supersedes a latched message or open Catcher
@@ -540,18 +558,42 @@ final class FlowBarController {
             panel?.hide()
             return
         }
+        let activeStreamingMetrics: StreamingCaptionMetrics?
+        if case .recording(let context) = state,
+           projection.workText == nil,
+           LiveStreamingSettings.isEnabled(),
+           let live = model.liveTranscript,
+           live.sessionID == context.id,
+           !live.isEmpty
+        {
+            let measured = StreamingCaptionLayout.measure(
+                committed: live.committedText,
+                volatile: live.volatileText
+            )
+            activeStreamingMetrics = measured.lineCount > 0 ? measured : nil
+        } else {
+            activeStreamingMetrics = nil
+        }
+
         let width: CGFloat
+        let height: CGFloat
         if let workText = projection.workText {
             // Work pill fits its text (measured, clamped) — the fixed
             // table never applies to work.
             width = VisualizerMath.workPillWidth(textWidth: VisualizerMath.measureWorkText(workText))
+            height = VisualizerMath.pillHeight
         } else if projection.state == .message, let messageText {
             // Dynamic width for message notices: `"Copied"` stays at
             // `dictationWidth` (80.85 pt) while full failure notices expand
             // cleanly up to 320 pt instead of truncating to ~8 characters.
             width = VisualizerMath.messagePillWidth(textWidth: VisualizerMath.measureWorkText(messageText))
+            height = VisualizerMath.pillHeight
+        } else if let streaming = activeStreamingMetrics {
+            width = streaming.pillWidth
+            height = streaming.pillHeight
         } else {
             width = VisualizerMath.panelWidth(for: projection.state)
+            height = VisualizerMath.pillHeight
         }
         // Work may render with no dictation state at all (transforms run
         // outside sessions — the pill is the session).
@@ -567,8 +609,21 @@ final class FlowBarController {
                 sessionID: projection.sessionID,
                 displayID: Self.targetScreen(of: state),
                 width: width,
+                height: height,
                 position: position
             )
+        }
+        if let streaming = activeStreamingMetrics {
+            // Stop the loudness bar display link while streaming text owns the pill.
+            panel.setLiveValues(nil)
+            panel.renderStreaming(
+                committed: streaming.visibleCommitted,
+                volatile: streaming.visibleVolatile,
+                didTruncateTop: streaming.didTruncateTop,
+                reduceMotion: model.motionFrozen,
+                animated: !model.motionFrozen
+            )
+            return
         }
         // One visual per refresh: live work wins over the state visual (same
         // single render path — never a state render followed by a work

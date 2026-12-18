@@ -132,9 +132,11 @@ nonisolated final class AudioFeedBox: Sendable {
 /// Yap-proven finish sequence; the download-during-dictation behavior is
 /// deliberately NOT adopted (locked Oto rule).
 actor AppleSpeechService: SpeechServing {
-    /// Volatile (display-only) partials. Unwired in Phase 2 — the Flow Bar
-    /// lands in Phase 6. Finals are the only path to insertion.
+    /// Display-only live partials. Finals remain the only path to insertion,
+    /// history, and recovery.
     var onPartial: (@Sendable (String) -> Void)?
+    private var partialUpdateHandler: (@Sendable (SpeechPartialUpdate) -> Void)?
+    private let streamingEnabledProvider: @Sendable () -> Bool
 
     private let relay: AudioBufferRelay
     private let permissions: PermissionsManager
@@ -150,14 +152,20 @@ actor AppleSpeechService: SpeechServing {
 
     init(
         relay: AudioBufferRelay,
-        permissions: PermissionsManager = PermissionsManager()
+        permissions: PermissionsManager = PermissionsManager(),
+        streamingEnabledProvider: @escaping @Sendable () -> Bool = { LiveStreamingSettings.isEnabled() }
     ) {
         self.relay = relay
         self.permissions = permissions
+        self.streamingEnabledProvider = streamingEnabledProvider
     }
 
     func setContextualStrings(_ terms: [String]) async {
         contextualTerms = terms
+    }
+
+    func setPartialHandler(_ handler: (@Sendable (SpeechPartialUpdate) -> Void)?) async {
+        partialUpdateHandler = handler
     }
 
     /// Resolve locale → verify assets → build session. Inspects readiness
@@ -215,9 +223,12 @@ actor AppleSpeechService: SpeechServing {
         PerfTrace.end(.localeResolve, tLocale)
 
         // 3. Readiness inspection — probe module for the status call.
-        // Omit volatile results and audioTimeRange unless a live partial
-        // listener is wired so the recognizer does no unnecessary work.
-        let reportingOptions: Set<SpeechTranscriber.ReportingOption> = onPartial != nil ? [.volatileResults] : []
+        // Enable volatile + fast results whenever live streaming is active so
+        // words appear immediately with crisp committed vs blurred upcoming spans.
+        let streamingActive = (partialUpdateHandler != nil && streamingEnabledProvider()) || onPartial != nil
+        let reportingOptions: Set<SpeechTranscriber.ReportingOption> = streamingActive
+            ? [.volatileResults, .fastResults]
+            : []
         let transcriber = SpeechTranscriber(
             locale: resolved,
             transcriptionOptions: [],
@@ -388,8 +399,16 @@ actor AppleSpeechService: SpeechServing {
                 if result.isFinal {
                     finalizedText += text
                     onPartial?(finalizedText)
+                    partialUpdateHandler?(SpeechPartialUpdate(
+                        committedText: finalizedText,
+                        volatileText: ""
+                    ))
                 } else {
                     onPartial?(finalizedText + text)
+                    partialUpdateHandler?(SpeechPartialUpdate(
+                        committedText: finalizedText,
+                        volatileText: text
+                    ))
                 }
             }
         } catch {

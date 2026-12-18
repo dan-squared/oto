@@ -70,6 +70,21 @@ enum VisualizerMath {
     /// Side inset of the bar row (pt) — the pill's breathing room.
     nonisolated static let dictationInset: CGFloat = 12.375
 
+    /// Fixed transparent canvas height (pt) for `FlowBarPanel` so compact
+    /// `pillHeight` (26.4 pt) and expanded ≤3-line streaming captions (up to
+    /// 88 pt) morph smoothly in-panel on the display link with zero OS window
+    /// resize stutter.
+    nonisolated static let streamingCanvasWidth: CGFloat = 448
+    nonisolated static let streamingCanvasHeight: CGFloat = 96
+
+    /// Smooth corner radius for the Liquid Glass silhouette: a true half-height
+    /// capsule (`h / 2`) for compact single-row pills, capping cleanly at
+    /// `StreamingCaptionLayout.maxCornerRadius` (22 pt) as the streaming pill
+    /// expands into a 2–3 line rounded stadium.
+    nonisolated static func pillCornerRadius(forHeight height: CGFloat) -> CGFloat {
+        min(height / 2, StreamingCaptionLayout.maxCornerRadius)
+    }
+
     /// Panel widths per pill case (pt). Width motion itself is owned by
     /// the AppKit frame animation; this table is the target.
     /// v6: preparing == recording — starting→recording resizes nothing,

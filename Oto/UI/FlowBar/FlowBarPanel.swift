@@ -49,6 +49,7 @@ final class FlowBarPanel {
     /// single-screen sign-off covers fallbacks only.
     private(set) var lastStep = 0
     private(set) var currentWidth: CGFloat = 0
+    private(set) var currentHeight: CGFloat = VisualizerMath.pillHeight
     /// Slot the panel frame currently sits in. Set in `setFrame` (the
     /// single funnel every geometry path routes through), cleared with
     /// the other pins on hide. Lets `show()` detect a Settings flip at
@@ -169,23 +170,28 @@ final class FlowBarPanel {
 
     // MARK: - Pill instance
 
-    /// Fixed transparent panel canvas width: comfortably wider than the largest
-    /// message/work pill (320 pt) so state transitions morph the centered
-    /// `NSGlassEffectView` capsule purely in-panel at display vsync with zero
-    /// WindowServer resize stutter or glass re-sampling flicker.
-    nonisolated static let canvasWidth: CGFloat = 340
+    /// Fixed transparent panel canvas dimensions: comfortably larger than both
+    /// compact dictation pills and the max 3-line expanded streaming pill
+    /// (432 × 88 pt) so all state transitions morph the centered Liquid Glass
+    /// capsule purely in-panel at display vsync with zero WindowServer resize
+    /// stutter or glass re-sampling flicker.
+    nonisolated static let canvasWidth: CGFloat = VisualizerMath.streamingCanvasWidth
+    nonisolated static let canvasHeight: CGFloat = VisualizerMath.streamingCanvasHeight
 
     init(width: CGFloat) {
         let windowWidth = Self.canvasWidth
-        content = PillContentView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: VisualizerMath.pillHeight))
+        let windowHeight = Self.canvasHeight
+        content = PillContentView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight))
         content.autoresizingMask = [.width, .height]
         panel = Self.makePanel(
             contentView: content,
-            size: NSSize(width: windowWidth, height: VisualizerMath.pillHeight),
+            size: NSSize(width: windowWidth, height: windowHeight),
             shadow: false
         )
         currentWidth = width
-        content.layout(width: width, animated: false)
+        currentHeight = VisualizerMath.pillHeight
+        content.anchorPosition = FlowBarPosition.current()
+        content.layout(width: width, height: currentHeight, animated: false)
         content.dragDelegate = self
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -233,42 +239,58 @@ final class FlowBarPanel {
     /// Show (or re-pin) for a session. Same session → resize in place.
     /// The slot comes from the setting per poll, so flipping it in
     /// Settings moves the live pill (Phase 8).
-    func show(sessionID: UUID?, displayID: CGDirectDisplayID?, width: CGFloat, position: FlowBarPosition) {
+    func show(
+        sessionID: UUID?,
+        displayID: CGDirectDisplayID?,
+        width: CGFloat,
+        height: CGFloat = VisualizerMath.pillHeight,
+        position: FlowBarPosition
+    ) {
         if sessionID == pinnedSessionID, pinnedScreen != nil {
             if position != currentSlot {
                 moveToSlot(position)
             }
-            resize(to: width, position: position)
+            resize(to: width, height: height, position: position)
             return
         }
         guard let (screen, step) = Self.resolveScreen(displayID: displayID) else { return }
         pinnedSessionID = sessionID
         pinnedScreen = screen
         lastStep = step
+        content.anchorPosition = position
         setFrame(for: width, on: screen, position: position, animated: false)
         currentWidth = width
-        content.layout(width: width, animated: false)
+        currentHeight = height
+        content.layout(width: width, height: height, animated: false)
         // orderFront, never makeKeyAndOrderFront: showing must not
         // activate Oto or steal the target's focus.
         panel.orderFront(nil)
     }
 
-    /// Animated width change inside the fixed-width panel canvas (no OS window
-    /// resize, so Liquid Glass never stutters or re-samples mid-morph).
-    func resize(to width: CGFloat, position: FlowBarPosition) {
-        guard width != currentWidth else { return }
+    /// Animated width/height change inside the fixed transparent panel canvas
+    /// (no OS window resize, so Liquid Glass never stutters or re-samples mid-morph).
+    func resize(
+        to width: CGFloat,
+        height: CGFloat = VisualizerMath.pillHeight,
+        position: FlowBarPosition
+    ) {
+        content.anchorPosition = position
+        guard width != currentWidth || height != currentHeight else { return }
         currentWidth = width
-        content.layout(width: width, animated: true)
+        currentHeight = height
+        content.layout(width: width, height: height, animated: true)
     }
 
-    /// Re-slot a live pill (setting flip while visible). Width unchanged.
+    /// Re-slot a live pill (setting flip while visible). Size unchanged.
     func moveToSlot(_ position: FlowBarPosition, animated: Bool = true) {
         guard let screen = pinnedScreen else { return }
+        content.anchorPosition = position
         setFrame(for: currentWidth, on: screen, position: position, animated: animated)
+        content.layout(width: currentWidth, height: currentHeight, animated: false)
     }
 
     /// Push one poll snapshot into the layers: group switch (faded on the
-    /// render server) → in-panel width morph → value sets with implicit
+    /// render server) → in-panel width/height morph → value sets with implicit
     /// actions disabled.
     func render(
         visual: PillVisual, level: Float, time: Double,
@@ -276,10 +298,29 @@ final class FlowBarPanel {
         liveValues: Bool = false
     ) {
         content.show(visual: visual, animated: animated)
-        content.layout(width: currentWidth, animated: animated)
+        content.layout(width: currentWidth, height: currentHeight, animated: animated)
         content.update(
             level: level, time: time, text: text, centerText: centerText,
             reduceMotion: reduceMotion, liveValues: liveValues
+        )
+    }
+
+    /// Push a real-time streaming caption snapshot into the expanded Liquid Glass
+    /// pill (sharp committed words + Gaussian-blurred volatile words + ring).
+    func renderStreaming(
+        committed: String,
+        volatile: String,
+        didTruncateTop: Bool,
+        reduceMotion: Bool,
+        animated: Bool
+    ) {
+        content.show(visual: .streaming, animated: animated)
+        content.layout(width: currentWidth, height: currentHeight, animated: animated)
+        content.updateStreaming(
+            committed: committed,
+            volatile: volatile,
+            didTruncateTop: didTruncateTop,
+            reduceMotion: reduceMotion
         )
     }
 
@@ -401,9 +442,11 @@ final class FlowBarPanel {
 
     private func setFrame(for width: CGFloat, on screen: NSScreen, position: FlowBarPosition, animated: Bool) {
         let windowWidth = Self.canvasWidth
+        let windowHeight = Self.canvasHeight
         let safeTop = FlowBarPosition.additionalSafeTopInset(for: screen)
         let frame = FlowBarPosition.frame(
             width: windowWidth,
+            height: windowHeight,
             on: screen.visibleFrame,
             position: position,
             safeTopInset: safeTop
@@ -427,8 +470,16 @@ final class FlowBarPanel {
 
     // MARK: - Drag and snap (Phase 8)
 
-    /// Current pill frame, screen space. Used to seed the snap highlight.
-    private var pillFrame: NSRect { panel.frame }
+    /// Current visible pill capsule frame, screen space. Used to seed the snap highlight.
+    private var pillFrame: NSRect {
+        let local = content.glassFrameInView
+        return NSRect(
+            x: panel.frame.origin.x + local.origin.x,
+            y: panel.frame.origin.y + local.origin.y,
+            width: local.width,
+            height: local.height
+        )
+    }
 
     private func dragScreen(forCenter point: NSPoint) -> NSScreen? {
         NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? pinnedScreen
@@ -540,9 +591,10 @@ extension FlowBarPanel: PillDragDelegate {
             NSRect(origin: screenOrigin, size: panel.frame.size),
             display: true
         )
+        let local = content.glassFrameInView
         let center = NSPoint(
-            x: screenOrigin.x + panel.frame.width / 2,
-            y: screenOrigin.y + VisualizerMath.pillHeight / 2
+            x: screenOrigin.x + local.midX,
+            y: screenOrigin.y + local.midY
         )
         guard let screen = dragScreen(forCenter: center) else { return }
         if dragTargetScreen !== screen {
@@ -574,13 +626,15 @@ extension FlowBarPanel: PillDragDelegate {
         }
         defer { onDragEnded?() }
         guard moved,
-              let screen = dragScreen(forCenter: NSPoint(x: panel.frame.midX, y: panel.frame.midY))
+              let screen = dragScreen(forCenter: NSPoint(x: pillFrame.midX, y: pillFrame.midY))
         else { return }
         pinnedScreen = screen
         let target = FlowBarPosition.nearest(
-            dropCenterY: panel.frame.midY, on: screen.visibleFrame
+            dropCenterY: pillFrame.midY, on: screen.visibleFrame
         )
+        content.anchorPosition = target
         setFrame(for: currentWidth, on: screen, position: target, animated: true)
+        content.layout(width: currentWidth, height: currentHeight, animated: false)
         // Land tick on ARRIVAL (v8b F1): the glide above runs snapDuration,
         // so this fires exactly as the pill settles — never at finger lift.
         // Same-slot drops still tick: the placement registered, felt.

@@ -149,6 +149,10 @@ enum PillVisual: Equatable {
     /// the work feed, never state-mapped (same as `.message`), never an
     /// end-state or error pixel (v6/v7 rules).
     case work
+    /// Real-time streaming Liquid Glass caption pill: sharp committed words
+    /// inline with softly blurred upcoming/volatile words and a spinning ring,
+    /// smoothly morphed from `.bars` and bounded to ≤3 lines.
+    case streaming
 
     /// Pill case → layer group. Nil renders nothing (hidden).
     /// v7: failures never reach the pill (concise menu status owns them).
@@ -253,14 +257,23 @@ final class PillContentView: NSView {
     /// server — zero per-frame MainActor work.
     private let shineLabel = ShineLabel(labelWithString: "")
     private let shineMask = CAGradientLayer()
+    private let streamingCaption = StreamingCaptionView()
     private var shineOn = false
     private var shineInstalledWidth: CGFloat = 0
     private var currentWidth: CGFloat = 0
+    private var currentHeight: CGFloat = VisualizerMath.pillHeight
     private var displayedWidth: CGFloat = 0
+    private var displayedHeight: CGFloat = VisualizerMath.pillHeight
     private var targetWidth: CGFloat = 0
+    private var targetHeight: CGFloat = VisualizerMath.pillHeight
     private var morphStartWidth: CGFloat = 0
+    private var morphStartHeight: CGFloat = VisualizerMath.pillHeight
     private var morphStartTime: CFTimeInterval = 0
     private var morphLink: CADisplayLink?
+    /// Screen slot anchor used inside the fixed-height panel canvas: `.top`
+    /// pins the glass capsule to the top edge of `bounds` so streaming expands
+    /// downward; `.bottom` pins to `y = 0` so streaming expands upward.
+    var anchorPosition: FlowBarPosition = .top
     nonisolated static let widthMorphDuration: CFTimeInterval = 0.20
     private var currentVisual: PillVisual?
     /// Render-server motion state (v5): the chase glide and the work shine
@@ -428,6 +441,9 @@ final class PillContentView: NSView {
         shineLabel.isHidden = true
         ink.addSubview(shineLabel)
 
+        streamingCaption.isHidden = true
+        ink.addSubview(streamingCaption)
+
         showOnly(nil)
     }
 
@@ -450,15 +466,34 @@ final class PillContentView: NSView {
         let m = Self.glassMargin
         let fallbackW = max(0, bounds.width - 2 * m)
         let w = displayedWidth > 0 ? min(displayedWidth, fallbackW) : fallbackW
+        let fallbackH = bounds.height
+        let h: CGFloat
+        if window == nil {
+            h = fallbackH
+        } else {
+            let clamped = displayedHeight > 0 ? min(displayedHeight, fallbackH) : VisualizerMath.pillHeight
+            h = min(clamped, fallbackH)
+        }
         let x = (bounds.width - w) / 2
-        let glassRect = CGRect(x: x, y: 0, width: w, height: bounds.height)
-        let radius = glassRect.height / 2
+        let y: CGFloat
+        if window == nil || abs(bounds.height - h) < 0.5 {
+            y = 0
+        } else {
+            switch anchorPosition {
+            case .top:
+                y = bounds.height - h
+            case .bottom:
+                y = 0
+            }
+        }
+        let glassRect = CGRect(x: x, y: y, width: w, height: h)
+        let radius = VisualizerMath.pillCornerRadius(forHeight: glassRect.height)
         if glass.frame != glassRect { glass.frame = glassRect }
-        if glass.cornerRadius != radius { glass.cornerRadius = radius }
+        if abs(glass.cornerRadius - radius) > 0.001 { glass.cornerRadius = radius }
         if ink.frame != glass.bounds { ink.frame = glass.bounds }
 
         let inkBounds = ink.bounds
-        let h = inkBounds.height
+        let inkH = inkBounds.height
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         // Cancel any lingering implicit animations on geometry/paths.
@@ -470,7 +505,7 @@ final class PillContentView: NSView {
             if layer.frame != inkBounds { layer.frame = inkBounds }
         }
         syncChromePaths()
-        layoutVisualElements(forWidth: w, height: h)
+        layoutVisualElements(forWidth: w, height: inkH)
         CATransaction.commit()
     }
 
@@ -483,9 +518,10 @@ final class PillContentView: NSView {
         let h = glass.bounds.height
         guard w > 0, h > 0 else { return }
         let size = CGSize(width: w, height: h)
+        let radius = VisualizerMath.pillCornerRadius(forHeight: h)
         let capsule = CGPath(
             roundedRect: CGRect(origin: .zero, size: size),
-            cornerWidth: h / 2, cornerHeight: h / 2, transform: nil
+            cornerWidth: radius, cornerHeight: radius, transform: nil
         )
         capsuleMask.frame = CGRect(origin: .zero, size: size)
         capsuleMask.path = capsule
@@ -494,9 +530,10 @@ final class PillContentView: NSView {
         syncGlassMask()
         let inset = PillChrome.scrimInset
         let inner = CGSize(width: max(0, w - inset * 2), height: max(0, h - inset * 2))
+        let innerRadius = max(0, min(inner.height / 2, radius - inset))
         bg.path = CGPath(
             roundedRect: CGRect(x: inset, y: inset, width: inner.width, height: inner.height),
-            cornerWidth: inner.height / 2, cornerHeight: inner.height / 2, transform: nil
+            cornerWidth: innerRadius, cornerHeight: innerRadius, transform: nil
         )
     }
 
@@ -506,10 +543,11 @@ final class PillContentView: NSView {
         let size = CGSize(width: w, height: h)
         let clip = Self.glassBorderClip
         let clipped = CGSize(width: max(0, w - clip * 2), height: max(0, h - clip * 2))
+        let radius = max(0, min(clipped.height / 2, VisualizerMath.pillCornerRadius(forHeight: h) - clip))
         glassMask.frame = CGRect(origin: .zero, size: size)
         glassMask.path = CGPath(
             roundedRect: CGRect(x: clip, y: clip, width: clipped.width, height: clipped.height),
-            cornerWidth: clipped.height / 2, cornerHeight: clipped.height / 2, transform: nil
+            cornerWidth: radius, cornerHeight: radius, transform: nil
         )
     }
 
@@ -562,6 +600,18 @@ final class PillContentView: NSView {
                 x: VisualizerMath.workPadding + labelW + VisualizerMath.workSpinnerGap,
                 y: midY - VisualizerMath.spinnerSize / 2
             ))
+        } else if currentVisual == .streaming {
+            let padX = StreamingCaptionLayout.horizontalPadding
+            let padY = StreamingCaptionLayout.verticalPadding
+            let captionRect = CGRect(
+                x: padX,
+                y: padY,
+                width: max(0, width - padX * 2),
+                height: max(0, h - padY * 2)
+            )
+            if streamingCaption.frame != captionRect {
+                streamingCaption.frame = captionRect
+            }
         } else {
             spinner.setFrameOrigin(NSPoint(
                 x: dotsX + dotsBlock + 6.6,
@@ -579,32 +629,45 @@ final class PillContentView: NSView {
         layoutChrome()
     }
 
-    func layout(width: CGFloat, animated: Bool = false) {
+    func layout(
+        width: CGFloat,
+        height: CGFloat = VisualizerMath.pillHeight,
+        animated: Bool = false
+    ) {
         currentWidth = width
+        currentHeight = height
         if window == nil {
             // Headless unit tests construct PillContentView without an NSPanel:
-            // size the view directly so test assertions inspect the target width.
+            // size the view directly so test assertions inspect the target size.
             stopWidthMorph()
             displayedWidth = width
+            displayedHeight = height
             targetWidth = width
+            targetHeight = height
             let m = Self.glassMargin
-            let targetSize = NSSize(width: width + 2 * m, height: VisualizerMath.pillHeight)
+            let targetSize = NSSize(width: width + 2 * m, height: height)
             if frame.size != targetSize {
                 setFrameSize(targetSize)
             }
             layoutChrome()
             return
         }
-        if !animated || frozenMotion || displayedWidth <= 0 || abs(width - displayedWidth) < 0.5 {
+        let widthDelta = abs(width - displayedWidth)
+        let heightDelta = abs(height - displayedHeight)
+        if !animated || frozenMotion || displayedWidth <= 0 || (widthDelta < 0.5 && heightDelta < 0.5) {
             stopWidthMorph()
             displayedWidth = width
+            displayedHeight = height
             targetWidth = width
+            targetHeight = height
             layoutChrome()
             return
         }
-        guard abs(width - targetWidth) >= 0.5 else { return }
+        guard abs(width - targetWidth) >= 0.5 || abs(height - targetHeight) >= 0.5 else { return }
         morphStartWidth = displayedWidth
+        morphStartHeight = displayedHeight
         targetWidth = width
+        targetHeight = height
         morphStartTime = CACurrentMediaTime()
         if morphLink == nil {
             let linkTarget = WeakMorphLinkTarget(owner: self)
@@ -620,9 +683,11 @@ final class PillContentView: NSView {
         // Cubic ease-out: snappy launch, silky settle, zero overshoot clipping.
         let eased = 1 - pow(1 - t, 3)
         displayedWidth = morphStartWidth + (targetWidth - morphStartWidth) * eased
+        displayedHeight = morphStartHeight + (targetHeight - morphStartHeight) * eased
         layoutChrome()
         if t >= 1 {
             displayedWidth = targetWidth
+            displayedHeight = targetHeight
             stopWidthMorph()
             layoutChrome()
         }
@@ -684,12 +749,16 @@ final class PillContentView: NSView {
         stopMotionAnimations()
         barLayers.forEach { $0.removeAllAnimations() }
         chaseLayers.forEach { $0.removeAllAnimations() }
+        streamingCaption.stopAnimations()
+        streamingCaption.isHidden = true
         removeShine()
         spinner.stopAnimation(nil)
         spinner.isHidden = true
         currentVisual = nil
         displayedWidth = 0
+        displayedHeight = VisualizerMath.pillHeight
         targetWidth = 0
+        targetHeight = VisualizerMath.pillHeight
     }
 
     // MARK: - Render-server motion (v5: true GPU, zero per-frame CPU)
@@ -713,7 +782,7 @@ final class PillContentView: NSView {
             break
         case .dots, .dotsSpinner:
             startChaseAnimation()
-        case .message, .work, .none:
+        case .message, .work, .streaming, .none:
             break
         }
         motionVisual = visual
@@ -953,6 +1022,27 @@ final class PillContentView: NSView {
         }
     }
 
+    /// Updates the live streaming caption surface (sharp committed words +
+    /// Gaussian-blurred volatile upcoming words + inline 8-dot ring).
+    func updateStreaming(
+        committed: String,
+        volatile: String,
+        didTruncateTop: Bool,
+        reduceMotion: Bool
+    ) {
+        if reduceMotion != frozenMotion {
+            frozenMotion = reduceMotion
+            motionVisual = nil
+        }
+        applyChrome()
+        streamingCaption.update(
+            committed: committed,
+            volatile: volatile,
+            didTruncateTop: didTruncateTop,
+            reduceMotion: reduceMotion
+        )
+    }
+
     /// Vsync path (display link owns delivery): instant 1:1 sets, no glide.
     /// At 60/120 Hz the data IS the motion — a 0.12s glide would smear it.
     /// Actions disabled, no allocation, MainActor-only.
@@ -1020,6 +1110,8 @@ final class PillContentView: NSView {
         // Shine overlay tracks the base label's visibility exactly (the
         // sweep itself is installed/torn down separately).
         shineLabel.isHidden = visual != .work
+        streamingCaption.isHidden = visual != .streaming
+        if visual != .streaming { streamingCaption.stopAnimations() }
         if visual != .dotsSpinner && visual != .work { spinner.stopAnimation(nil); spinner.isHidden = true }
     }
 
@@ -1153,10 +1245,17 @@ final class PillContentView: NSView {
     func artworkIsInsideInk() -> Bool {
         label.superview === ink && spinner.superview === ink
             && shineLabel.superview === ink
+            && streamingCaption.superview === ink
             && barLayers.allSatisfy { $0.superlayer === ink.layer }
             && chaseLayers.allSatisfy { $0.superlayer === ink.layer }
             && bg.superlayer === ink.layer
     }
+    func streamingCaptionVisible() -> Bool { !streamingCaption.isHidden }
+    func streamingBlurEnabled() -> Bool { streamingCaption.volatileBlurEnabled }
+    func streamingCommittedText() -> String { streamingCaption.visibleCommittedText }
+    func streamingVolatileText() -> String { streamingCaption.visibleVolatileText }
+    func streamingCaretVisible() -> Bool { streamingCaption.caretVisible }
+    func streamingCaretAnimating() -> Bool { streamingCaption.caretAnimating }
     /// Scrim opacity: the glass look at scrimAlpha, solid under Reduce
     /// Transparency.
     func scrimOpacity() -> Float { bg.opacity }
