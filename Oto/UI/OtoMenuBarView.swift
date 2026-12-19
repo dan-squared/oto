@@ -25,15 +25,22 @@ final class MenuBarStatus {
     var lastTranscript: String?
     private var observeTask: Task<Void, Never>?
 
+    isolated deinit {
+        observeTask?.cancel()
+    }
+
     func startObserving(coordinator: DictationCoordinator) {
         observeTask?.cancel()
+        // [weak self] must stay weak THROUGH the loop: a `guard let self`
+        // above it strong-retains this object for the stream's lifetime,
+        // so it could never dealloc (and deinit above never run).
         observeTask = Task { [weak self] in
-            guard let self else { return }
-            self.lastError = await coordinator.menuErrorSummary()
-            self.lastTranscript = await coordinator.lastTranscriptText()
+            self?.lastError = await coordinator.menuErrorSummary()
+            self?.lastTranscript = await coordinator.lastTranscriptText()
+            guard self != nil else { return }
             let stream = await coordinator.stateChanges()
             for await _ in stream {
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, let self else { break }
                 self.lastError = await coordinator.menuErrorSummary()
                 self.lastTranscript = await coordinator.lastTranscriptText()
             }
@@ -71,6 +78,7 @@ struct OtoMenuBarView: View {
         // Undo AI edit + Copy is the single raw-recovery path.
         if let lastError = menuStatus.lastError {
             Text(lastError)
+                .accessibilityLabel("Last dictation error: \(lastError)")
             Divider()
         }
         let showLanguageMenu = uiState.selectedEngine == .cohereNano
@@ -82,6 +90,7 @@ struct OtoMenuBarView: View {
             Button("Copy Last Dictation") {
                 ClipboardWrite.text(lastTranscript)
             }
+            .accessibilityHint("Copies the most recent dictation transcript to the clipboard")
         }
         if uiState.selectedEngine == .cohereNano {
             Menu("Language") {
@@ -122,6 +131,7 @@ struct OtoMenuBarView: View {
                     Button(snippet.name) {
                         ClipboardWrite.text(snippet.expansion)
                     }
+                    .accessibilityHint("Copies this snippet to the clipboard")
                 }
                 if snippets.snippets.count > Self.maxMenuSnippets {
                     Divider()

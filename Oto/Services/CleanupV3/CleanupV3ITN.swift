@@ -94,8 +94,8 @@ nonisolated enum CleanupV3ITN {
     private static let hostTLDRegex = try! NSRegularExpression(pattern: "[a-z0-9]\\.([a-z]{2,})$")
     private static let codeMarkRegex = try! NSRegularExpression(pattern: "[_/\\-.:@#=~+]")
     private static let identifierRegex = try! NSRegularExpression(pattern: "^[a-z][a-z0-9]*$")
-    private static let leadRegex = try! NSRegularExpression(pattern: "^[(\\[{\"\u{201c}\u{2018}\u{2014}\u{2013}]+")
-    private static let trailRegex = try! NSRegularExpression(pattern: "[,.?!:;)\\]}\u{201d}\u{2019}\"]+$")
+    private static let leadRegex = try! NSRegularExpression(pattern: "^[(\\[{\"'\u{201c}\u{2018}\u{2014}\u{2013}]+")
+    private static let trailRegex = try! NSRegularExpression(pattern: "[,.?!:;)\\]}\u{201d}\u{2019}'\"]+$")
 
     private static let quoteBracketScalars: Set<Unicode.Scalar> = [
         "\"", "'", "(", ")", "[", "]", "{", "}", "\u{201c}", "\u{201d}", "\u{2018}", "\u{2019}", "`",
@@ -365,13 +365,25 @@ nonisolated enum CleanupV3ITN {
         return nil
     }
 
+    /// English ordinal suffix for an arbitrary sum (11–13 mod 100 → "th").
+    private static func ordinalSuffix(for value: UInt64) -> String {
+        let lastTwo = value % 100
+        if (11...13).contains(lastTwo) { return "th" }
+        return switch value % 10 {
+        case 1: "st"
+        case 2: "nd"
+        case 3: "rd"
+        default: "th"
+        }
+    }
+
     static func number(_ tokens: [String]) -> String? {
         let normalized = norms(tokens)
         let count = normalized.count
         guard count > 0 else { return nil }
 
         if count == 1 && matches(writtenRegex, normalized[0]) {
-            return tokens[0]
+            return tokens.first(where: { !norm($0).isEmpty }) ?? tokens[0]
         }
         if count >= 4 && (normalized[count - 1] == "cent" || normalized[count - 1] == "cents") {
             if let at = normalized.firstIndex(where: { currenciesTable[$0] != nil }), at > 0 {
@@ -408,7 +420,9 @@ nonisolated enum CleanupV3ITN {
             if let prefix = intWords(Array(normalized[..<(count - 1)])) {
                 let (sum, overflow) = prefix.addingReportingOverflow(ordinal.value)
                 if !overflow {
-                    return "\(sum)\(ordinal.suffix)"
+                    // Suffix recomputed from the SUM, not the last word:
+                    // "...ten third" sums to 113 → "113th", never "113rd".
+                    return "\(sum)\(Self.ordinalSuffix(for: sum))"
                 }
             }
         }

@@ -7,6 +7,21 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.2",
+    tag: "v1.2",
+    url: "https://github.com/dan-squared/oto/releases/tag/v1.2",
+    changes: [
+      "Added Live Preview inside the expanded Liquid Glass Flow Bar (up to 3 lines, monotonic per-word reveal, blinking caret, zero flicker) for both Apple Speech and Cohere Transcribe 2 Nano.",
+      "Integrated CleanupTaggerV3.1 (~30 MB on-device INT8 ModernBERT Span-CRF with punctuation and number formatting) with instant rule-based fallback and app-aware casual or prose styling.",
+      "Added the accuracy pack: speech-aware release tail, ephemeral active-window screen vocabulary, phonetic sound-alike dictionary matching, built-in tech terms and acronyms, cursor-aware mid-sentence insertion, and post-paste Learn from corrections.",
+      "Added opt-in AirPods Stereo HFP support under Dictation → Microphone.",
+      "Delivered major runtime speed improvements across speech, cleanup, insertion, storage, and UI: parallelized Apple Speech setup, chunked Accelerate/vDSP audio capture, Cohere model cold-start caching and async decoder prediction, batched Accessibility reads with caching, event-driven Flow Bar with zero idle polling, concurrent startup loading, and Release -O optimization.",
+      "Fixed Apple Speech buffer aliasing, CleanupV3 double-resume crashes, function-key and Globe key hotkey bugs, hands-free Right Option click-stop, and Escape reset deadlocks.",
+      "Fixed filler deletion regressions, CJK/RTL/abbreviation Live Preview edge cases, async clipboard clobbering during selection grab, Chromium Shift+Return and large-clipboard direct typing fallback, MediaDuck double-tap false ducking, and Settings shortcut-recorder retain cycles.",
+      "Polished Flow Bar Light/Dark glass contrast and morphing, simplified Speech Cleanup to a single On/Off toggle, moved Live Preview to Flow Bar settings, fixed the History search bar, and refined microphone permission styling.",
+    ],
+  },
+  {
     version: "1.1.5",
     tag: "v1.1.5",
     url: "https://github.com/dan-squared/oto/releases/tag/v1.1.5",

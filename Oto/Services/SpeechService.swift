@@ -14,11 +14,17 @@ protocol SpeechServing: Sendable {
     func prepare() async throws
     func finish() async throws -> String
     func cancel() async
+    /// Stop live streaming decode NOW (key-up) without ending the session:
+    /// frees the ANE for the authoritative final pass and lets cancelled
+    /// windows bail before burning mel + encode. Default: no-op (engines
+    /// without a streaming pass).
+    func stopStreaming() async
     func setContextualStrings(_ terms: [String]) async
     func setPartialHandler(_ handler: (@Sendable (SpeechPartialUpdate) -> Void)?) async
 }
 
 extension SpeechServing {
+    func stopStreaming() async {}
     func setContextualStrings(_ terms: [String]) async {}
     func setPartialHandler(_ handler: (@Sendable (SpeechPartialUpdate) -> Void)?) async {}
 }

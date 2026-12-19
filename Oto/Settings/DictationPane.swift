@@ -40,9 +40,11 @@ struct DictationPane: View {
     @AppStorage(SpeechCleanupSettings.spokenFormattingKey) private var spokenFormatting = false
     @AppStorage(AirPodsStereoSettings.defaultsKey) private var keepAirPodsInStereo = false
 
-    @State private var trialText = ""
     @State private var confirmDeleteCohere = false
     @State private var confirmDeleteCleanupV3 = false
+    @State private var cachedPickerLocales: [PickerLocaleOption] = []
+    @State private var cachedLocaleNames: [String: String] = [:]
+    @State private var cachedSystemLabel = "System"
 
     init(dispatch: ShortcutDispatch, uiState: SettingsUIState) {
         self.dispatch = dispatch
@@ -65,23 +67,13 @@ struct DictationPane: View {
 
                 switch uiState.selectedEngine {
                 case .appleSpeech:
-                    let localeNames = SpeechLocalePreference.displayNames(for: pickerLocales.map(\.locale))
-                    let systemLabel: String = {
-                        if let resolved = SpeechLocaleMatching.bestMatch(for: .current, in: uiState.supportedLocales) {
-                            let name = localeNames[resolved.identifier(.bcp47)]
-                                ?? SpeechLocalePreference.displayName(for: resolved)
-                            return "System (\(name))"
-                        }
-                        return "System"
-                    }()
-
                     Picker("Language", selection: languageSelection) {
-                        Text(systemLabel)
+                        Text(cachedSystemLabel)
                             .tag(SpeechLocalePreference.systemTag)
-                        if !pickerLocales.isEmpty {
+                        if !cachedPickerLocales.isEmpty {
                             Divider()
-                            ForEach(pickerLocales, id: \.tag) { option in
-                                Text(localeNames[option.tag] ?? SpeechLocalePreference.displayName(for: option.locale))
+                            ForEach(cachedPickerLocales, id: \.tag) { option in
+                                Text(cachedLocaleNames[option.tag] ?? option.tag)
                                     .tag(option.tag)
                             }
                         }
@@ -150,9 +142,16 @@ struct DictationPane: View {
                 // and fast synchronous permissions without re-firing CoreAudio
                 // HAL enumeration or Cohere disk scans on every pane switch.
                 syncFromDispatch()
+                rebuildLocaleCache()
                 uiState.refreshPermissions()
                 let latestFn = SystemFnUsage.read()
                 if fnUsage != latestFn { fnUsage = latestFn }
+            }
+            .onChange(of: uiState.supportedLocales) { _, _ in
+                rebuildLocaleCache()
+            }
+            .onChange(of: uiState.selectedLocaleIdentifier) { _, _ in
+                rebuildLocaleCache()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 let latestFn = SystemFnUsage.read()
@@ -285,17 +284,7 @@ struct DictationPane: View {
                 Text("Formatting")
             }
 
-            Section {
-                OtoTextWell(
-                    text: $trialText,
-                    placeholder: "Click here and dictate to test…",
-                    font: .body,
-                    minHeight: 70
-                )
-                OtoPanelNote("Dictate anywhere, or here — Oto captures the frontmost app.")
-            } header: {
-                Text("Try it")
-            }
+            DictationTrialSection()
         }
     }
 
@@ -361,12 +350,12 @@ struct DictationPane: View {
         )
     }
 
-    private struct PickerLocaleOption {
+    private struct PickerLocaleOption: Equatable {
         let tag: String
         let locale: Locale
     }
 
-    private var pickerLocales: [PickerLocaleOption] {
+    private func rebuildLocaleCache() {
         var options = uiState.supportedLocales.map {
             PickerLocaleOption(tag: $0.identifier(.bcp47), locale: $0)
         }
@@ -379,7 +368,18 @@ struct DictationPane: View {
                 at: 0
             )
         }
-        return options
+        let names = SpeechLocalePreference.displayNames(for: options.map(\.locale))
+        let systemLabel: String
+        if let resolved = SpeechLocaleMatching.bestMatch(for: .current, in: uiState.supportedLocales) {
+            let name = names[resolved.identifier(.bcp47)]
+                ?? SpeechLocalePreference.displayName(for: resolved)
+            systemLabel = "System (\(name))"
+        } else {
+            systemLabel = "System"
+        }
+        cachedPickerLocales = options
+        cachedLocaleNames = names
+        cachedSystemLabel = systemLabel
     }
 
     private var languageSelection: Binding<String> {
@@ -669,5 +669,25 @@ struct DictationPane: View {
                 uiState.refreshMicrophones()
             }
         )
+    }
+}
+
+/// Isolated "Try it" section so typing or focus changes never re-evaluate
+/// the rest of `DictationPane`.
+private struct DictationTrialSection: View {
+    @State private var trialText = ""
+
+    var body: some View {
+        Section {
+            OtoTextWell(
+                text: $trialText,
+                placeholder: "Click here and dictate to test…",
+                font: .body,
+                minHeight: 70
+            )
+            OtoPanelNote("Dictate anywhere, or here — Oto captures the frontmost app.")
+        } header: {
+            Text("Try it")
+        }
     }
 }

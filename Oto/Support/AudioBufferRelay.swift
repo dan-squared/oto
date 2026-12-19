@@ -86,6 +86,9 @@ nonisolated final class AudioBufferRelay: Sendable {
 
         // Drain pending buffers in strict FIFO order while `isFlushing` keeps
         // any concurrent realtime `receive(_:)` calls queued behind them.
+        // Generation is rechecked PER ITEM: a reset/new attach landing
+        // mid-batch must stop delivery immediately, or stale-session audio
+        // feeds the old sink after the new session configured its own.
         while true {
             let batch: [BufferBox] = state.withLock { s in
                 guard s.generation == myGeneration, s.sink != nil else {
@@ -97,11 +100,16 @@ nonisolated final class AudioBufferRelay: Sendable {
                 }
                 let next = s.pending
                 s.pending.removeAll(keepingCapacity: true)
-                s.deliveredCount += next.count
                 return next
             }
             if batch.isEmpty { break }
             for item in batch {
+                let alive = state.withLock { s -> Bool in
+                    guard s.generation == myGeneration, s.sink != nil else { return false }
+                    s.deliveredCount += 1
+                    return true
+                }
+                guard alive else { break }
                 sinkBox.call(item.buffer)
             }
         }

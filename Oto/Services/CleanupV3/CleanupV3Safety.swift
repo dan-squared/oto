@@ -1,8 +1,22 @@
 import Foundation
+import Synchronization
 
 /// Vocabulary protection shared with the schema-3 safety kernel (`src/dictation/cleanup/guard.rs`).
 nonisolated struct CleanupV3ProtectedTerms: Equatable, Sendable {
     private let terms: Set<String>
+
+    /// Single-entry cache keyed by the exact terms array: the engine
+    /// rebuilds this from the user's dictionary on every clean otherwise.
+    private static let cache = Mutex<(terms: [String], value: CleanupV3ProtectedTerms)?>(nil)
+
+    static func cached(_ rawTerms: [String]) -> CleanupV3ProtectedTerms {
+        if let hit = cache.withLock({ $0 }), hit.terms == rawTerms {
+            return hit.value
+        }
+        let built = CleanupV3ProtectedTerms(rawTerms)
+        cache.withLock { $0 = (rawTerms, built) }
+        return built
+    }
 
     init(_ rawTerms: [String] = []) {
         var collected: Set<String> = []

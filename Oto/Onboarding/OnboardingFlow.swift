@@ -33,10 +33,9 @@ final class OnboardingFlow {
     /// the typed state still lives in `uiState` (one source of truth).
     private(set) var permissionBlocker: OnboardingPermissionBlocker?
 
-    /// One-shot flags per walk: returning to the last chapter never re-prompts.
+    /// One-shot flag per walk: returning to the last chapter never re-prompts.
     private var speechPrepared = false
     private var axPrompted = false
-    private var micPrompted = false
     private var preparationTask: Task<Void, Never>?
     private var micPromptTask: Task<Void, Never>?
     private var permissionPollTask: Task<Void, Never>?
@@ -251,22 +250,12 @@ final class OnboardingFlow {
             self.startPermissionPollingIfNeeded()
             return
         }
-        // Accessibility is trusted: start the tap now, and only prompt the
-        // microphone if undetermined (never racing an open AX modal).
+        // Accessibility is trusted: start the tap now, and poll for microphone
+        // status updates. Never trigger a microphone TCC prompt speculatively
+        // in the background — only on explicit "Allow Microphone" click.
         self.dispatch.refreshAvailability()
         if self.uiState.micPermission != .granted {
             self.startPermissionPollingIfNeeded()
-        }
-        guard !self.micPrompted, self.uiState.micPermission == .notDetermined else { return }
-        self.micPrompted = true
-        self.micPromptTask?.cancel()
-        self.micPromptTask = Task {
-            guard !Task.isCancelled, self.isLastChapter else { return }
-            _ = await self.uiState.ensureMicrophoneGrant()
-            guard !Task.isCancelled else { return }
-            self.uiState.refreshPermissions()
-            self.refreshPermissionGate()
-            self.dispatch.refreshAvailability()
         }
     }
 

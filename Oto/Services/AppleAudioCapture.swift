@@ -59,7 +59,7 @@ actor AppleAudioCapture: AudioCaptureServing {
     private let debounce: RebuildDebouncePolicy
     private let log = Logger(subsystem: "app.Oto", category: "audio")
 
-    private var engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
     private var isRunning = false
     private var configObserver: NSObjectProtocol?
     private var handlingConfigChange = false
@@ -249,19 +249,34 @@ actor AppleAudioCapture: AudioCaptureServing {
     private func restart() throws {
         // A leftover observer would stack listeners that race to rebuild.
         removeConfigObserver()
-        engine.stop()
-        engine = AVAudioEngine()
+        if let old = engine {
+            old.stop()
+            old.inputNode.removeTap(onBus: 0)
+            engine = nil
+        }
+        let fresh = AVAudioEngine()
+        engine = fresh
 
-        try installTap()
+        // Observer FIRST: if installTap/start fails transiently, the retry
+        // scheduling in rebuildForDeviceChange re-adds it below, but a
+        // config change during THIS attempt stays observed either way.
         addConfigObserver()
-
-        engine.prepare()
         do {
-            try engine.start()
+            try installTap(on: fresh)
+        } catch {
+            removeConfigObserver()
+            engine = nil
+            throw error
+        }
+
+        fresh.prepare()
+        do {
+            try fresh.start()
         } catch {
             // Never leave observer or tap behind a non-running engine.
             removeConfigObserver()
-            engine.inputNode.removeTap(onBus: 0)
+            fresh.inputNode.removeTap(onBus: 0)
+            engine = nil
             throw error
         }
     }
@@ -271,14 +286,14 @@ actor AppleAudioCapture: AudioCaptureServing {
         pendingRebuild = nil
         lastRebuild = nil
         removeConfigObserver()
-        if isRunning {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            isRunning = false
+        if let existing = engine {
+            if isRunning {
+                existing.inputNode.removeTap(onBus: 0)
+                existing.stop()
+            }
+            engine = nil
         }
-        // Drop the engine so the input unit is deallocated and the
-        // microphone device released; start() builds a fresh one.
-        engine = AVAudioEngine()
+        isRunning = false
     }
 
     /// Degenerate-node predicate: a formatless input (device gone) must
@@ -287,7 +302,7 @@ actor AppleAudioCapture: AudioCaptureServing {
         format.sampleRate > 0 && format.channelCount > 0
     }
 
-    private func installTap() throws {
+    private func installTap(on engine: AVAudioEngine) throws {
         let input = engine.inputNode
         input.removeTap(onBus: 0)
         let format = input.outputFormat(forBus: 0)
@@ -313,10 +328,11 @@ actor AppleAudioCapture: AudioCaptureServing {
         // request range for the BT rate (256 ms @16 kHz; 85 ms @48 kHz).
         try input.installAudioTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] readOnly, _ in
             let owned = AVAudioPCMBuffer(copying: readOnly)
-            handler?(owned)
-            // Voice-presence peak (silent-skip): realtime-safe, never
-            // touches actor state — see noteBufferPeak.
+            // Peak/tail FIRST: downstream delivery can synchronously reach
+            // drainReleaseTail decisions that must already include this
+            // buffer's peak (silent-skip + tail tracker read it).
             self?.noteBufferPeak(owned)
+            handler?(owned)
         }
     }
 
@@ -376,14 +392,18 @@ actor AppleAudioCapture: AudioCaptureServing {
         do {
             try restart()
             rebuildFailureCount = 0
-            let format = engine.inputNode.outputFormat(forBus: 0)
-            log.info("audio rebuilt after device change rate=\(Int(format.sampleRate), privacy: .public) ch=\(format.channelCount, privacy: .public)")
+            if let format = engine?.inputNode.outputFormat(forBus: 0) {
+                log.info("audio rebuilt after device change rate=\(Int(format.sampleRate), privacy: .public) ch=\(format.channelCount, privacy: .public)")
+            }
         } catch {
             rebuildFailureCount += 1
             if rebuildFailureCount == 1 {
                 // Transient device-switch error (e.g. Bluetooth SCO bring-up
                 // reporting 0 Hz): keep the observer alive and retry once after
                 // the quiet window instead of abandoning the session.
+                // restart() removed the observer on its way out — re-add it
+                // so changes during the retry window are still observed.
+                addConfigObserver()
                 log.info("audio rebuild transient failure; scheduling retry after quiet window")
                 let quiet = debounce.quietNanoseconds
                 pendingRebuild?.cancel()
@@ -398,9 +418,11 @@ actor AppleAudioCapture: AudioCaptureServing {
             // engine so the HAL input unit is released cleanly.
             log.error("audio engine could not restart after device change")
             removeConfigObserver()
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            engine = AVAudioEngine()
+            if let existing = engine {
+                existing.inputNode.removeTap(onBus: 0)
+                existing.stop()
+                engine = nil
+            }
             isRunning = false
         }
     }

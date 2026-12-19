@@ -12,7 +12,11 @@ UPDATES="$ROOT/updates"
 SITE_APPCAST="$ROOT/site/public/appcast.xml"
 mkdir -p "$BUILD" "$UPDATES"
 
-FEED_URL="${OTO_FEED_URL:-$(awk '/OTO_FEED_URL = / {gsub(/[;"]/, "", $3); print $3; exit}' Oto.xcodeproj/project.pbxproj)}"
+RELEASE_SETTINGS="$(xcodebuild -project Oto.xcodeproj -scheme Oto -configuration Release -showBuildSettings 2>/dev/null || true)"
+FEED_URL="${OTO_FEED_URL:-$(printf '%s\n' "$RELEASE_SETTINGS" | awk -F ' = ' '/^[[:space:]]*OTO_FEED_URL = / {print $2; exit}')}"
+if [[ -z "$FEED_URL" ]]; then
+  FEED_URL="$(awk '/OTO_FEED_URL = / {gsub(/[;"]/, "", $3); print $3; exit}' Oto.xcodeproj/project.pbxproj)"
+fi
 if [[ -z "$FEED_URL" || "$FEED_URL" == *example.com* ]]; then
   echo "ERROR: set OTO_FEED_URL to your real HTTPS appcast URL before releasing." >&2
   echo "  export OTO_FEED_URL='https://oto.dani.et/appcast.xml'" >&2
@@ -23,8 +27,12 @@ if grep -q 'REPLACE_WITH_SPARKLE_PUBLIC_KEY' Oto/Info.plist Oto.xcodeproj/projec
   exit 1
 fi
 
-VERSION="$(awk '/MARKETING_VERSION = / {gsub(/;/, "", $3); print $3; exit}' Oto.xcodeproj/project.pbxproj)"
-BUILD_NUMBER="$(awk '/CURRENT_PROJECT_VERSION = / {gsub(/;/, "", $3); print $3; exit}' Oto.xcodeproj/project.pbxproj)"
+VERSION="$(printf '%s\n' "$RELEASE_SETTINGS" | awk -F ' = ' '/^[[:space:]]*MARKETING_VERSION = / {print $2; exit}')"
+BUILD_NUMBER="$(printf '%s\n' "$RELEASE_SETTINGS" | awk -F ' = ' '/^[[:space:]]*CURRENT_PROJECT_VERSION = / {print $2; exit}')"
+if [[ -z "$VERSION" || -z "$BUILD_NUMBER" ]]; then
+  echo "ERROR: could not read Release MARKETING_VERSION / CURRENT_PROJECT_VERSION from xcodebuild." >&2
+  exit 1
+fi
 ARCHIVE="$BUILD/Oto-$VERSION-$BUILD_NUMBER.xcarchive"
 APP="$BUILD/Oto.app"
 ZIP="$UPDATES/Oto-$VERSION-$BUILD_NUMBER.zip"

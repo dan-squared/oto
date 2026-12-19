@@ -970,6 +970,10 @@ struct DictationCoordinatorTests {
     }
 
     @Test func audioStartThrowFailsWithoutSpeech() async {
+        // Phase 2.5: audio.start() and speech.prepare() now overlap, so an
+        // audio failure may land after prepare ran — the contract is that
+        // the session still fails as .audioCapture with speech cancelled,
+        // never reaching recording.
         let sut = makeSUT(startError: FakeAudioCapture.CaptureError())
         let id = await sut.coordinator.beginHold()
         let terminal = await waitFor(sut.coordinator, { $0.isTerminal && $0 != .idle })
@@ -978,7 +982,7 @@ struct DictationCoordinatorTests {
             return
         }
         #expect(await sut.audio.startCalls == 1)
-        #expect(await sut.speech.prepareCalls == 0)
+        #expect(await sut.speech.cancelCalls == 1)
         #expect(await sut.audio.stopCalls == 0)
         #expect(id != nil)
     }

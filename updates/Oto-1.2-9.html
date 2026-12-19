@@ -1,0 +1,19 @@
+<h3>What's New in Oto 1.2</h3>
+<h4>New Features</h4>
+<ul>
+  <li><strong>Live Preview in Flow Bar:</strong> Watch your words stream smoothly in up to 3 lines inside the expanded Liquid Glass pill with monotonic per-word reveal, blinking caret, and zero flicker across Apple Speech and Cohere Transcribe 2 Nano.</li>
+  <li><strong>CleanupTaggerV3.1 On-Device Cleanup:</strong> Optional ~30 MB INT8 ModernBERT Span-CRF model with punctuation and number formatting, instant rule-based fallback, and app-aware casual or prose styling.</li>
+  <li><strong>Accuracy Pack:</strong> Speech-aware release tail, ephemeral active-window screen vocabulary, phonetic sound-alike dictionary matching, built-in tech terms and acronyms, cursor-aware mid-sentence insertion, and post-paste Learn from corrections.</li>
+  <li><strong>AirPods Stereo HFP:</strong> Opt-in support under Dictation &rarr; Microphone.</li>
+</ul>
+<h4>Performance</h4>
+<ul>
+  <li><strong>Faster End-to-End Pipeline:</strong> Parallelized Apple Speech setup, chunked Accelerate/vDSP audio capture, Cohere cold-start model caching with async decoder prediction, and Release <code>-O</code> optimization.</li>
+  <li><strong>Lower Overhead:</strong> Event-driven Flow Bar with zero idle polling, coalesced coordinator snapshots, batched Accessibility reads with caching, reusable TextKit stacks, and concurrent startup loading.</li>
+</ul>
+<h4>Fixes &amp; Polish</h4>
+<ul>
+  <li><strong>Stability &amp; Races:</strong> Fixed an Apple Speech buffer aliasing race, CleanupV3 double-resume crash, shortcut-recorder retain cycles, and Settings prepare continuation cancellation.</li>
+  <li><strong>Hotkeys, Clipboard &amp; Media:</strong> Fixed function-key and Globe key mapping, hands-free Right Option click-stop, Escape reset deadlocks, async clipboard clobbering, large-clipboard direct-typing fallback, Chromium Shift+Return, and double-tap media ducking.</li>
+  <li><strong>UI &amp; Text Quality:</strong> Fixed filler deletion regressions, CJK/RTL/abbreviation Live Preview edge cases, Flow Bar Light/Dark glass contrast and morphing, Speech Cleanup toggle simplification, and History search bar alignment.</li>
+</ul>

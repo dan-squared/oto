@@ -18,13 +18,22 @@ struct OtoPill: View {
     let title: String
     var filled = false
     var tint: Color = OtoPalette.ink
+    var foreground: Color? = nil
     var large = false
     let action: () -> Void
 
-    init(_ title: String, filled: Bool = false, tint: Color = OtoPalette.ink, large: Bool = false, action: @escaping () -> Void) {
+    init(
+        _ title: String,
+        filled: Bool = false,
+        tint: Color = OtoPalette.ink,
+        foreground: Color? = nil,
+        large: Bool = false,
+        action: @escaping () -> Void
+    ) {
         self.title = title
         self.filled = filled
         self.tint = tint
+        self.foreground = foreground
         self.large = large
         self.action = action
     }
@@ -32,9 +41,23 @@ struct OtoPill: View {
     var body: some View {
         Group {
             if filled {
-                Button(title, action: action).buttonStyle(.borderedProminent)
+                Button(action: action) {
+                    if let foreground {
+                        Text(title).foregroundStyle(foreground)
+                    } else {
+                        Text(title)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
             } else {
-                Button(title, action: action).buttonStyle(.bordered)
+                Button(action: action) {
+                    if let foreground {
+                        Text(title).foregroundStyle(foreground)
+                    } else {
+                        Text(title)
+                    }
+                }
+                .buttonStyle(.bordered)
             }
         }
         .controlSize(large ? .large : .small)
@@ -203,13 +226,13 @@ struct OtoRecorderGlow: View {
 
     var tone: Tone?
 
+    @State private var lastTone: Tone = .refused
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let color = tone?.color ?? .red
-        let strength = tone?.strength ?? 0
+        let activeTone = tone ?? lastTone
         LinearGradient(
-            colors: [color.opacity(strength), color.opacity(0)],
+            colors: [activeTone.color.opacity(activeTone.strength), activeTone.color.opacity(0)],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -218,6 +241,9 @@ struct OtoRecorderGlow: View {
             reduceMotion ? nil : .easeOut(duration: tone == nil ? 0.38 : (tone == .accepted ? 0.1 : 0.12)),
             value: tone
         )
+        .onChange(of: tone) { _, newValue in
+            if let newValue { lastTone = newValue }
+        }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

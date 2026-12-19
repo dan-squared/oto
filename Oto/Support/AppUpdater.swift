@@ -35,18 +35,22 @@ final class UpdaterStatus {
     /// button returns to its action label. No second row anywhere.
     private(set) var showingResult = false
     private var generation = 0
+    private var resetTask: Task<Void, Never>?
 
     func set(_ text: String, busy: Bool) {
         self.text = text
         self.isBusy = busy
         generation += 1
         let current = generation
+        resetTask?.cancel()
+        resetTask = nil
         showingResult = !busy && text != Self.idleText
         guard showingResult else { return }
-        Task { @MainActor in
+        resetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2.5))
-            guard current == self.generation, !self.isBusy else { return }
+            guard !Task.isCancelled, let self, current == self.generation, !self.isBusy else { return }
             self.showingResult = false
+            self.resetTask = nil
         }
     }
 }
@@ -137,6 +141,13 @@ extension UpdaterDelegate: SPUUpdaterDelegate {
         didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
         error: Error?
     ) {
+        if let nsError = error as NSError?,
+           nsError.domain == SUSparkleErrorDomain,
+           nsError.code == Int(SUError.installationCanceledError.rawValue)
+        {
+            report(UpdaterStatus.idleText, busy: false)
+            return
+        }
         let message = Self.isBenignSparkleError(error) ? nil : error?.localizedDescription
         finishCheck(errorMessage: message)
     }

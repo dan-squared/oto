@@ -131,10 +131,111 @@ nonisolated final class AudioFeedBox: Sendable {
 /// (07 §3.2). Session ordering follows 07 §4.3 tactics 5–9 and the
 /// Yap-proven finish sequence; the download-during-dictation behavior is
 /// deliberately NOT adopted (locked Oto rule).
+/// Short-TTL cache for the press-path probes (installed locales, asset
+/// status, best audio format) keyed by resolved locale + streaming mode.
+/// These change at human speed (language download/delete in Settings); the
+/// TTL bounds staleness, and a stale miss still fails honestly downstream
+/// (`prepareToAnalyze` throws) rather than completing empty. Lock-boxed
+/// (AudioFeedBox precedent); the format is stored BY PARAMETERS because
+/// AVAudioFormat is non-Sendable — PCM formats reconstruct exactly from
+/// commonFormat + sampleRate + channels + interleaved.
+nonisolated final class SpeechProbeCache: Sendable {
+    /// Sendable mirror of the (non-Sendable) AssetInventory.Status cases the
+    /// readiness mapper distinguishes; unknown future cases collapse to
+    /// `.unsupported`, matching the mapper's `@unknown default`.
+    enum StatusKind: Sendable {
+        case downloading, installed, supported, unsupported
+
+        init(_ status: AssetInventory.Status) {
+            switch status {
+            case .downloading: self = .downloading
+            case .installed: self = .installed
+            case .supported: self = .supported
+            case .unsupported: self = .unsupported
+            @unknown default: self = .unsupported
+            }
+        }
+
+        var assetInventoryStatus: AssetInventory.Status {
+            switch self {
+            case .downloading: .downloading
+            case .installed: .installed
+            case .supported: .supported
+            case .unsupported: .unsupported
+            }
+        }
+    }
+
+    struct Entry: Sendable {
+        var resolved: Locale
+        var streamingActive: Bool
+        var installed: [Locale]
+        var statusKind: StatusKind
+        var formatSampleRate: Double
+        var formatChannels: AVAudioChannelCount
+        var formatCommon: AVAudioCommonFormat
+        var formatInterleaved: Bool
+        var takenAt: ContinuousClock.Instant
+
+        var format: AVAudioFormat? {
+            AVAudioFormat(
+                commonFormat: formatCommon, sampleRate: formatSampleRate,
+                channels: formatChannels, interleaved: formatInterleaved)
+        }
+    }
+
+    static let lifetime: Duration = .seconds(120)
+
+    private struct ObserverBox: @unchecked Sendable {
+        let token: NSObjectProtocol
+    }
+
+    private let notificationCenter: NotificationCenter
+    private let slot = Mutex<Entry?>(nil)
+    private let observer = Mutex<ObserverBox?>(nil)
+
+    init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
+        let box = ObserverBox(token: notificationCenter.addObserver(
+            forName: .otoSpeechLocaleInvalidated,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidate()
+        })
+        observer.withLock { $0 = box }
+    }
+
+    deinit {
+        if let box = observer.withLock({ let b = $0; $0 = nil; return b }) {
+            notificationCenter.removeObserver(box.token)
+        }
+    }
+
+    func entry(resolved: Locale, streamingActive: Bool) -> Entry? {
+        slot.withLock { entry in
+            guard let entry, entry.resolved == resolved,
+                  entry.streamingActive == streamingActive,
+                  entry.takenAt.duration(to: .now) <= Self.lifetime
+            else { return nil }
+            return entry
+        }
+    }
+
+    func store(_ entry: Entry) {
+        slot.withLock { $0 = entry }
+    }
+
+    func invalidate() {
+        slot.withLock { $0 = nil }
+    }
+}
+
 actor AppleSpeechService: SpeechServing {
-    /// Display-only live partials. Finals remain the only path to insertion,
-    /// history, and recovery.
-    var onPartial: (@Sendable (String) -> Void)?
+    /// Display-only live partials (structured updates only — the legacy
+    /// String `onPartial` was never wired by any caller and double-emitted
+    /// alongside every update, so it is gone). Finals remain the only path
+    /// to insertion, history, and recovery.
     private var partialUpdateHandler: (@Sendable (SpeechPartialUpdate) -> Void)?
     private let streamingEnabledProvider: @Sendable () -> Bool
 
@@ -148,6 +249,10 @@ actor AppleSpeechService: SpeechServing {
     private var finalizedText = ""
     private var contextualTerms: [String] = []
     private var sessionGeneration: UInt64 = 0
+
+    /// Short-TTL probe cache box (see SpeechProbeCache below): (installed,
+    /// status, bestFormat) for one resolved locale + streaming config.
+    private let probeCache = SpeechProbeCache()
 
     init(
         relay: AudioBufferRelay,
@@ -219,7 +324,7 @@ actor AppleSpeechService: SpeechServing {
         // Enable volatile + fast results (Apple's `progressiveTranscription`
         // preset) whenever live streaming is active so words stream at speaking
         // cadence (~100 ms) and give the display stabilizer rapid consensus.
-        let streamingActive = (partialUpdateHandler != nil && streamingEnabledProvider()) || onPartial != nil
+        let streamingActive = partialUpdateHandler != nil && streamingEnabledProvider()
         let reportingOptions: Set<SpeechTranscriber.ReportingOption> = streamingActive
             ? [.volatileResults, .fastResults]
             : []
@@ -230,9 +335,17 @@ actor AppleSpeechService: SpeechServing {
             attributeOptions: []
         )
         let tProbe = PerfTrace.begin(.assetProbe)
-        async let installedProbe = SpeechTranscriber.installedLocales
-        async let statusProbe = AssetInventory.status(forModules: [transcriber])
-        let (installed, status) = await (installedProbe, statusProbe)
+        let cacheHit = probeCache.entry(resolved: resolved, streamingActive: streamingActive)
+        let installed: [Locale]
+        let status: AssetInventory.Status
+        if let cacheHit {
+            installed = cacheHit.installed
+            status = cacheHit.statusKind.assetInventoryStatus
+        } else {
+            async let installedProbe = SpeechTranscriber.installedLocales
+            async let statusProbe = AssetInventory.status(forModules: [transcriber])
+            (installed, status) = await (installedProbe, statusProbe)
+        }
         let readiness = SpeechReadinessMapper.map(
             microphoneGranted: true,
             resolvedLocale: resolved,
@@ -268,8 +381,14 @@ actor AppleSpeechService: SpeechServing {
                 logRef.notice("failed to set contextual strings: \(error.localizedDescription, privacy: .public)")
             }
         }()
-        async let formatProbe = SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
-        guard let format = await formatProbe else {
+        let format: AVAudioFormat?
+        if let cacheHit {
+            format = cacheHit.format
+        } else {
+            format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+        }
+        guard let format else {
+            if cacheHit != nil { probeCache.invalidate() }
             await contextSetup
             PerfTrace.end(.engineWarm, tWarm)
             throw SpeechSessionError.engineFailure("no compatible audio format")
@@ -278,12 +397,23 @@ actor AppleSpeechService: SpeechServing {
         do {
             try await analyzer.prepareToAnalyze(in: format)
         } catch {
+            if cacheHit != nil { probeCache.invalidate() }
             PerfTrace.end(.engineWarm, tWarm)
             throw SpeechSessionError.engineFailure(error.localizedDescription)
         }
         guard sessionGeneration == gen else {
             PerfTrace.end(.engineWarm, tWarm)
             throw CancellationError()
+        }
+        if cacheHit == nil {
+            probeCache.store(SpeechProbeCache.Entry(
+                resolved: resolved, streamingActive: streamingActive,
+                installed: installed, statusKind: SpeechProbeCache.StatusKind(status),
+                formatSampleRate: format.sampleRate,
+                formatChannels: format.channelCount,
+                formatCommon: format.commonFormat,
+                formatInterleaved: format.isInterleaved,
+                takenAt: .now))
         }
 
         let stream = feedBox.createStream()
@@ -369,8 +499,14 @@ actor AppleSpeechService: SpeechServing {
         if delivered == 0 {
             throw SpeechSessionError.noAudioCaptured
         }
-        if dropped > AudioBufferRelay.maximumDroppedBeforeFailure {
-            throw SpeechSessionError.excessiveAudioLoss(dropped: dropped)
+        // Conversion failures are lost audio too (see CohereSpeechService):
+        // without this, total conversion failure completes as empty success
+        // (including short sessions where delivered <= maximumDroppedBeforeFailure).
+        let lostTotal = dropped + convFail
+        if lostTotal > AudioBufferRelay.maximumDroppedBeforeFailure
+            || (delivered > 0 && convFail >= delivered)
+        {
+            throw SpeechSessionError.excessiveAudioLoss(dropped: lostTotal)
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -405,14 +541,12 @@ actor AppleSpeechService: SpeechServing {
                         finalizedChunk: text
                     )
                     lastVolatileText = remainingVolatile
-                    onPartial?(remainingVolatile.isEmpty ? finalizedText : finalizedText + remainingVolatile)
                     partialUpdateHandler?(SpeechPartialUpdate(
                         committedText: finalizedText,
                         volatileText: remainingVolatile
                     ))
                 } else {
                     lastVolatileText = text
-                    onPartial?(finalizedText + text)
                     partialUpdateHandler?(SpeechPartialUpdate(
                         committedText: finalizedText,
                         volatileText: text

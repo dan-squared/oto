@@ -12,6 +12,17 @@ import Foundation
 /// Success is determined here — never by merely sending a paste event.
 protocol TextInserting: Sendable {
     func insert(_ text: String, into target: TargetApplication) async -> InsertionResult
+    /// Locale-aware insert: SmartSpacing's mid-sentence lowercasing is
+    /// English-only (German capitalizes nouns mid-sentence). Default
+    /// forwards to the locale-less insert for fakes/legacy callers.
+    func insert(_ text: String, into target: TargetApplication, locale: Locale?) async -> InsertionResult
+    /// Snippet-aware insert: voice-triggered snippets skip SmartSpacing's
+    /// mid-sentence lowercasing & trailing-period stripping so saved URLs,
+    /// emails, and signatures land verbatim.
+    func insert(_ text: String, into target: TargetApplication, locale: Locale?, isSnippet: Bool) async -> InsertionResult
+    /// Actual post-SmartSpacing text from the most recent `.inserted` call,
+    /// so `CorrectionWatcher` receives the exact text landed in the field.
+    func lastInsertedText() async -> String?
     /// Guarded undo-last-paste + insert replacement (swap/undo flows). Same
     /// fail-closed contract as insert; reasons name the replacement. The
     /// undo step is unverifiable by nature — callers must only invoke it
@@ -23,6 +34,20 @@ protocol TextInserting: Sendable {
     /// Same fail-closed contract as insert; failure reasons name the
     /// selection so the caller can report honestly.
     func replaceSelection(_ text: String, into target: TargetApplication) async -> InsertionResult
+}
+
+extension TextInserting {
+    func insert(_ text: String, into target: TargetApplication, locale: Locale?) async -> InsertionResult {
+        await insert(text, into: target)
+    }
+
+    func insert(_ text: String, into target: TargetApplication, locale: Locale?, isSnippet: Bool) async -> InsertionResult {
+        await insert(text, into: target, locale: locale)
+    }
+
+    func lastInsertedText() async -> String? {
+        nil
+    }
 }
 
 /// Recording fake for Phase 1 coordinator tests. Asserts which target the

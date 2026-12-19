@@ -26,9 +26,33 @@ nonisolated final class BufferConverter {
     // instances): AVAudioConverter caches are not thread-safe on their own.
     private var converter: AVAudioConverter?
 
+    /// Reusable output buffer strictly for callers that copy samples
+    /// synchronously before the next conversion (`convertIntoScratch`).
+    /// Never returned from `convertBuffer(_:to:)`, because async consumers
+    /// like `AppleSpeechService` retain `AVAudioPCMBuffer` inside
+    /// `AnalyzerInput` across multiple tap callbacks.
+    private var scratchBuffer: AVAudioPCMBuffer?
+
     init() {}
 
+    /// Converts `buffer` to `format`, returning an owned `AVAudioPCMBuffer`
+    /// safe to retain asynchronously (e.g. `SpeechAnalyzer`'s `AnalyzerInput`).
     func convertBuffer(_ buffer: AVAudioPCMBuffer, to format: AVAudioFormat) throws -> AVAudioPCMBuffer {
+        try performConversion(buffer, to: format, reuseScratch: false)
+    }
+
+    /// Converts `buffer` to `format` into a reusable scratch buffer.
+    /// Callers MUST copy all samples synchronously under the same lock before
+    /// the next conversion (e.g. `CohereAudioCollector.feed`).
+    func convertIntoScratch(_ buffer: AVAudioPCMBuffer, to format: AVAudioFormat) throws -> AVAudioPCMBuffer {
+        try performConversion(buffer, to: format, reuseScratch: true)
+    }
+
+    private func performConversion(
+        _ buffer: AVAudioPCMBuffer,
+        to format: AVAudioFormat,
+        reuseScratch: Bool
+    ) throws -> AVAudioPCMBuffer {
         let inputFormat = buffer.format
         guard inputFormat != format else { return buffer }
         guard buffer.frameLength > 0 else { throw ConversionError.failedToCreateBuffer }
@@ -43,13 +67,34 @@ nonisolated final class BufferConverter {
         }
         guard let converter else { throw ConversionError.failedToCreateConverter }
 
+        // A 0 Hz BT device (or a NaN rate) would make the ratio inf/NaN and
+        // trap inside AVAudioFrameCount — fail the buffer instead.
+        guard converter.inputFormat.sampleRate > 0, converter.outputFormat.sampleRate > 0 else {
+            throw ConversionError.failedToCreateBuffer
+        }
         let ratio = converter.outputFormat.sampleRate / converter.inputFormat.sampleRate
-        let estimated = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up))
+        let rawEstimate = (Double(buffer.frameLength) * ratio).rounded(.up)
+        guard rawEstimate.isFinite, rawEstimate > 0, rawEstimate <= Double(UInt32.max - 16) else {
+            throw ConversionError.failedToCreateBuffer
+        }
+        let estimated = AVAudioFrameCount(rawEstimate)
         guard estimated > 0 else { throw ConversionError.failedToCreateBuffer }
         // +16 frames of slack prevents clipping when the resampler filter
         // outputs slightly more frames than the exact sample-rate ratio.
         let capacity = estimated + 16
-        guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else {
+        let output: AVAudioPCMBuffer
+        if reuseScratch,
+           let scratchBuffer, scratchBuffer.format == converter.outputFormat,
+           scratchBuffer.frameCapacity >= capacity
+        {
+            output = scratchBuffer
+            output.frameLength = 0
+        } else if let fresh = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) {
+            if reuseScratch {
+                scratchBuffer = fresh
+            }
+            output = fresh
+        } else {
             throw ConversionError.failedToCreateBuffer
         }
 
@@ -96,5 +141,6 @@ nonisolated final class BufferConverter {
     func reset() {
         converter?.reset()
         converter = nil
+        scratchBuffer = nil
     }
 }

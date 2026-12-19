@@ -355,6 +355,8 @@ final class FlowBarController {
     var currentPillWidth: CGFloat { panel?.currentWidth ?? 0 }
     /// Test hook: active pill content height (0 if panel not yet created).
     var currentPillHeight: CGFloat { panel?.currentHeight ?? 0 }
+    /// Test hook: whether `AudioLevelAnalyzer` is currently armed.
+    var isAnalyzerArmed: Bool { analyzerRecording }
 
     /// Snapshot refresh. Event-driven in production (`start()`), and callable
     /// directly from headless transition tests (`@testable`).
@@ -478,7 +480,8 @@ final class FlowBarController {
         }
 
         syncPermissionModal(state: state)
-        await syncAnalyzer(state: state)
+        let activeStreamingMetrics = resolveStreamingMetrics(state: state, projection: projection)
+        await syncAnalyzer(state: state, streamingActive: activeStreamingMetrics != nil)
         let completedWithInsertion: Bool
         if case .completed(let context) = state {
             completedWithInsertion = await coordinator.didInsert(sessionID: context.id)
@@ -489,7 +492,8 @@ final class FlowBarController {
             state: state,
             projection: projection,
             messageText: shownMessage,
-            completedWithInsertion: completedWithInsertion
+            completedWithInsertion: completedWithInsertion,
+            activeStreamingMetrics: activeStreamingMetrics
         )
     }
 
@@ -506,17 +510,81 @@ final class FlowBarController {
         }
     }
 
-    private func syncAnalyzer(state: DictationState) async {
+    private func syncAnalyzer(state: DictationState, streamingActive: Bool) async {
         let recording: Bool
         if case .recording = state { recording = true } else { recording = false }
-        if recording, !analyzerRecording {
+        // Disarm audio-level analysis while live streaming captions replace the
+        // bars (zero audio-thread RMS waste); re-arm automatically if streaming
+        // disables or clears back to bars.
+        let shouldAnalyze = recording && !streamingActive
+        if shouldAnalyze, !analyzerRecording {
             analyzerRecording = true
             await analyzer.start(box: box, model: model)
-        } else if !recording, analyzerRecording {
+        } else if !shouldAnalyze, analyzerRecording {
             analyzerRecording = false
             // Awaited: post-stop reads are silent, guaranteed.
             await analyzer.stop()
         }
+    }
+
+    func resolveStreamingMetrics(
+        state: DictationState,
+        projection: FlowBarProjection
+    ) -> StreamingCaptionMetrics? {
+        guard case .recording(let context) = state else {
+            resetLiveStreamingState()
+            return nil
+        }
+        // Keep the stabilizer alive on a single transient empty partial for the
+        // same active session so it routes through the 2-frame shorter guard
+        // instead of wiping the visible caption and high-water dimensions.
+        let hasLiveForSession: LiveTranscriptSnapshot? = {
+            guard projection.workText == nil,
+                  LiveStreamingSettings.isEnabled(),
+                  let live = model.liveTranscript,
+                  live.sessionID == context.id,
+                  (!live.isEmpty || liveStabilizedDisplay?.sessionID == context.id)
+            else { return nil }
+            return live
+        }()
+
+        guard let live = hasLiveForSession else {
+            if liveSettleTask != nil || liveStabilizerLastSequence != nil {
+                resetLiveStreamingState()
+            }
+            return nil
+        }
+
+        if liveStabilizerLastSequence != live.sequence || liveStabilizedDisplay?.sessionID != context.id {
+            liveStabilizerLastSequence = live.sequence
+            let stabilized = liveStabilizer.ingest(live)
+            liveStabilizedDisplay = (context.id, stabilized.committed, stabilized.volatile)
+            liveSettleTask?.cancel()
+            liveSettleTask = nil
+            if liveStabilizer.hasPendingUpdate {
+                let targetSessionID = context.id
+                liveSettleTask = Task { [weak self] in
+                    try? await Task.sleep(for: LiveTranscriptStabilizer.settleDelay)
+                    guard !Task.isCancelled, let self else { return }
+                    self.liveSettleTask = nil
+                    if let flushed = self.liveStabilizer.flushSettledTail(for: targetSessionID) {
+                        self.liveStabilizedDisplay = (targetSessionID, flushed.committed, flushed.volatile)
+                        self.triggerRefresh()
+                    }
+                }
+            }
+        }
+
+        guard let display = liveStabilizedDisplay,
+              display.sessionID == context.id,
+              (!display.committed.isEmpty || !display.volatile.isEmpty)
+        else { return nil }
+
+        let measured = StreamingCaptionLayout.measure(
+            committed: display.committed,
+            volatile: display.volatile
+        )
+        return measured.lineCount > 0 ? measured : nil
     }
 
     // MARK: - Panel show/resize/hide
@@ -525,13 +593,9 @@ final class FlowBarController {
         state: DictationState,
         projection: FlowBarProjection,
         messageText: String?,
-        completedWithInsertion: Bool
+        completedWithInsertion: Bool,
+        activeStreamingMetrics: StreamingCaptionMetrics?
     ) {
-        if case .recording = state {
-            // Keep per-session live stabilizer and high-water dimensions active.
-        } else {
-            resetLiveStreamingState()
-        }
         // v6 vanish path: no end-state pixels. The first hidden poll after a
         // visible state melts the loader straight out (generation-guarded);
         // later hidden polls are no-ops. Live work with no dictation state
@@ -609,51 +673,6 @@ final class FlowBarController {
         if isMicDenied(), projection.workText == nil, projection.state != .message {
             panel?.hide()
             return
-        }
-        let activeStreamingMetrics: StreamingCaptionMetrics?
-        if case .recording(let context) = state,
-           projection.workText == nil,
-           LiveStreamingSettings.isEnabled(),
-           let live = model.liveTranscript,
-           live.sessionID == context.id,
-           !live.isEmpty
-        {
-            if liveStabilizerLastSequence != live.sequence || liveStabilizedDisplay?.sessionID != context.id {
-                liveStabilizerLastSequence = live.sequence
-                let stabilized = liveStabilizer.ingest(live)
-                liveStabilizedDisplay = (context.id, stabilized.committed, stabilized.volatile)
-                liveSettleTask?.cancel()
-                liveSettleTask = nil
-                if liveStabilizer.hasPendingUpdate {
-                    let targetSessionID = context.id
-                    liveSettleTask = Task { [weak self] in
-                        try? await Task.sleep(for: LiveTranscriptStabilizer.settleDelay)
-                        guard !Task.isCancelled, let self else { return }
-                        self.liveSettleTask = nil
-                        if let flushed = self.liveStabilizer.flushSettledTail(for: targetSessionID) {
-                            self.liveStabilizedDisplay = (targetSessionID, flushed.committed, flushed.volatile)
-                            self.triggerRefresh()
-                        }
-                    }
-                }
-            }
-            if let display = liveStabilizedDisplay,
-               display.sessionID == context.id,
-               (!display.committed.isEmpty || !display.volatile.isEmpty)
-            {
-                let measured = StreamingCaptionLayout.measure(
-                    committed: display.committed,
-                    volatile: display.volatile
-                )
-                activeStreamingMetrics = measured.lineCount > 0 ? measured : nil
-            } else {
-                activeStreamingMetrics = nil
-            }
-        } else {
-            if liveSettleTask != nil || liveStabilizerLastSequence != nil {
-                resetLiveStreamingState()
-            }
-            activeStreamingMetrics = nil
         }
 
         let width: CGFloat

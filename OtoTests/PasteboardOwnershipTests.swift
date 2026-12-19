@@ -103,6 +103,33 @@ struct PasteboardOwnershipTests {
         #expect(saved[0][.tiff] == nil)
     }
 
+    @Test func captureDetailedFlagsBudgetTruncationAndRestoreSkips() {
+        let board = scratchBoard()
+        board.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(Data(repeating: 0x41, count: 64), forType: .string)
+        item.setData(Data(repeating: 0x42, count: 1024), forType: .tiff)
+        board.writeObjects([item])
+        let result = PasteboardSnapshot.captureDetailed(board, maxTotalBytes: 256)
+        #expect(result.wasTruncatedOrSkipped)
+        // Restore of a truncated snapshot must leave the board untouched.
+        board.clearContents()
+        board.setString("live contents", forType: .string)
+        PasteboardSnapshot.restore(result, to: board)
+        #expect(board.string(forType: .string) == "live contents")
+    }
+
+    @Test func captureDetailedFlagsPromisedFileTypes() {
+        let board = scratchBoard()
+        board.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(Data("file:///tmp/x".utf8), forType: NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url"))
+        board.writeObjects([item])
+        let result = PasteboardSnapshot.captureDetailed(board)
+        #expect(result.items.isEmpty)
+        #expect(result.wasTruncatedOrSkipped)
+    }
+
     @Test func shouldPreserveFlavorSkipsSystemTranslatedWhenAuthoritativePresent() {
         let translated = PasteboardSnapshot.systemTranslatedFlag
         #expect(PasteboardSnapshot.shouldPreserveFlavor(flags: [], hasAuthoritativeFlavor: true))

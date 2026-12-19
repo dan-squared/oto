@@ -91,14 +91,24 @@ enum MorphCurve {
 /// so the silhouette never travels — it only opens.
 enum MorphGeometry {
     /// Surface rect at eased `progress` (0 = pill, 1 = card).
+    /// Interpolates both center X and the slot anchor edge smoothly when pill
+    /// and card origins differ, while remaining identical when centered.
     nonisolated static func rect(
         pill: NSRect, card: NSRect, position: FlowBarPosition, progress: Double
     ) -> NSRect {
         let t = CGFloat(min(1, max(0, progress)))
         let width = pill.width + (card.width - pill.width) * t
         let height = pill.height + (card.height - pill.height) * t
-        let y: CGFloat = position == .top ? card.maxY - height : card.minY
-        return NSRect(x: card.midX - width / 2, y: y, width: width, height: height)
+        let midX = pill.midX + (card.midX - pill.midX) * t
+        let y: CGFloat
+        switch position {
+        case .top:
+            let maxY = pill.maxY + (card.maxY - pill.maxY) * t
+            y = maxY - height
+        case .bottom:
+            y = pill.minY + (card.minY - pill.minY) * t
+        }
+        return NSRect(x: midX - width / 2, y: y, width: width, height: height)
     }
 
     /// Corner radius at `progress`: the pill is a capsule (height / 2), the

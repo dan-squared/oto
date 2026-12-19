@@ -16,6 +16,7 @@
 //
 
 import Foundation
+import Synchronization
 
 nonisolated enum TechTermsCorrector: Sendable {
     private struct Term: Sendable {
@@ -222,15 +223,10 @@ nonisolated enum TechTermsCorrector: Sendable {
         guard lang == "en" else { return text }
 
         // User-listed terms override built-in spellings when their letters match.
-        var userByLetters: [String: String] = [:]
-        for term in userVocabulary {
-            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let key = trimmed.lowercased().filter(\.isLetter)
-            if !key.isEmpty, userByLetters[key] == nil {
-                userByLetters[key] = trimmed
-            }
-        }
+        // Keyed on ALPHANUMERICS (letters-only keys collapsed "oauth2" onto
+        // "oauth", corrupting both). Cached single-entry by exact vocabulary
+        // array: rebuilt from scratch on every dictation otherwise.
+        let userByLetters = Self.cachedUserByLetters(userVocabulary)
 
         let protectedRanges = findProtectedRanges(in: text)
         let tokens = tokenize(text, protectedRanges: protectedRanges)
@@ -288,11 +284,23 @@ nonisolated enum TechTermsCorrector: Sendable {
             // 3. Single-token unambiguous recase ("github" -> "GitHub", "apis" -> "APIs").
             if let replacement = matchSingleToken(token, userByLetters: userByLetters) {
                 if replacement != token.core {
+                    // Dotted acronym mid-sentence ("a.p.i. keys" or "a.p.i., which"):
+                    // drop the leading abbreviation dot while keeping any following
+                    // punctuation (e.g. comma), unless it ends the sentence.
+                    let trailAfterAbbrevDot: String
+                    if token.core.contains("."), token.trailPunct.hasPrefix(".") {
+                        let rest = String(token.trailPunct.dropFirst())
+                        let endsSentence = rest.isEmpty
+                            && (i + 1 >= tokens.count || tokens[i + 1].core.first?.isLowercase != true)
+                        trailAfterAbbrevDot = endsSentence ? token.trailPunct : rest
+                    } else {
+                        trailAfterAbbrevDot = token.trailPunct
+                    }
                     output.append(contentsOf: text[cursor..<token.range.lowerBound])
                     output.append(token.leadPunct)
                     output.append(replacement)
                     output.append(token.possessive)
-                    output.append(token.trailPunct)
+                    output.append(trailAfterAbbrevDot)
                     cursor = token.range.upperBound
                 }
             }
@@ -315,7 +323,7 @@ nonisolated enum TechTermsCorrector: Sendable {
         var map: [String: [(tokens: [String], written: String, lettersKey: String)]] = [:]
         for phrase in multiWordPhrases {
             guard let first = phrase.tokens.first else { continue }
-            let key = phrase.written.lowercased().filter(\.isLetter)
+            let key = phrase.written.lowercased().filter { $0.isLetter || $0.isNumber }
             map[first, default: []].append((phrase.tokens, phrase.written, key))
         }
         return map
@@ -438,11 +446,36 @@ nonisolated enum TechTermsCorrector: Sendable {
 
     // MARK: - Tokenization & span protection
 
-    private static func findProtectedRanges(in text: String) -> [Range<String.Index>] {
-        // Fast skip: protected spans require at least one of `, :, @, / or mid-token .
-        let hasMarker = text.utf8.contains { b in
-            b == 0x60 || b == 0x3A || b == 0x40 || b == 0x2F || b == 0x2E
+    /// Single-entry cache for the user-vocabulary letters map, keyed by the
+    /// exact vocabulary array (equality is cheap vs. rebuilding per call).
+    private static let userByLettersCache = Mutex<(vocabulary: [String], map: [String: String])?>(nil)
+
+    private static func cachedUserByLetters(_ vocabulary: [String]) -> [String: String] {
+        if let hit = userByLettersCache.withLock({ $0 }), hit.vocabulary == vocabulary {
+            return hit.map
         }
+        var map: [String: String] = [:]
+        for term in vocabulary {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Single-token entries only: collapsing multi-word replacements
+            // ("foo bar" -> "foobar") would falsely rewrite unrelated single tokens.
+            guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { continue }
+            let key = trimmed.lowercased().filter { $0.isLetter || $0.isNumber }
+            if !key.isEmpty, map[key] == nil {
+                map[key] = trimmed
+            }
+        }
+        userByLettersCache.withLock { $0 = (vocabulary, map) }
+        return map
+    }
+
+    private static func findProtectedRanges(in text: String) -> [Range<String.Index>] {
+        // Fast skip: protected spans require at least one of `, :, @, / or "www.".
+        // Bare `.` is intentionally excluded because it appears in nearly every
+        // sentence and previously vetoed dotted acronyms like "a.p.i.".
+        let hasMarker = text.utf8.contains { b in
+            b == 0x60 || b == 0x3A || b == 0x40 || b == 0x2F
+        } || text.contains("www.") || text.contains("WWW.")
         guard hasMarker else { return [] }
         let nsText = text as NSString
         let full = NSRange(location: 0, length: nsText.length)

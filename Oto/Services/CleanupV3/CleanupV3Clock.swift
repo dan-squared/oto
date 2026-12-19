@@ -161,6 +161,10 @@ nonisolated enum CleanupV3Clock {
 
     /// Formats clocks while preserving untouched whitespace, including v3 atoms (`clock.rs::format_text`).
     static func formatText(_ text: String) -> String {
+        // Digit fast-skip BEFORE tokenizing: clockTimes and the range
+        // rewrite both require ASCII digits, so digit-free text (the
+        // overwhelming majority) returns untouched without span building.
+        guard text.utf8.contains(where: { $0 >= 0x30 && $0 <= 0x39 }) else { return text }
         var spans: [(range: Range<String.Index>, raw: String)] = []
         var cursor = text.startIndex
         while cursor < text.endIndex {

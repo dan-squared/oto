@@ -14,6 +14,43 @@
 import ApplicationServices
 import Foundation
 import SwiftUI
+import Synchronization
+
+/// One-shot cancellation-safe signal for `SettingsUIState.runPrepare()`.
+/// Unblocks immediately on task completion, `cancelPrepare()`, OR caller task
+/// cancellation even if `AssetInstallationRequest.downloadAndInstall()` stalls
+/// and ignores cancellation.
+private nonisolated final class PrepareWaitSignal: Sendable {
+    private let state = Mutex<(fired: Bool, continuation: CheckedContinuation<Void, Never>?)>((false, nil))
+
+    func wait() async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let shouldResume = state.withLock { s -> Bool in
+                    if s.fired { return true }
+                    s.continuation = continuation
+                    return false
+                }
+                if shouldResume {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            fire()
+        }
+    }
+
+    func fire() {
+        let cont = state.withLock { s -> CheckedContinuation<Void, Never>? in
+            guard !s.fired else { return nil }
+            s.fired = true
+            let c = s.continuation
+            s.continuation = nil
+            return c
+        }
+        cont?.resume()
+    }
+}
 
 /// The one remedy a permission status has. Kept as a type so the row's single
 /// control and its label can never disagree about whether there is an action.
@@ -76,8 +113,8 @@ final class SettingsUIState {
     private var speechRefreshGeneration = 0
     private var prepareTask: Task<Void, Never>?
     private var prepareStallTask: Task<Void, Never>?
+    private var prepareSignal: PrepareWaitSignal?
     private var prepareGeneration = 0
-    private var prepareContinuation: CheckedContinuation<Void, Never>?
     private var micRefreshGeneration = 0
     private var hasLoadedOnce = false
     private var lastHeavyRefresh: Date?
@@ -140,6 +177,18 @@ final class SettingsUIState {
                 self.refreshPermissions()
             }
         }
+    }
+
+    isolated deinit {
+        prepareSignal?.fire()
+        prepareSignal = nil
+        speechRefreshTask?.cancel()
+        cohereObserveTask?.cancel()
+        cleanupV3ObserveTask?.cancel()
+        axObserveTask?.cancel()
+        axPollTask?.cancel()
+        prepareTask?.cancel()
+        prepareStallTask?.cancel()
     }
 
     /// Refreshes permissions, microphones, and speech readiness without
@@ -324,13 +373,13 @@ final class SettingsUIState {
     private func startSpeechRefreshTask() -> Task<Void, Never> {
         speechRefreshGeneration += 1
         let generation = speechRefreshGeneration
-        let task = Task {
+        let task = Task { [weak self] in
             defer {
-                if self.speechRefreshGeneration == generation {
+                if let self, self.speechRefreshGeneration == generation {
                     self.speechRefreshTask = nil
                 }
             }
-            await self.performSpeechRefresh(generation: generation)
+            await self?.performSpeechRefresh(generation: generation)
         }
         speechRefreshTask = task
         return task
@@ -378,7 +427,12 @@ final class SettingsUIState {
         let stallNote = "Waiting on macOS to start the download…"
 
         let condition = await networkConditionProvider()
-        guard generation == prepareGeneration, isPreparing else { return }
+        guard !Task.isCancelled, generation == prepareGeneration, isPreparing else {
+            if generation == prepareGeneration {
+                isPreparing = false
+            }
+            return
+        }
         if condition == .constrained {
             prepareFeedback = constrainedNote
         }
@@ -400,8 +454,13 @@ final class SettingsUIState {
             prepareStallTask = nil
         }
 
+        let signal = PrepareWaitSignal()
+        prepareSignal?.fire()
+        prepareSignal = signal
+
         let handler = prepareHandler
         let task = Task { [weak self] in
+            defer { signal.fire() }
             let outcome = await handler { [weak self] progress in
                 Task { @MainActor [weak self] in
                     guard let self,
@@ -444,21 +503,21 @@ final class SettingsUIState {
             await self.refreshSpeech()
             if self.prepareGeneration == generation {
                 self.isPreparing = false
-                self.finishPrepareWaiter()
+                if self.prepareSignal === signal {
+                    self.prepareSignal = nil
+                }
             }
         }
         prepareTask = task
 
-        await withCheckedContinuation { continuation in
-            if prepareGeneration != generation || !isPreparing {
-                continuation.resume()
-            } else {
-                // Defensively resume any stale waiter before storing the new one.
-                if let prior = prepareContinuation {
-                    prepareContinuation = nil
-                    prior.resume()
-                }
-                prepareContinuation = continuation
+        await withTaskCancellationHandler {
+            await signal.wait()
+        } onCancel: {
+            signal.fire()
+            task.cancel()
+            Task { @MainActor [weak self] in
+                guard let self, self.prepareGeneration == generation else { return }
+                self.cancelPrepare()
             }
         }
     }
@@ -472,13 +531,9 @@ final class SettingsUIState {
         prepareProgress = nil
         prepareFeedback = nil
         isPreparing = false
-        finishPrepareWaiter()
-    }
-
-    private func finishPrepareWaiter() {
-        let continuation = prepareContinuation
-        prepareContinuation = nil
-        continuation?.resume()
+        let sig = prepareSignal
+        prepareSignal = nil
+        sig?.fire()
     }
 
     /// Just-in-time mic grant for the Allow buttons (moved from panes).

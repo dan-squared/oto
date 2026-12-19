@@ -83,9 +83,9 @@ struct InsertionTimings: Equatable, Sendable {
     var deliveryBudget: UInt64 = 500_000_000
     var deliveryPerKB: UInt64 = 15_000_000
     var deliveryBudgetCap: UInt64 = 1_500_000_000
-    var deliveryPoll: UInt64 = 15_000_000
+    var deliveryPoll: UInt64 = 5_000_000
     /// Gap between the four Cmd-V sub-events.
-    var keyStep: UInt64 = 10_000_000
+    var keyStep: UInt64 = 5_000_000
 }
 
 /// The live edge, injected so tests script every gate without hardware.
@@ -163,7 +163,14 @@ struct InsertionEvents: Sendable {
             postPaste: { await Self.postFullCommandV(key: PasteKeycodeResolver.keyCode(for: "v")) },
             postCopy: { await Self.postFullCommandV(key: PasteKeycodeResolver.keyCode(for: "c")) },
             postUndo: { await Self.postFullCommandV(key: PasteKeycodeResolver.keyCode(for: "z")) },
-            typeText: { text in DirectTextTyping.postBurst(text) },
+            // Off-main: a long burst posts hundreds of CGEvents; keep the
+            // runloop free while the awaited detached task still orders
+            // completion before the caller proceeds.
+            typeText: { text in
+                await Task.detached(priority: .userInitiated) {
+                    DirectTextTyping.postBurst(text)
+                }.value
+            },
             prefersDirectTyping: { pid in ChromiumRaceDetector.shouldTypeInsteadOfPaste(pid: pid) },
             charBeforeCaret: { pid in
                 guard SmartSpacing.isEnabled() else { return nil }
@@ -340,25 +347,27 @@ final class RealTextInsertion: TextInserting {
     /// Insertion trail: gates, reactivate attempts, restores. Pids and bundle
     /// IDs only — transcript text is never logged.
     private let log = Logger(subsystem: "app.Oto", category: "insertion")
-    /// Tracks an in-flight delayed clipboard restore so overlapping insertions
-    /// within the 500 ms restore window reuse the user's true original
-    /// clipboard instead of snapshotting our own transient dictation text.
-    private var pendingRestoreTask: Task<Void, Never>?
-    private var pendingRestoreSaved: [[NSPasteboard.PasteboardType: Data]]?
-    private var pendingRestoreReceipt: PasteboardReceipt?
+    /// Shared clipboard-restore coordinator (also shared with `LiveSelectionGrabber`
+    /// in production) so overlapping dictation/transform operations preserve the
+    /// user's true original clipboard.
+    private let clipboardOwner: SharedClipboardOwner
+    /// Exact post-SmartSpacing text from the latest successful `.inserted` call.
+    private var lastFormattedInsertedText: String?
 
     init(
         events: InsertionEvents = .live,
         timings: InsertionTimings = InsertionTimings(),
         pasteboard: NSPasteboard = .general,
         focusCheck: any FocusChecking = LiveFocusCheck(),
-        deliveryCheck: any DeliveryChecking = LiveDeliveryCheck()
+        deliveryCheck: any DeliveryChecking = LiveDeliveryCheck(),
+        clipboardOwner: SharedClipboardOwner = SharedClipboardOwner()
     ) {
         self.events = events
         self.timings = timings
         self.pasteboard = pasteboard
         self.focusCheck = focusCheck
         self.deliveryCheck = deliveryCheck
+        self.clipboardOwner = clipboardOwner
     }
 
     /// Minimum restore floor (50 ms) when delivery reported `.landed` via caret
@@ -366,6 +375,23 @@ final class RealTextInsertion: TextInserting {
     nonisolated static let caretOnlyRestoreFloorNs: UInt64 = 50_000_000
 
     func insert(_ text: String, into target: TargetApplication) async -> InsertionResult {
+        await insert(text, into: target, locale: nil, isSnippet: false)
+    }
+
+    func insert(_ text: String, into target: TargetApplication, locale: Locale?) async -> InsertionResult {
+        await insert(text, into: target, locale: locale, isSnippet: false)
+    }
+
+    func lastInsertedText() async -> String? {
+        lastFormattedInsertedText
+    }
+
+    func insert(
+        _ text: String,
+        into target: TargetApplication,
+        locale: Locale?,
+        isSnippet: Bool
+    ) async -> InsertionResult {
         // Same gates, same tail, same words as always — now shared so
         // replaceLast cannot drift from the proven policy. Covered by the
         // unchanged 02 recovery table.
@@ -381,7 +407,12 @@ final class RealTextInsertion: TextInserting {
                 let context = await Task.detached(priority: .userInitiated) {
                     contextProvider(pid)
                 }.value
-                formatted = SmartSpacing.apply(to: text, context: context)
+                formatted = SmartSpacing.apply(
+                    to: text,
+                    context: context,
+                    locale: locale,
+                    preserveCaseAndPunctuation: isSnippet
+                )
             } else {
                 let provider = events.charBeforeCaret
                 let previous = await Task.detached(priority: .userInitiated) {
@@ -393,14 +424,26 @@ final class RealTextInsertion: TextInserting {
                 )
             }
             if let direct = await postDirectIfPreferred(formatted, pid: pid, context: .insert) {
+                if case .inserted = direct { lastFormattedInsertedText = formatted }
                 return direct
             }
             let saved = captureOriginalClipboard()
+            // Never wipe a >20 MB or promised-file clipboard when direct
+            // Unicode typing is available to deliver the text without touching
+            // the pasteboard at all.
+            if saved.wasTruncatedOrSkipped,
+               let direct = await postDirectUnconditionally(formatted, pid: pid, context: .insert)
+            {
+                if case .inserted = direct { lastFormattedInsertedText = formatted }
+                return direct
+            }
             let receipt = placeOnClipboard(formatted)
-            return await postPlacedText(
+            let result = await postPlacedText(
                 formatted, pid: pid, saved: saved, receipt: receipt, context: .insert,
                 caretOpaque: caretOpaque
             )
+            if case .inserted = result { lastFormattedInsertedText = formatted }
+            return result
         }
     }
 
@@ -472,7 +515,21 @@ final class RealTextInsertion: TextInserting {
         pid: pid_t,
         context: PostContext
     ) async -> InsertionResult? {
-        guard events.prefersDirectTyping(pid), let typeText = events.typeText else {
+        guard events.typeText != nil else { return nil }
+        let check = events.prefersDirectTyping
+        let prefersDirect = await Task.detached(priority: .userInitiated) {
+            check(pid)
+        }.value
+        guard prefersDirect else { return nil }
+        return await postDirectUnconditionally(text, pid: pid, context: context)
+    }
+
+    private func postDirectUnconditionally(
+        _ text: String,
+        pid: pid_t,
+        context: PostContext
+    ) async -> InsertionResult? {
+        guard let typeText = events.typeText else {
             return nil
         }
         guard events.frontmostPID() == pid else {
@@ -633,11 +690,14 @@ final class RealTextInsertion: TextInserting {
     /// failure copy differs per context.
     private func postPlacedText(
         _ text: String, pid: pid_t,
-        saved: [[NSPasteboard.PasteboardType: Data]],
+        saved: PasteboardSnapshot.CaptureResult,
         receipt: PasteboardReceipt, context: PostContext,
         caretOpaque: Bool
     ) async -> InsertionResult {
-        await events.sleep(timings.prePasteDelay)
+        // One poll tick only: waitForClipboard below polls visibility with a
+        // 300 ms budget — the old blind 30 ms pre-sleep was pure latency
+        // whenever the write landed instantly (the common case).
+        await events.sleep(min(timings.prePasteDelay, timings.verifyPoll))
 
         guard await waitForClipboard(text: text, marker: receipt.marker) else {
             log.error("verify: clipboard write never visible, failing closed")
@@ -770,6 +830,10 @@ final class RealTextInsertion: TextInserting {
         // anything else keeps the configured grace.
         if delivery.outcome == .landed, delivery.characterCountGrew {
             restoreNow(saved: saved, receipt: receipt)
+        } else if delivery.outcome == .landed {
+            // Caret-only landing: the 50 ms floor covers async readers
+            // without holding the user's clipboard hostage for the full grace.
+            scheduleRestore(saved: saved, receipt: receipt, delay: Self.caretOnlyRestoreFloorNs)
         } else {
             scheduleRestore(saved: saved, receipt: receipt)
         }
@@ -799,6 +863,10 @@ final class RealTextInsertion: TextInserting {
         case refusedNoAccessibility
         case refusedPostingBlocked
         case refusedOtoFrontmost
+        /// Focus left the app that was frontmost when the retry began
+        /// (the user switched apps mid-probe) — distinct from Oto itself
+        /// being frontmost so the recovery UI can name the right cause.
+        case focusChanged
         case clipboardUnavailable
         case pasteFailed
         /// The post was delivered but the caret proved nothing moved.
@@ -809,6 +877,7 @@ final class RealTextInsertion: TextInserting {
             case (.posted, .posted), (.refusedNoAccessibility, .refusedNoAccessibility),
                  (.refusedPostingBlocked, .refusedPostingBlocked),
                  (.refusedOtoFrontmost, .refusedOtoFrontmost),
+                 (.focusChanged, .focusChanged),
                  (.clipboardUnavailable, .clipboardUnavailable), (.pasteFailed, .pasteFailed),
                  (.notDelivered, .notDelivered):
                 return true
@@ -835,16 +904,22 @@ final class RealTextInsertion: TextInserting {
         let frontPID = events.frontmostPID()
         let frontBundleID = events.frontmostBundleID()
         log.info("retry: posting to frontmost \(frontBundleID ?? "?", privacy: .public) (\(frontPID ?? -1, privacy: .public))")
-        if let frontPID, events.prefersDirectTyping(frontPID), let typeText = events.typeText {
-            if await typeText(text) {
-                log.info("retry: posted direct Unicode burst to target \(frontPID, privacy: .public) chars=\(text.count, privacy: .public)")
-                return .posted
+        if let frontPID, let typeText = events.typeText {
+            let check = events.prefersDirectTyping
+            let prefersDirect = await Task.detached(priority: .userInitiated) {
+                check(frontPID)
+            }.value
+            if prefersDirect {
+                if await typeText(text) {
+                    log.info("retry: posted direct Unicode burst to target \(frontPID, privacy: .public) chars=\(text.count, privacy: .public)")
+                    return .posted
+                }
+                return .pasteFailed
             }
-            return .pasteFailed
         }
         let saved = captureOriginalClipboard()
         let receipt = placeOnClipboard(text)
-        await events.sleep(timings.prePasteDelay)
+        await events.sleep(min(timings.prePasteDelay, timings.verifyPoll))
         guard await waitForClipboard(text: text, marker: receipt.marker) else {
             restoreIfStillOwned(saved: saved, receipt: receipt)
             return .clipboardUnavailable
@@ -865,7 +940,7 @@ final class RealTextInsertion: TextInserting {
         else {
             log.error("retry: focus moved away during probe, failing closed")
             restoreIfStillOwned(saved: saved, receipt: receipt)
-            return .refusedOtoFrontmost
+            return events.otoFrontmost() ? .refusedOtoFrontmost : .focusChanged
         }
         PasteKeycodeResolver.warmLayoutCacheOnMainThread()
         guard await events.postPaste() else {
@@ -883,6 +958,8 @@ final class RealTextInsertion: TextInserting {
         log.info("retry: delivery=\(String(describing: delivery.outcome), privacy: .public) grew=\(delivery.characterCountGrew, privacy: .public) elapsed=\(elapsedMs, privacy: .public)ms caretOpaque=\(caretOpaque, privacy: .public)")
         if delivery.outcome == .landed, delivery.characterCountGrew {
             restoreNow(saved: saved, receipt: receipt)
+        } else if delivery.outcome == .landed {
+            scheduleRestore(saved: saved, receipt: receipt, delay: Self.caretOnlyRestoreFloorNs)
         } else {
             scheduleRestore(saved: saved, receipt: receipt)
         }
@@ -909,7 +986,7 @@ final class RealTextInsertion: TextInserting {
     /// Guarded synchronous restore for early-failure paths: never clobbers a
     /// concurrent user copy that landed before the failure triggered.
     private func restoreIfStillOwned(
-        saved: [[NSPasteboard.PasteboardType: Data]],
+        saved: PasteboardSnapshot.CaptureResult,
         receipt: PasteboardReceipt
     ) {
         guard receipt.stillOwned(by: pasteboard) else { return }
@@ -1008,7 +1085,7 @@ final class RealTextInsertion: TextInserting {
         let sleep = events.sleep
         let clock = ContinuousClock()
         let started = clock.now
-        let result = await Task.detached(priority: .utility) {
+        let result = await Task.detached(priority: .userInitiated) {
             await DeliveryVerification.verifyDetailed(
                 probe: probe, budget: budget, poll: poll, sleep: sleep
             )
@@ -1057,7 +1134,7 @@ final class RealTextInsertion: TextInserting {
     }
 
     private func restoreNow(
-        saved: [[NSPasteboard.PasteboardType: Data]], receipt: PasteboardReceipt
+        saved: PasteboardSnapshot.CaptureResult, receipt: PasteboardReceipt
     ) {
         scheduleRestore(saved: saved, receipt: receipt, delay: 0)
     }
@@ -1069,51 +1146,22 @@ final class RealTextInsertion: TextInserting {
     /// Captures the user's true original clipboard, reusing any pending
     /// delayed restore snapshot if the pasteboard still holds our previous
     /// transient dictation text.
-    private func captureOriginalClipboard() -> [[NSPasteboard.PasteboardType: Data]] {
-        if let pendingSaved = pendingRestoreSaved,
-           let pendingReceipt = pendingRestoreReceipt,
-           pendingReceipt.stillOwned(by: pasteboard)
-        {
-            pendingRestoreTask?.cancel()
-            pendingRestoreTask = nil
-            pendingRestoreSaved = nil
-            pendingRestoreReceipt = nil
-            return pendingSaved
-        }
-        pendingRestoreTask?.cancel()
-        pendingRestoreTask = nil
-        pendingRestoreSaved = nil
-        pendingRestoreReceipt = nil
-        return PasteboardSnapshot.capture(pasteboard)
+    private func captureOriginalClipboard() -> PasteboardSnapshot.CaptureResult {
+        clipboardOwner.adoptOrCapture(from: pasteboard)
     }
 
     private func scheduleRestore(
-        saved: [[NSPasteboard.PasteboardType: Data]],
+        saved: PasteboardSnapshot.CaptureResult,
         receipt: PasteboardReceipt,
         delay: UInt64? = nil
     ) {
-        let pasteboard = pasteboard
-        let delay = delay ?? timings.restoreDelay
-        let sleep = events.sleep
-        pendingRestoreTask?.cancel()
-        pendingRestoreSaved = saved
-        pendingRestoreReceipt = receipt
-        pendingRestoreTask = Task { [weak self] in
-            await sleep(delay)
-            guard !Task.isCancelled else { return }
-            if let self, self.pendingRestoreReceipt?.marker == receipt.marker {
-                self.pendingRestoreTask = nil
-                self.pendingRestoreSaved = nil
-                self.pendingRestoreReceipt = nil
-            }
-            guard InsertionDecision.shouldRestore(
-                wroteChangeCount: receipt.changeCount,
-                wroteMarker: receipt.marker,
-                currentChangeCount: pasteboard.changeCount,
-                currentMarker: pasteboard.string(forType: PasteboardReceipt.markerType)
-            ) else { return }
-            PasteboardSnapshot.restore(saved, to: pasteboard)
-        }
+        clipboardOwner.scheduleRestore(
+            saved: saved,
+            receipt: receipt,
+            to: pasteboard,
+            delay: delay ?? timings.restoreDelay,
+            sleep: events.sleep
+        )
     }
 }
 
@@ -1257,9 +1305,16 @@ enum DirectTextTyping: Sendable {
                       let shiftUp = CGEvent(keyboardEventSource: source, virtualKey: shiftKey, keyDown: false)
                 else { return false }
                 shiftDown.type = .flagsChanged
-                shiftDown.flags = .maskShift
-                retDown.flags = .maskShift
-                retUp.flags = .maskShift
+                // Stamp NX_DEVICELSHIFTKEYMASK (0x0000_0002, IOLLEvent.h:254)
+                // alongside .maskShift: a private-state CGEventSource starts
+                // with zero device bits, and Chromium/Electron composers check
+                // the device-dependent Shift bit to distinguish Shift+Return
+                // (newline) from plain Return (send).
+                let deviceLeftShift = CGEventFlags(rawValue: 0x0000_0002)
+                let shiftFlags = shiftDown.flags.union(.maskShift).union(deviceLeftShift)
+                shiftDown.flags = shiftFlags
+                retDown.flags = shiftFlags
+                retUp.flags = shiftFlags
                 shiftUp.type = .flagsChanged
                 shiftUp.flags = []
                 for ev in [shiftDown, retDown, retUp, shiftUp] {
@@ -1320,18 +1375,31 @@ enum SmartSpacing: Sendable {
     }
 
     /// Full cursor-aware spacing + mid-sentence adaptation.
-    nonisolated static func apply(to text: String, context: CaretContext?) -> String {
+    /// `locale == nil` keeps the legacy English-only heuristic; a known
+    /// non-English locale skips mid-sentence lowercasing entirely (German
+    /// capitalizes nouns mid-sentence — lowercasing corrupts them).
+    /// `preserveCaseAndPunctuation` skips mid-sentence lowercasing and
+    /// trailing-period stripping for verbatim voice-triggered snippets.
+    nonisolated static func apply(
+        to text: String,
+        context: CaretContext?,
+        locale: Locale? = nil,
+        preserveCaseAndPunctuation: Bool = false
+    ) -> String {
         guard !text.isEmpty, let context else { return text }
 
         var adapted = text
         let midSentence = isMidSentence(prefix: context.prefix)
-        if midSentence {
-            adapted = lowercaseLeadingWordIfAppropriate(adapted)
+        if midSentence && !preserveCaseAndPunctuation {
+            let language = locale?.language.languageCode?.identifier.lowercased()
+            if language == nil || language == "en" {
+                adapted = lowercaseLeadingWordIfAppropriate(adapted)
+            }
         }
 
         let sameLineSuffix = sameLineFollowingText(context.suffix)
         let hasTextAfterCaret = sameLineSuffix.contains { !$0.isWhitespace }
-        if midSentence && hasTextAfterCaret {
+        if midSentence && hasTextAfterCaret && !preserveCaseAndPunctuation {
             adapted = stripSingleTrailingPeriod(adapted)
         }
 
@@ -1471,18 +1539,34 @@ enum SmartSpacing: Sendable {
               AXIsProcessTrusted()
         else { return nil }
 
+        func focusedElement(from root: AXUIElement) -> AXUIElement? {
+            AXUIElementSetMessagingTimeout(root, axTimeoutSeconds)
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(
+                root, kAXFocusedUIElementAttribute as CFString, &raw
+            ) == .success,
+                let raw,
+                CFGetTypeID(raw) == AXUIElementGetTypeID()
+            else { return nil }
+            return unsafeDowncast(raw, to: AXUIElement.self)
+        }
+
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, axTimeoutSeconds)
-
-        var focusedRaw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            app, kAXFocusedUIElementAttribute as CFString, &focusedRaw
-        ) == .success,
-            let raw = focusedRaw,
-            CFGetTypeID(raw) == AXUIElementGetTypeID()
-        else { return nil }
-
-        let focused = unsafeDowncast(raw, to: AXUIElement.self)
+        var focused = focusedElement(from: app)
+        if focused == nil {
+            // Some apps answer the system-wide read but not their own
+            // app-element focused read (same Shape D asymmetry the focus
+            // gate reconciles). Accept the system-wide element ONLY when
+            // its owner pid verifies — never inspect another app's caret.
+            let wide = AXUIElementCreateSystemWide()
+            if let wideFocused = focusedElement(from: wide) {
+                var owner: pid_t = 0
+                if AXUIElementGetPid(wideFocused, &owner) == .success, owner == pid {
+                    focused = wideFocused
+                }
+            }
+        }
+        guard let focused else { return nil }
         AXUIElementSetMessagingTimeout(focused, axTimeoutSeconds)
 
         // One batched IPC for role/subrole/selection/document length.

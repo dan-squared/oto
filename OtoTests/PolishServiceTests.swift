@@ -34,8 +34,12 @@ struct PolishServiceTests {
         let fake = FakePolishService()
         fake.chunks = ["Clean", "Clean up", "Clean up."]
         var got: [String] = []
-        for await snapshot in fake.streamCleanup("raw", job: .cleanup(.light)) {
-            got.append(snapshot)
+        do {
+            for try await snapshot in fake.streamCleanup("raw", job: .cleanup(.light)) {
+                got.append(snapshot)
+            }
+        } catch {
+            Issue.record("unexpected stream error: \(error)")
         }
         #expect(got == ["Clean", "Clean up", "Clean up."])
         #expect(fake.prompts == ["raw"])
@@ -46,24 +50,46 @@ struct PolishServiceTests {
         let fake = FakePolishService()
         fake.chunks = ["one", "two", "three"]
         var got: [String] = []
-        for await snapshot in fake.streamCleanup("raw", job: .cleanup(.medium)) {
-            got.append(snapshot)
-            break
+        do {
+            for try await snapshot in fake.streamCleanup("raw", job: .cleanup(.medium)) {
+                got.append(snapshot)
+                break
+            }
+        } catch {
+            Issue.record("unexpected stream error: \(error)")
         }
         // Consumer-side cancel (dismissing the sheet kills its .task):
         // at most the first snapshot escapes.
         #expect(got.count <= 1)
     }
 
-    @Test func fakeErrorFinishesEmpty() async {
+    @Test func fakeErrorThrows() async {
         let fake = FakePolishService()
         fake.shouldError = true
         var got: [String] = []
-        for await snapshot in fake.streamCleanup("raw", job: .cleanup(.light)) {
-            got.append(snapshot)
+        var threw = false
+        do {
+            for try await snapshot in fake.streamCleanup("raw", job: .cleanup(.light)) {
+                got.append(snapshot)
+            }
+        } catch {
+            threw = true
         }
-        // Empty ⇒ the UI takes the "couldn't clean up" path, raw intact.
+        // Throwing (not empty-finish) ⇒ consumers fail open on raw text.
         #expect(got.isEmpty)
+        #expect(threw)
+    }
+
+    @Test func raceDiscardsPartialOnMidStreamError() async {
+        let fake = FakePolishService()
+        fake.chunks = ["partial cleaned tex"]
+        fake.shouldError = true
+        fake.failsAfterChunks = true
+        let result = await racePolishText(
+            polish: fake, text: "raw", job: .cleanup(.light), timeout: .seconds(5)
+        )
+        // Truncated partial must never win the race (audit 1.5).
+        #expect(result == nil)
     }
 
     @Test func prewarmIsCounted() {
@@ -237,8 +263,12 @@ struct PolishServiceTests {
         let fake = FakePolishService()
         fake.chunks = ["hello world"]
         var draft = ""
-        for await snapshot in fake.streamCleanup(store.entries[0].finalText, job: .cleanup(.light)) {
-            draft = snapshot
+        do {
+            for try await snapshot in fake.streamCleanup(store.entries[0].finalText, job: .cleanup(.light)) {
+                draft = snapshot
+            }
+        } catch {
+            Issue.record("unexpected stream error: \(error)")
         }
         let board = NSPasteboard(name: NSPasteboard.Name("test.oto.polish.\(UUID().uuidString)"))
         placePolishedOnClipboard(draft, board: board)

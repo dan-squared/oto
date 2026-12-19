@@ -68,6 +68,8 @@ nonisolated struct LiveTranscriptSnapshot: Equatable, Sendable {
         if volatileText.isEmpty { return committedText }
         if committedText.hasSuffix("\n") || volatileText.hasPrefix("\n")
             || volatileText.first.map({ ",.;:!?".contains($0) }) == true
+            || committedText.last.map(CohereStreamingStabilizer.isSpaceless) == true
+            || volatileText.first.map(CohereStreamingStabilizer.isSpaceless) == true
         {
             return committedText + volatileText
         }
@@ -246,13 +248,13 @@ nonisolated struct LiveTranscriptStabilizer: Sendable {
         }
         return (
             latestCommitted,
-            latestCleanVolatileWords.prefix(visibleVolatileCount).joined(separator: " ")
+            CohereStreamingStabilizer.joinTokens(latestCleanVolatileWords.prefix(visibleVolatileCount))
         )
     }
 
     private nonisolated static func splitWords(_ text: String) -> [String] {
         guard !text.isEmpty else { return [] }
-        return text.split(whereSeparator: \.isWhitespace).map(String.init)
+        return CohereStreamingStabilizer.tokenize(text)
     }
 
     private nonisolated static func stripTrailingFillers(_ words: [String]) -> [String] {

@@ -60,6 +60,8 @@ struct HistoryPane: View {
     @State private var feedbackTask: Task<Void, Never>?
     @State private var historyPage = 1
     @State private var searchQuery = ""
+    @State private var debouncedQuery = ""
+    @State private var searchTask: Task<Void, Never>?
     @FocusState private var searchFocused: Bool
     @State private var infoEntryID: UUID?
     @State private var copyFlash = OtoCopyFlash()
@@ -68,7 +70,7 @@ struct HistoryPane: View {
     private var filteredEntries: [HistoryEntry] {
         cache.filtered(
             history.entries,
-            query: searchQuery,
+            query: debouncedQuery,
             version: history.entriesVersion
         )
     }
@@ -76,7 +78,7 @@ struct HistoryPane: View {
     var body: some View {
         VStack(spacing: 0) {
             if history.saveFailed { SaveFailureNote() }
-            if !historyEnabled {
+            if !historyEnabled && history.entries.isEmpty {
                 OtoPaneCanvas {
                     OtoEmptyState(
                         symbol: "clock.arrow.circlepath",
@@ -99,6 +101,25 @@ struct HistoryPane: View {
                     )
                 }
             } else {
+                if !historyEnabled {
+                    HStack(spacing: 10) {
+                        Image(systemName: "pause.circle")
+                            .foregroundStyle(.secondary)
+                        Text("History is off — new dictations aren’t saved. Existing entries stay here until you clear them.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button("Turn On") {
+                            setHistoryEnabled(true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 34)
+                    .padding(.vertical, 8)
+                    .background(Color.primary.opacity(0.04))
+                }
                 self.list
             }
         }
@@ -106,19 +127,36 @@ struct HistoryPane: View {
             publishAccessory()
         }
         .onDisappear {
-            feedbackTask?.cancel()
-            feedbackTask = nil
+            cancelTransientTasks()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .otoSettingsWindowWillHide)) { _ in
+            cancelTransientTasks()
         }
         .onChange(of: historyEnabled) { _, new in
             history.setEnabled(new)
             if !new {
                 historyPage = 1
                 searchQuery = ""
+                debouncedQuery = ""
+                searchTask?.cancel()
+                searchTask = nil
             }
             publishAccessory()
         }
-        .onChange(of: searchQuery) { _, _ in
-            historyPage = 1
+        .onChange(of: searchQuery) { _, newValue in
+            searchTask?.cancel()
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                debouncedQuery = ""
+                historyPage = 1
+                searchTask = nil
+                return
+            }
+            searchTask = Task {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+                debouncedQuery = newValue
+                historyPage = 1
+            }
         }
         .onChange(of: history.entries.count) { _, _ in
             historyPage = HistoryPage.clampedPage(historyPage, total: filteredEntries.count)
@@ -152,6 +190,7 @@ struct HistoryPane: View {
                     await history.clearAll()
                     historyPage = 1
                     searchQuery = ""
+                    debouncedQuery = ""
                 }
             }
         } message: {
@@ -198,6 +237,7 @@ struct HistoryPane: View {
                             .foregroundStyle(.secondary)
                         Button("Clear search") {
                             searchQuery = ""
+                            debouncedQuery = ""
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -312,6 +352,7 @@ struct HistoryPane: View {
             if !searchQuery.isEmpty {
                 Button {
                     searchQuery = ""
+                    debouncedQuery = ""
                     searchFocused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -439,6 +480,13 @@ struct HistoryPane: View {
     /// turning off with entries on file asks first — off stops new
     /// saves but never deletes, and the panic-toggle must say so.
     /// Empty store flips directly, no dialog.
+    private func cancelTransientTasks() {
+        feedbackTask?.cancel()
+        feedbackTask = nil
+        searchTask?.cancel()
+        searchTask = nil
+    }
+
     private func setHistoryEnabled(_ new: Bool) {
         if !new, !history.entries.isEmpty {
             showDisableConfirm = true

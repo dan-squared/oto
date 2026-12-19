@@ -188,19 +188,28 @@ final class HIDEventMonitor {
     nonisolated static let liveTapsEnabled = NSClassFromString("XCTestCase") == nil
 
     private func sync() {
-        let isEmpty = state.withLock { s in
-            s.holdSlots.isEmpty
+        let (isEmpty, listenOnly) = state.withLock { s -> (Bool, Bool) in
+            let empty = s.holdSlots.isEmpty
                 && s.functionSlots.isEmpty
                 && s.functionCodes.isEmpty
                 && s.holdCode == nil
                 && !s.escapeObserved
+            // Listen-only whenever NO configured trigger needs event
+            // CONSUMPTION: function keys (`functionSlots`/`functionCodes`)
+            // and non-modifier holds require `.defaultTap` so returning `nil`
+            // actually consumes them.
+            let listenOnly = s.functionSlots.isEmpty
+                && s.functionCodes.isEmpty
+                && s.holdSlots.keys.allSatisfy { ModifierHoldState.flag(for: $0) != nil }
+                && (s.holdCode.map { ModifierHoldState.flag(for: $0) != nil } ?? true)
+            return (empty, listenOnly)
         }
         if isEmpty {
             lifetime.uninstall()
         } else if Self.liveTapsEnabled {
-            if !lifetime.verifyLive() {
+            if !lifetime.verifyLive(listenOnly: listenOnly) {
                 lifetime.uninstall()
-                lifetime.install(owner: self)
+                lifetime.install(owner: self, listenOnly: listenOnly)
             }
         }
         // Gate closed (unit tests): configured logically, never live.
@@ -223,6 +232,12 @@ final class HIDEventMonitor {
             } else {
                 reenabled = false
             }
+            if reenabled {
+                // Reconcile held modifiers immediately on re-enable so any
+                // release missed during the timeout closes cleanly instead of
+                // waiting for the next watchdog tick.
+                reconcilePhysicalModifierState()
+            }
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -238,8 +253,11 @@ final class HIDEventMonitor {
                                 self.isLive = self.lifetime.verifyLive()
                             }
                         }
+                        // Only a tap that STAYED dead is a monitor loss:
+                        // reporting loss after a successful re-enable reset
+                        // every hold mid-press (spurious session finish).
+                        self.noteMonitorLost()
                     }
-                    self.noteMonitorLost()
                 }
             }
             return Unmanaged.passUnretained(event)
@@ -260,18 +278,22 @@ final class HIDEventMonitor {
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let flags = event.flags
 
-        let (outcome, hasHeld) = state.withLock { s in
+        let (outcome, wasHeld, hasHeld) = state.withLock { s in
+            let before = s.hasAnyHeldModifier
             let res = s.process(type: type, keyCode: keyCode, isRepeat: isRepeat, flags: flags)
-            return (res, s.hasAnyHeldModifier)
+            return (res, before, s.hasAnyHeldModifier)
         }
-        syncWatchdog(active: hasHeld)
+        if wasHeld != hasHeld {
+            syncWatchdog(active: hasHeld)
+        }
 
         switch outcome {
         case .routed(let decision, let triggerEscape):
-            if triggerEscape || !decision.combinations.isEmpty || (decision.emit != nil && decision.slot != nil) {
+            if triggerEscape || !decision.combinations.isEmpty || !decision.additionalEmits.isEmpty || (decision.emit != nil && decision.slot != nil) {
                 let combinations = decision.combinations
                 let emit = decision.emit
                 let slot = decision.slot
+                let additionalEmits = decision.additionalEmits
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
                         guard let self else { return }
@@ -285,6 +307,9 @@ final class HIDEventMonitor {
                         }
                         if let emit, let slot {
                             self.onSlotEvent?(emit, slot)
+                        }
+                        for extra in additionalEmits {
+                            self.onSlotEvent?(extra.emit, extra.slot)
                         }
                     }
                 }
@@ -439,6 +464,13 @@ final class HIDEventMonitor {
     }
 }
 
+/// One extra slot emission riding along with a `RoutedDecision` (e.g. a
+/// second hold released by the same `.flagsChanged`).
+nonisolated struct RoutedSlotEmit: Equatable, Sendable {
+    var slot: ShortcutSlot
+    var emit: ShortcutEvent
+}
+
 /// Decision output of `HIDEventMonitor.decideRouted`. Carries every held
 /// slot disqualified by a chord (`combinations`) so no second slot is ever
 /// dropped due to unordered dictionary iteration.
@@ -447,6 +479,10 @@ nonisolated struct RoutedDecision: Equatable, Sendable {
     var emit: ShortcutEvent?
     var combinations: [ShortcutSlot]
     var consume: Bool
+    /// Simultaneous-release emissions beyond the primary (slot, emit):
+    /// one `.flagsChanged` can clear two held modifiers at once, and the
+    /// second keyUp must not be dropped (it stranded the other hold).
+    var additionalEmits: [RoutedSlotEmit] = []
 
     /// Convenience accessor for the first disqualified slot (if any).
     var combination: ShortcutSlot? { combinations.first }
@@ -667,7 +703,9 @@ private nonisolated struct MonitorState: Sendable {
         case .flagsChanged:
             let decided = decideRoutedHold(keyCode: keyCode, flags: flags)
             return (
-                RoutedDecision(slot: decided.slot, emit: decided.emit, combinations: [], consume: decided.consume),
+                RoutedDecision(
+                    slot: decided.slot, emit: decided.emit, combinations: [],
+                    consume: decided.consume, additionalEmits: decided.additional),
                 false
             )
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
@@ -757,7 +795,28 @@ private nonisolated struct MonitorState: Sendable {
     private mutating func decideRoutedHold(
         keyCode: Int64,
         flags: CGEventFlags
-    ) -> (slot: ShortcutSlot?, emit: ShortcutEvent?, consume: Bool) {
+    ) -> (slot: ShortcutSlot?, emit: ShortcutEvent?, consume: Bool, additional: [RoutedSlotEmit]) {
+        // Sweep every OTHER held slot whose flag cleared on this same
+        // `.flagsChanged`, stepping their states and collecting emissions.
+        // One event can release two modifiers at once; returning only the
+        // first stranded the second hold in `isDown`.
+        func sweepCleared(excluding primary: ShortcutSlot?) -> [RoutedSlotEmit] {
+            var collected: [RoutedSlotEmit] = []
+            for otherSlot in ShortcutSlot.allCases where otherSlot != primary {
+                guard let entry = holdSlots.first(where: { $0.value == otherSlot }) else { continue }
+                let code = entry.key
+                guard var otherState = slotHolds[code], otherState.isDown else { continue }
+                if !ModifierHoldState.isModifierDown(keyCode: code, flags: flags) {
+                    let otherEmit = otherState.step(.flags(down: false))
+                    slotHolds[code] = otherState
+                    if let otherEmit {
+                        collected.append(RoutedSlotEmit(slot: otherSlot, emit: otherEmit))
+                    }
+                }
+            }
+            return collected
+        }
+
         // First, check if the exact keyCode matches a configured hold slot.
         if let matchedCode = canonicalHoldCode(for: keyCode),
            let slot = holdSlots[matchedCode],
@@ -772,25 +831,19 @@ private nonisolated struct MonitorState: Sendable {
             // swallowed release after combination use). Only fall through if
             // this key didn't change state and another held key just released.
             if wasDown != down || emit != nil {
-                return (slot, emit, false)
+                return (slot, emit, false, sweepCleared(excluding: slot))
             }
-            // Check whether another held slot cleared on this same flagsChanged.
-            for otherSlot in ShortcutSlot.allCases where otherSlot != slot {
-                guard let entry = holdSlots.first(where: { $0.value == otherSlot }) else { continue }
-                let code = entry.key
-                guard var otherState = slotHolds[code], otherState.isDown else { continue }
-                if !ModifierHoldState.isModifierDown(keyCode: code, flags: flags) {
-                    let otherEmit = otherState.step(.flags(down: false))
-                    slotHolds[code] = otherState
-                    return (otherSlot, otherEmit, false)
-                }
+            let cleared = sweepCleared(excluding: slot)
+            if let first = cleared.first {
+                return (first.slot, first.emit, false, Array(cleared.dropFirst()))
             }
-            return (slot, nil, false)
+            return (slot, nil, false, [])
         }
 
         // Second: release ANY currently-held modifier slot whose live flag just
         // cleared on this `.flagsChanged` event, even if macOS reported keyCode
         // 0 or another modifier's keyCode (fixes fn/Globe failing to close).
+        var clearedSlots: [RoutedSlotEmit] = []
         for slot in ShortcutSlot.allCases {
             guard let entry = holdSlots.first(where: { $0.value == slot }) else { continue }
             let code = entry.key
@@ -798,8 +851,13 @@ private nonisolated struct MonitorState: Sendable {
             if !ModifierHoldState.isModifierDown(keyCode: code, flags: flags) {
                 let emit = holdState.step(.flags(down: false))
                 slotHolds[code] = holdState
-                return (slot, emit, false)
+                if let emit {
+                    clearedSlots.append(RoutedSlotEmit(slot: slot, emit: emit))
+                }
             }
+        }
+        if let first = clearedSlots.first {
+            return (first.slot, first.emit, false, Array(clearedSlots.dropFirst()))
         }
 
         // Third: some keyboards / macOS builds deliver bare fn press with
@@ -813,12 +871,12 @@ private nonisolated struct MonitorState: Sendable {
             if !holdState.isDown {
                 let emit = holdState.step(.flags(down: true))
                 slotHolds[fnCode] = holdState
-                return (slot, emit, false)
+                return (slot, emit, false, [])
             }
         }
 
         // NEVER consume flagsChanged: the system must still see the modifier.
-        return (nil, nil, false)
+        return (nil, nil, false, [])
     }
 
     /// Marks every held modifier slot whose own modifier appears in `flags`
@@ -1068,6 +1126,7 @@ nonisolated final class TapLifetime: Sendable {
         var callbackBox: TapCallbackBox?
         var watchdog: CFRunLoopTimer?
         var watchdogArmed = false
+        var listenOnly = false
     }
 
     /// Adds or removes the stale-hold watchdog timer from the tap run loop.
@@ -1096,34 +1155,51 @@ nonisolated final class TapLifetime: Sendable {
         handles.withLock { $0.tap != nil }
     }
 
-    func verifyLive() -> Bool {
+    func verifyLive(listenOnly: Bool? = nil) -> Bool {
         handles.withLock { h in
             guard let tap = h.tap else { return false }
+            if let listenOnly, h.listenOnly != listenOnly {
+                return false
+            }
             return CGEvent.tapIsEnabled(tap: tap)
         }
     }
 
-    func install(owner: HIDEventMonitor) {
-        let alreadyInstalled = handles.withLock { $0.tap != nil || $0.thread != nil }
-        guard !alreadyInstalled else { return }
-
+    func install(owner: HIDEventMonitor, listenOnly: Bool = false) {
         let box = TapCallbackBox(monitor: owner)
         let ready = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
 
         let thread = Thread { [weak self] in
             let boxPtr = Unmanaged.passRetained(box).toOpaque()
+            // Failure exit: clear THIS thread's claim BEFORE signaling
+            // ready, so an immediate retry install() can claim the slot
+            // instead of seeing the stale thread handle and no-oping.
+            let failReady: () -> Void = {
+                self?.handles.withLock { h in
+                    if h.thread === Thread.current {
+                        h.thread = nil
+                        h.stoppedSemaphore = nil
+                        h.callbackBox = nil
+                    }
+                }
+                ready.signal()
+            }
             defer {
                 box.clear()
                 Unmanaged<TapCallbackBox>.fromOpaque(boxPtr).release()
                 self?.handles.withLock { h in
-                    h.tap = nil
-                    h.runLoop = nil
-                    h.thread = nil
-                    h.stoppedSemaphore = nil
-                    h.callbackBox = nil
-                    h.watchdog = nil
-                    h.watchdogArmed = false
+                    // Identity-checked: never clobber a newer install's
+                    // handles if this thread exits after being replaced.
+                    if h.thread === Thread.current {
+                        h.tap = nil
+                        h.runLoop = nil
+                        h.thread = nil
+                        h.stoppedSemaphore = nil
+                        h.callbackBox = nil
+                        h.watchdog = nil
+                        h.watchdogArmed = false
+                    }
                 }
                 stopped.signal()
             }
@@ -1139,7 +1215,7 @@ nonisolated final class TapLifetime: Sendable {
             guard let tap = CGEvent.tapCreate(
                 tap: .cghidEventTap,
                 place: .headInsertEventTap,
-                options: .defaultTap,
+                options: listenOnly ? .listenOnly : .defaultTap,
                 eventsOfInterest: mask,
                 callback: { _, type, event, userInfo in
                     guard let userInfo else { return Unmanaged.passUnretained(event) }
@@ -1150,14 +1226,14 @@ nonisolated final class TapLifetime: Sendable {
                 userInfo: boxPtr
             ) else {
                 // tapCreate fails without Accessibility trust.
-                ready.signal()
+                failReady()
                 return
             }
 
             guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
                 CGEvent.tapEnable(tap: tap, enable: false)
                 CFMachPortInvalidate(tap)
-                ready.signal()
+                failReady()
                 return
             }
 
@@ -1165,7 +1241,7 @@ nonisolated final class TapLifetime: Sendable {
                 CFRunLoopSourceInvalidate(source)
                 CGEvent.tapEnable(tap: tap, enable: false)
                 CFMachPortInvalidate(tap)
-                ready.signal()
+                failReady()
                 return
             }
             box.setTap(tap)
@@ -1210,6 +1286,7 @@ nonisolated final class TapLifetime: Sendable {
                 h.callbackBox = box
                 h.watchdog = watchdog
                 h.watchdogArmed = false
+                h.listenOnly = listenOnly
             }
             // Signal readiness from INSIDE the running CFRunLoop so uninstall()
             // can never call CFRunLoopStop(runLoop) before CFRunLoopRun() begins
@@ -1239,7 +1316,15 @@ nonisolated final class TapLifetime: Sendable {
 
         thread.name = "app.Oto.hid-tap"
         thread.qualityOfService = QualityOfService.userInteractive
-        handles.withLock { $0.thread = thread }
+        // Atomic claim BEFORE start: two racing install() calls can no
+        // longer both pass a check-then-act guard and double-install
+        // (leaking one tap thread). The loser returns without starting.
+        let claimed = handles.withLock { h -> Bool in
+            guard h.tap == nil, h.thread == nil else { return false }
+            h.thread = thread
+            return true
+        }
+        guard claimed else { return }
         thread.start()
         ready.wait()
     }

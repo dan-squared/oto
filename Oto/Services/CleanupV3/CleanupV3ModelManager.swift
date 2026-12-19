@@ -243,6 +243,7 @@ actor CleanupV3ModelManager {
 
     private func runDownloadAndInstall() async {
         defer { activeTask = nil }
+        highWaterDownloadedBytes = 0
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
@@ -336,10 +337,33 @@ actor CleanupV3ModelManager {
             guard Self.isBundleValid(in: extracted, expectedSHA256: expectedSHA256) else {
                 throw CleanupV3StoreError.invalidBundle
             }
+
+            // Compile BEFORE promotion: a compile failure must leave any
+            // previously installed model untouched (the old flow deleted
+            // the working model, moved the new one in, and only then
+            // compiled — a failure stranded the user with no model).
+            state = .compiling
+            _ = try await Self.resolveCompiledModelURL(in: extracted)
+            guard !Task.isCancelled, !cancelledByUser else { return }
+
+            // Swap: move the old model aside, move the new one in, and
+            // restore the old on failure. The backup lives inside staging,
+            // so the cleanup below removes it after a successful swap.
+            let backupURL = stagingDirectory.appendingPathComponent(
+                "previous-\(UUID().uuidString)", isDirectory: true)
+            var movedAside = false
             if fm.fileExists(atPath: finalModelDirectory.path) {
-                try fm.removeItem(at: finalModelDirectory)
+                try fm.moveItem(at: finalModelDirectory, to: backupURL)
+                movedAside = true
             }
-            try fm.moveItem(at: extracted, to: finalModelDirectory)
+            do {
+                try fm.moveItem(at: extracted, to: finalModelDirectory)
+            } catch {
+                if movedAside {
+                    try? fm.moveItem(at: backupURL, to: finalModelDirectory)
+                }
+                throw error
+            }
             try? fm.removeItem(at: stagingDirectory)
             try? fm.removeItem(at: partial)
         } catch {
@@ -349,26 +373,21 @@ actor CleanupV3ModelManager {
             return
         }
 
-        guard !Task.isCancelled, !cancelledByUser else { return }
-
-        state = .compiling
-        do {
-            _ = try await Self.resolveCompiledModelURL(in: finalModelDirectory)
-            if let onInstalledModel {
-                await onInstalledModel(finalModelDirectory)
-            }
-            let bytes = Self.directorySize(at: finalModelDirectory)
-            state = .installed(diskBytes: bytes)
-            log.info("cleanup v3 model installed & compiled (\(bytes, privacy: .public) bytes)")
-        } catch {
-            state = .failed(reason: "Model compilation failed: \(error.localizedDescription)")
-            log.error("cleanup v3 compile failed: \(error.localizedDescription, privacy: .public)")
+        if let onInstalledModel {
+            await onInstalledModel(finalModelDirectory)
         }
+        let bytes = Self.directorySize(at: finalModelDirectory)
+        state = .installed(diskBytes: bytes)
+        log.info("cleanup v3 model installed & compiled (\(bytes, privacy: .public) bytes)")
     }
+
+    private var highWaterDownloadedBytes: Int64 = 0
 
     private func emitProgress(downloaded: Int64, total: Int64) {
         guard case .downloading = state else { return }
-        state = .downloading(downloadedBytes: downloaded, totalBytes: total)
+        let monotonic = min(max(highWaterDownloadedBytes, downloaded), total)
+        highWaterDownloadedBytes = monotonic
+        state = .downloading(downloadedBytes: monotonic, totalBytes: total)
     }
 
     // MARK: - Pure static inspection & compilation helpers
@@ -453,6 +472,29 @@ actor CleanupV3ModelManager {
     }
 
     nonisolated static func compiledModelName(in folder: URL) throws -> String {
+        // Fast path: with a valid pin (install-time validated bundle) and
+        // exactly one compiled candidate on disk, that candidate IS the
+        // compiled name for this package — skip hashing the whole 30–45 MB
+        // .mlpackage on every cold load. Any doubt falls through to the
+        // authoritative content hash below.
+        let fm = FileManager.default
+        if let pin = try? String(
+            contentsOf: folder.appendingPathComponent(CleanupV3ModelArtifact.pinName),
+            encoding: .utf8
+        ), pin == CleanupV3ModelArtifact.expectedSHA256,
+           let entries = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey])
+        {
+            let candidates = entries.filter {
+                let name = $0.lastPathComponent
+                return name.hasPrefix("CleanupTaggerV3.")
+                    && name.hasSuffix(".mlmodelc")
+                    && name != CleanupV3ModelArtifact.precompiledName
+                    && isDirectory($0, fm: fm)
+            }
+            if candidates.count == 1, let only = candidates.first {
+                return only.lastPathComponent
+            }
+        }
         let packageURL = folder.appendingPathComponent(CleanupV3ModelArtifact.packageName, isDirectory: true)
         var hasher = SHA256()
         try hashDirectoryContents(at: packageURL, into: &hasher)
@@ -654,16 +696,17 @@ nonisolated private final class CleanupV3ResumableStream: NSObject, URLSessionDa
         let append = http.statusCode == 206 && existingBytes > 0
         do {
             let fm = FileManager.default
+            let initialWritten: Int64
             if !append {
                 try? fm.removeItem(at: fileURL)
                 fm.createFile(atPath: fileURL.path, contents: nil)
-                totalWritten = 0
+                initialWritten = 0
             } else {
                 if !fm.fileExists(atPath: fileURL.path) {
                     fm.createFile(atPath: fileURL.path, contents: nil)
-                    totalWritten = 0
+                    initialWritten = 0
                 } else {
-                    totalWritten = existingBytes
+                    initialWritten = existingBytes
                 }
             }
             let handle = try FileHandle(forWritingTo: fileURL)
@@ -675,6 +718,7 @@ nonisolated private final class CleanupV3ResumableStream: NSObject, URLSessionDa
                 completionHandler(.cancel)
                 return
             }
+            totalWritten = initialWritten
             fileHandle = handle
             lock.unlock()
             completionHandler(.allow)
@@ -721,8 +765,11 @@ nonisolated private final class CleanupV3ResumableStream: NSObject, URLSessionDa
                 complete(with: .failure(error))
             }
         } else {
-            onProgress(totalWritten)
-            complete(with: .success(totalWritten))
+            lock.lock()
+            let finalWritten = totalWritten
+            lock.unlock()
+            onProgress(finalWritten)
+            complete(with: .success(finalWritten))
         }
     }
 }

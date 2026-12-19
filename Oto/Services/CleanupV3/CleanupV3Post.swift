@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Schema-3 post-tagger consistency passes (`src/dictation/cleanup/v2/post.rs` + `post/dev_itn.rs`).
 nonisolated enum CleanupV3Post {
@@ -230,6 +231,19 @@ nonisolated enum CleanupV3Post {
 
     struct CompoundVocabulary: Sendable {
         private let byAlnum: [String: String]
+
+        /// Single-entry cache keyed by the exact terms array (rebuilt per
+        /// clean otherwise — see CleanupV3ProtectedTerms.cached).
+        private static let cache = Mutex<(terms: [String], value: CompoundVocabulary)?>(nil)
+
+        static func cached(terms: [String]) -> CompoundVocabulary {
+            if let hit = cache.withLock({ $0 }), hit.terms == terms {
+                return hit.value
+            }
+            let built = CompoundVocabulary(terms: terms)
+            cache.withLock { $0 = (terms, built) }
+            return built
+        }
 
         init(terms: [String] = []) {
             var map: [String: String] = [:]

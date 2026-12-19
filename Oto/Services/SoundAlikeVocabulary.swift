@@ -18,6 +18,7 @@
 //
 
 import Foundation
+import Synchronization
 
 nonisolated enum SoundAlikeVocabulary: Sendable {
     private static let maxEdits = 2
@@ -150,6 +151,21 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
         let isProtected: Bool
     }
 
+    /// Single-entry index cache keyed by the exact terms array: building
+    /// VocabIndex folds + sound-keys every term, so dictations with an
+    /// unchanged vocabulary reuse it instead of rebuilding per utterance.
+    /// Array equality is the key (cheap vs. the per-term folding work).
+    private static let indexCache = Mutex<(terms: [String], index: VocabIndex)?>(nil)
+
+    private static func cachedVocabIndex(terms: [String]) -> VocabIndex {
+        if let hit = indexCache.withLock({ $0 }), hit.terms == terms {
+            return hit.index
+        }
+        let built = VocabIndex(terms: terms)
+        indexCache.withLock { $0 = (terms, built) }
+        return built
+    }
+
     static func apply(
         terms: [String],
         to text: String,
@@ -159,7 +175,7 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
         let lang = locale?.language.languageCode?.identifier.lowercased() ?? "en"
         let isEnglish = lang.isEmpty || lang == "en"
 
-        let vocab = VocabIndex(terms: terms)
+        let vocab = cachedVocabIndex(terms: terms)
         guard vocab.hasNames || vocab.hasCompounds else { return text }
 
         let words = tokenize(text)
@@ -249,7 +265,11 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
 
         for term in candidates {
             let dist = damerauLevenshtein(word.letters, term.letters)
-            guard dist > 0, dist <= maxEdits else { continue }
+            // dist == 0 with different raw letters means the FOLDED forms
+            // match (spelling variants like Stacy/Stacey): exact-fold was
+            // already handled above, so only accept it here when the raw
+            // letters actually differ.
+            guard dist <= maxEdits, dist > 0 || word.letters != term.letters else { continue }
             if dist < bestDist {
                 bestDist = dist
                 bestTerm = term.written
@@ -319,7 +339,11 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
                 if !soundMatches && rawDist > maxEdits { return }
                 let foldedDist = damerauLevenshtein(foldedJoined, term.folded)
                 let dist = min(rawDist, foldedDist)
-                guard dist > 0, dist <= cap else { return }
+                // dist == 0 via folded equality with DIFFERENT raw letters
+                // is a genuine spelling-variant compound match (the old
+                // blanket `dist > 0` rejected exactly those); raw-identical
+                // was already handled by compoundsByLetters above.
+                guard dist <= cap, dist > 0 || joined != term.letters else { return }
                 if dist < bestDist {
                     bestDist = dist
                     bestTerm = term.written
@@ -384,59 +408,56 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
         }
 
         // Helper: exact in-place byte-sequence replacement preserving the
-        // exact ordering of `phoneticReplacements` without String/Foundation overhead.
+        // exact ordering of `phoneticReplacements` without allocations.
+        // Every replacement here is no longer than its pattern, so a
+        // read/write two-cursor compaction in the same buffer is exact
+        // (writes never overtake the read cursor).
         @inline(__always)
         func replace2(_ a: UInt8, _ b: UInt8, with r0: UInt8, _ r1: UInt8 = 0) {
-            var i = 0
             let n = bytes.count
             guard n >= 2 else { return }
+            var read = 0
+            var write = 0
             var found = false
-            while i + 1 < n {
-                if bytes[i] == a && bytes[i + 1] == b { found = true; break }
-                i += 1
-            }
-            guard found else { return }
-            var dst: [UInt8] = []
-            dst.reserveCapacity(n)
-            var j = 0
-            while j < n {
-                if j + 1 < n && bytes[j] == a && bytes[j + 1] == b {
-                    if r0 != 0 { dst.append(r0) }
-                    if r1 != 0 { dst.append(r1) }
-                    j += 2
+            while read < n {
+                if read + 1 < n && bytes[read] == a && bytes[read + 1] == b {
+                    found = true
+                    if r0 != 0 { bytes[write] = r0; write += 1 }
+                    if r1 != 0 { bytes[write] = r1; write += 1 }
+                    read += 2
                 } else {
-                    dst.append(bytes[j])
-                    j += 1
+                    bytes[write] = bytes[read]
+                    write += 1
+                    read += 1
                 }
             }
-            bytes = dst
+            if found && write < n {
+                bytes.removeLast(n - write)
+            }
         }
 
         @inline(__always)
         func replace3(_ a: UInt8, _ b: UInt8, _ c: UInt8, with r0: UInt8, _ r1: UInt8 = 0) {
-            var i = 0
             let n = bytes.count
             guard n >= 3 else { return }
+            var read = 0
+            var write = 0
             var found = false
-            while i + 2 < n {
-                if bytes[i] == a && bytes[i + 1] == b && bytes[i + 2] == c { found = true; break }
-                i += 1
-            }
-            guard found else { return }
-            var dst: [UInt8] = []
-            dst.reserveCapacity(n)
-            var j = 0
-            while j < n {
-                if j + 2 < n && bytes[j] == a && bytes[j + 1] == b && bytes[j + 2] == c {
-                    if r0 != 0 { dst.append(r0) }
-                    if r1 != 0 { dst.append(r1) }
-                    j += 3
+            while read < n {
+                if read + 2 < n && bytes[read] == a && bytes[read + 1] == b && bytes[read + 2] == c {
+                    found = true
+                    if r0 != 0 { bytes[write] = r0; write += 1 }
+                    if r1 != 0 { bytes[write] = r1; write += 1 }
+                    read += 3
                 } else {
-                    dst.append(bytes[j])
-                    j += 1
+                    bytes[write] = bytes[read]
+                    write += 1
+                    read += 1
                 }
             }
-            bytes = dst
+            if found && write < n {
+                bytes.removeLast(n - write)
+            }
         }
 
         // Exact same sequence as the original `phoneticReplacements`:
@@ -563,18 +584,31 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
             if n == 0 { return m }
             if abs(m - n) > maxEdits + 1 { return abs(m - n) }
 
+            // Banded DP: callers only distinguish distances up to
+            // maxEdits+1 (3), so compute a diagonal band of half-width
+            // maxEdits+2 (the +1 covers the transposition reach into
+            // prev2). Cells outside the band stay at INF; a result at INF
+            // means "greater than any cap callers probe", reported as the
+            // length difference like the far-apart fast path above.
+            // Distances ≤ maxEdits+1 are exact (pinned by unit test
+            // against a naive full-matrix reference).
             let s = Array(aUTF8)
             let t = Array(bUTF8)
-            var prev2 = [Int](repeating: 0, count: n + 1)
-            var prev1 = [Int](repeating: 0, count: n + 1)
-            var curr = [Int](repeating: 0, count: n + 1)
-            for j in 0...n { prev1[j] = j }
+            let band = maxEdits + 2
+            let inf = m + n + 5
+            var prev2 = [Int](repeating: inf, count: n + 1)
+            var prev1 = [Int](repeating: inf, count: n + 1)
+            var curr = [Int](repeating: inf, count: n + 1)
+            for j in 0...min(n, band) { prev1[j] = j }
 
             for i in 1...m {
+                let jLow = max(1, i - band)
+                let jHigh = min(n, i + band)
+                if jLow > 1 { curr[jLow - 1] = inf }
                 curr[0] = i
                 let si = s[i - 1]
                 let siPrev: UInt8 = i > 1 ? s[i - 2] : 0
-                for j in 1...n {
+                for j in jLow...jHigh {
                     let tj = t[j - 1]
                     let cost = si == tj ? 0 : 1
                     var best = min(prev1[j] + 1, curr[j - 1] + 1, prev1[j - 1] + cost)
@@ -587,7 +621,8 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
                 swap(&prev2, &prev1)
                 swap(&prev1, &curr)
             }
-            return prev1[n]
+            let result = prev1[n]
+            return result >= inf / 2 ? maxEdits + 2 : result
         }
 
         let s = Array(a)

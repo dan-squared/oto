@@ -248,7 +248,17 @@ final class FlowBarPanel {
         height: CGFloat = VisualizerMath.pillHeight,
         position: FlowBarPosition
     ) {
-        if sessionID == pinnedSessionID, pinnedScreen != nil {
+        let sameActiveSession: Bool
+        if let sessionID {
+            sameActiveSession = (sessionID == pinnedSessionID && pinnedScreen != nil)
+        } else if pinnedSessionID == nil, let existing = pinnedScreen, panel.isVisible {
+            let existingID = Self.displayID(of: existing)
+            let resolvedID = displayID ?? Self.resolveScreen(displayID: nil).flatMap { Self.displayID(of: $0.0) }
+            sameActiveSession = (existingID != nil && existingID == resolvedID)
+        } else {
+            sameActiveSession = false
+        }
+        if sameActiveSession {
             if position != currentSlot {
                 moveToSlot(position)
             }
@@ -276,19 +286,52 @@ final class FlowBarPanel {
         height: CGFloat = VisualizerMath.pillHeight,
         position: FlowBarPosition
     ) {
-        content.anchorPosition = position
+        if !isDragging {
+            content.anchorPosition = position
+        }
         guard width != currentWidth || height != currentHeight else { return }
         currentWidth = width
         currentHeight = height
-        content.layout(width: width, height: height, animated: true)
+        content.layout(width: width, height: height, animated: !isDragging)
     }
 
-    /// Re-slot a live pill (setting flip while visible). Size unchanged.
+    /// Re-slot a live pill (setting flip while visible). Compensates panel
+    /// origin for the canvas anchor flip (`canvasHeight - currentHeight`) so
+    /// switching Top↔Bottom glides continuously with zero 69.6 pt teleport.
     func moveToSlot(_ position: FlowBarPosition, animated: Bool = true) {
-        guard let screen = pinnedScreen else { return }
-        content.anchorPosition = position
+        guard !isDragging, let screen = pinnedScreen else { return }
+        if animated {
+            compensateAnchorFlip(to: position)
+        } else {
+            content.anchorPosition = position
+            content.layout(width: currentWidth, height: currentHeight, animated: false)
+        }
         setFrame(for: currentWidth, on: screen, position: position, animated: animated)
+    }
+
+    /// Keeps the capsule at the exact same screen Y when `anchorPosition` flips
+    /// between `.top` (`y = canvasHeight - h`) and `.bottom` (`y = 0`),
+    /// eliminating the `canvasHeight - pillHeight` (69.6 pt) jump.
+    private func compensateAnchorFlip(to target: FlowBarPosition) {
+        guard content.anchorPosition != target else {
+            content.layout(width: currentWidth, height: currentHeight, animated: false)
+            return
+        }
+        let startPillScreenY = panel.frame.origin.y + content.glassFrameInView.origin.y
+        let capsuleH = content.glassFrameInView.height > 0 ? content.glassFrameInView.height : currentHeight
+        let targetLocalY: CGFloat
+        if abs(Self.canvasHeight - capsuleH) < 0.5 {
+            targetLocalY = 0
+        } else {
+            targetLocalY = target == .top ? Self.canvasHeight - capsuleH : 0
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        content.anchorPosition = target
         content.layout(width: currentWidth, height: currentHeight, animated: false)
+        let compensatedOrigin = NSPoint(x: panel.frame.origin.x, y: startPillScreenY - targetLocalY)
+        panel.setFrameOrigin(compensatedOrigin)
+        CATransaction.commit()
     }
 
     /// Push one poll snapshot into the layers: group switch (faded on the
@@ -499,11 +542,11 @@ final class FlowBarPanel {
     private func ghostPanels() -> [(NSPanel, SnapIndicatorView, FlowBarPosition)] {
         if topGhost == nil {
             let view = SnapIndicatorView(frame: NSRect(
-                x: 0, y: 0, width: currentWidth, height: VisualizerMath.pillHeight
+                x: 0, y: 0, width: currentWidth, height: currentHeight
             ))
             let ghost = Self.makePanel(
                 contentView: view,
-                size: NSSize(width: currentWidth, height: VisualizerMath.pillHeight),
+                size: NSSize(width: currentWidth, height: currentHeight),
                 shadow: false
             )
             ghost.ignoresMouseEvents = true
@@ -512,11 +555,11 @@ final class FlowBarPanel {
         }
         if bottomGhost == nil {
             let view = SnapIndicatorView(frame: NSRect(
-                x: 0, y: 0, width: currentWidth, height: VisualizerMath.pillHeight
+                x: 0, y: 0, width: currentWidth, height: currentHeight
             ))
             let ghost = Self.makePanel(
                 contentView: view,
-                size: NSSize(width: currentWidth, height: VisualizerMath.pillHeight),
+                size: NSSize(width: currentWidth, height: currentHeight),
                 shadow: false
             )
             ghost.ignoresMouseEvents = true
@@ -531,16 +574,18 @@ final class FlowBarPanel {
 
     private func positionGhosts(on screen: NSScreen) {
         let safeTop = FlowBarPosition.additionalSafeTopInset(for: screen)
-        for (ghost, _, position) in ghostPanels() {
-            ghost.setFrame(
-                FlowBarPosition.frame(
-                    width: currentWidth,
-                    on: screen.visibleFrame,
-                    position: position,
-                    safeTopInset: safeTop
-                ),
-                display: true
+        let capsuleH = currentHeight
+        for (ghost, view, position) in ghostPanels() {
+            let frame = FlowBarPosition.frame(
+                width: currentWidth,
+                height: capsuleH,
+                on: screen.visibleFrame,
+                position: position,
+                safeTopInset: safeTop
             )
+            ghost.setFrame(frame, display: true)
+            view.frame = NSRect(origin: .zero, size: frame.size)
+            view.needsDisplay = true
         }
     }
 
@@ -643,9 +688,8 @@ extension FlowBarPanel: PillDragDelegate {
         let target = FlowBarPosition.nearest(
             dropCenterY: pillFrame.midY, on: screen.visibleFrame
         )
-        content.anchorPosition = target
+        compensateAnchorFlip(to: target)
         setFrame(for: currentWidth, on: screen, position: target, animated: true)
-        content.layout(width: currentWidth, height: currentHeight, animated: false)
         // Land tick on ARRIVAL (v8b F1): the glide above runs snapDuration,
         // so this fires exactly as the pill settles — never at finger lift.
         // Same-slot drops still tick: the placement registered, felt.
@@ -678,9 +722,9 @@ final class SnapIndicatorView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let rect = bounds.insetBy(dx: 1.5, dy: 1.5)
+        let radius = VisualizerMath.pillCornerRadius(forHeight: rect.height)
         let path = NSBezierPath(
-            roundedRect: rect, xRadius: VisualizerMath.pillHeight / 2,
-            yRadius: VisualizerMath.pillHeight / 2
+            roundedRect: rect, xRadius: radius, yRadius: radius
         )
         (highlighted
             ? NSColor.labelColor.withAlphaComponent(0.24)

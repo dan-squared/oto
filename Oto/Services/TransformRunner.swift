@@ -102,6 +102,9 @@ actor TransformRunner {
                 setCurrentWork(nil)
             }
         }
+        // Warm the model BEFORE the clipboard grab so cold-start overlaps
+        // the grab round-trip instead of serializing after it.
+        polish.prewarm(job: .transform(preset))
         guard let selection = await grabber.grabSelection(),
               !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
@@ -294,15 +297,17 @@ final class TransformDispatch {
         transformTask = Task { [weak self] in
             await previousTask?.value
             guard let self, !Task.isCancelled else { return }
-            // Settle: let an in-flight hold-begin from THIS press's
-            // modifier-down land, then combo-wins cancel it ONLY if this
-            // transform combo actually shares a modifier family with the hold.
-            try? await Task.sleep(for: Self.comboSettle)
-            guard !Task.isCancelled else { return }
+            // Settle ONLY for same-family combos: the 100 ms exists to let
+            // an in-flight hold-begin from THIS press's modifier-down land
+            // so combo-wins can cancel it. Other-family combos never cancel
+            // the hold (the dictationLive veto below handles real sessions),
+            // so paying the settle there was pure latency on every transform.
             if Self.comboSharesHoldFamily(
                 comboKind: pressedKind,
                 holdKind: self.dictationKinds().hold
             ) {
+                try? await Task.sleep(for: Self.comboSettle)
+                guard !Task.isCancelled else { return }
                 let cancelledHold = await self.cancelHoldForCombination()
                 if cancelledHold {
                     self.log.info("transform cancelled a same-family hold and won")

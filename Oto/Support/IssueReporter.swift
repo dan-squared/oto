@@ -15,15 +15,19 @@ import os
 nonisolated enum IssueReporter {
     private static let log = Logger(subsystem: "app.Oto", category: "issues")
     private static let maxReports = 10
-    private nonisolated(unsafe) static var installed = false
+    private static let installLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private nonisolated(unsafe) static var previousHandler: (@convention(c) (NSException) -> Void)?
 
     /// Install once, before any scene or probe work. Chains any prior
     /// handler and runs nonisolated so background-thread NSExceptions never
     /// trap on MainActor isolation checks before writing the report.
     static func install() {
-        guard !installed else { return }
-        installed = true
+        let shouldInstall = installLock.withLock { installed in
+            if installed { return false }
+            installed = true
+            return true
+        }
+        guard shouldInstall else { return }
         previousHandler = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler { exception in
             IssueReporter.write(exception)
@@ -32,17 +36,22 @@ nonisolated enum IssueReporter {
     }
 
     static var reportsDirectory: URL? {
+        reportsDirectory(create: true)
+    }
+
+    private static func reportsDirectory(create: Bool) -> URL? {
         try? FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
-            create: true
+            create: create
         ).appendingPathComponent("Oto/Crashes", isDirectory: true)
     }
 
     /// Newest first — About uses this only to name the file, never its text.
+    /// Does not create the directory on disk when merely reading.
     static var latestReportURL: URL? {
-        guard let dir = reportsDirectory,
+        guard let dir = reportsDirectory(create: false),
               let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
         else { return nil }
         return names
@@ -74,7 +83,8 @@ nonisolated enum IssueReporter {
                 attributes: [.posixPermissions: 0o700]
             )
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-            let url = dir.appendingPathComponent("Crash-\(safeStamp).txt")
+            let suffix = String(UUID().uuidString.prefix(8))
+            let url = dir.appendingPathComponent("Crash-\(safeStamp)-\(suffix).txt")
             try text.write(to: url, atomically: true, encoding: .utf8)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             let existing = (try? fm.contentsOfDirectory(atPath: dir.path))?

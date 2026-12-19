@@ -232,10 +232,22 @@ struct GeneralPane: View {
         // Binding-set (not onChange): on failure the state is left untouched
         // so the toggle never lies, and no revert loop is possible.
         dockError = nil
+        let targetWindow = NSApp.keyWindow
+            ?? NSApp.windows.first(where: { $0.title == SettingsWindowLocator.windowTitle })
         guard DockVisibility.apply(shown: shown) else {
             dockError = "Could not change Dock visibility right now."
             return
         }
         showInDock = shown
+        // Flipping activation policy (.accessory <-> .regular) can drop app
+        // activation and key focus on macOS; restore the Settings window
+        // immediately and on the next main-actor turn.
+        guard let targetWindow else { return }
+        NSApp.activate()
+        targetWindow.makeKeyAndOrderFront(nil)
+        Task { @MainActor in
+            NSApp.activate()
+            targetWindow.makeKeyAndOrderFront(nil)
+        }
     }
 }

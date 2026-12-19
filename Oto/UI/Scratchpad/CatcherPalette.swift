@@ -72,4 +72,7 @@ extension CatcherPalette {
     var copyBackground: Color {
         Color(red: copyRed, green: copyGreen, blue: copyBlue).opacity(copyOpacity)
     }
+    /// High-contrast foreground for the prominent Copy button: crisp white
+    /// against both dark smoked gray (~11.5:1) and light solid black (21:1).
+    var copyForeground: Color { .white }
 }

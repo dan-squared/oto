@@ -115,7 +115,10 @@ final class CatcherSurfaceView: NSView {
     }
 
     func setCardColor(_ color: CGColor) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         fill.backgroundColor = color
+        CATransaction.commit()
     }
 
     // MARK: - Settled (non-morph) state
@@ -125,8 +128,11 @@ final class CatcherSurfaceView: NSView {
     func showStatic(cardRadius: CGFloat) {
         self.cardRadius = cardRadius
         isMorphing = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         reveal.removeAnimation(forKey: Self.morphKey)
         reveal.path = MorphGeometry.path(bounds, radius: cardRadius)
+        CATransaction.commit()
         setContentAlpha(1)
     }
 
@@ -142,10 +148,13 @@ final class CatcherSurfaceView: NSView {
         endRect = bounds
         anchor = position
         isMorphing = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         reveal.removeAnimation(forKey: Self.morphKey)
         // Model value first: a dropped frame can only ever show the
         // START silhouette, never an unmasked card.
         reveal.path = MorphGeometry.path(pillRect, radius: pillRect.height / 2)
+        CATransaction.commit()
     }
 
     /// Replays MorphCurve as a `path` keyframe animation. Every stop is a
@@ -171,8 +180,11 @@ final class CatcherSurfaceView: NSView {
         animation.isRemovedOnCompletion = true
         // Model value is the destination: when the animation is removed the
         // layer is already in its settled state (no snap at the end).
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         reveal.path = MorphGeometry.path(endRect, radius: cardRadius)
         reveal.add(animation, forKey: Self.morphKey)
+        CATransaction.commit()
     }
 
     /// Settle exactly on the card. Idempotent: the controller calls this
@@ -181,8 +193,11 @@ final class CatcherSurfaceView: NSView {
     func finishMorph() {
         guard isMorphing else { return }
         isMorphing = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         reveal.removeAnimation(forKey: Self.morphKey)
         reveal.path = MorphGeometry.path(bounds, radius: cardRadius)
+        CATransaction.commit()
     }
 
     // MARK: - Geometry

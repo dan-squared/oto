@@ -140,24 +140,29 @@ final class FeedbackSoundPlayer: FeedbackSounding {
                 Self.log.notice("cue missing: \(cue.asset.rawValue, privacy: .public)")
                 continue
             }
-            urls[cue] = url
-            var voices: [AVAudioPlayer] = []
-            for _ in 0 ..< Self.voicesPerCue {
-                guard let voice = Self.makeVoice(url: url) else { break }
-                voices.append(voice)
-            }
-            guard !voices.isEmpty else {
+            // Validate readability and measure duration via lightweight header
+            // read (AVAudioFile) instead of constructing 6 throwaway
+            // AVAudioPlayer instances synchronously on @MainActor.
+            guard let file = try? AVAudioFile(forReading: url) else {
                 Self.log.error("cue unreadable: \(cue.asset.rawValue, privacy: .public)")
                 continue
             }
-            pool[cue] = voices
+            urls[cue] = url
+            if cue == .listening {
+                let rate = file.processingFormat.sampleRate
+                if rate > 0 {
+                    startCueDuration = .seconds(Double(file.length) / rate)
+                }
+            }
         }
-        // Pre-warm prepared voices off `@MainActor` so launch never stalls on
-        // CoreAudio's synchronous `prepareToPlay()` (~105-180 ms). Prepared
-        // instances transfer exclusively to `@MainActor` and replace idle slots.
+        // Build and pre-warm voices ONCE off `@MainActor` (no duplicate 6-player
+        // construction on init) so launch never stalls on CoreAudio's synchronous
+        // `prepareToPlay()` (~105-180 ms). If a cue fires before prewarm lands,
+        // `play(_:)` lazily constructs a single voice from `urls[cue]`, and
+        // prepared voices swap in per-slot without discarding playing voices.
         let resolvedURLs = urls
         if !resolvedURLs.isEmpty {
-            Task.detached(priority: .utility) { [weak self] in
+            Task.detached(priority: .userInitiated) { [weak self] in
                 var prepared: [(DictationCue, [SendableVoiceBox])] = []
                 prepared.reserveCapacity(resolvedURLs.count)
                 for (cue, url) in resolvedURLs {
@@ -176,10 +181,23 @@ final class FeedbackSoundPlayer: FeedbackSounding {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     for (cue, boxedVoices) in ready {
-                        guard let current = self.pool[cue],
-                              current.allSatisfy({ !$0.isPlaying })
-                        else { continue }
-                        self.pool[cue] = boxedVoices.map(\.player)
+                        let incoming = boxedVoices.map(\.player)
+                        guard var current = self.pool[cue], !current.isEmpty else {
+                            self.pool[cue] = incoming
+                            continue
+                        }
+                        // Per-voice swap: replace only idle slots, keeping any
+                        // voice currently ringing intact.
+                        var nextIncoming = 0
+                        for i in current.indices where !current[i].isPlaying && nextIncoming < incoming.count {
+                            current[i] = incoming[nextIncoming]
+                            nextIncoming += 1
+                        }
+                        while current.count < Self.voicesPerCue && nextIncoming < incoming.count {
+                            current.append(incoming[nextIncoming])
+                            nextIncoming += 1
+                        }
+                        self.pool[cue] = current
                     }
                 }
             }
@@ -191,9 +209,10 @@ final class FeedbackSoundPlayer: FeedbackSounding {
     }
 
     /// Synchronous on purpose: the press path must not hop or allocate on the
-    /// happy path. If `AVAudioPlayer.play()` returns false (e.g., after an
-    /// output device switch or `coreaudiod` restart), re-prepares or reloads
-    /// the player from its resolved URL once.
+    /// happy path. If `play()` lands before launch prewarm finishes, lazily
+    /// constructs one voice from `urls[cue]`. If `AVAudioPlayer.play()` returns
+    /// false (e.g., after an output device switch or `coreaudiod` restart),
+    /// re-prepares or reloads the player from its resolved URL once.
     func play(_ cue: DictationCue) {
         guard FeedbackSoundSettings.isEnabled() else { return }
         // Never let a fast preparation failure or stop tone collide with a
@@ -202,6 +221,9 @@ final class FeedbackSoundPlayer: FeedbackSounding {
             for voice in listeningVoices where voice.isPlaying {
                 voice.stop()
             }
+        }
+        if pool[cue] == nil, let url = urls[cue], let voice = Self.makeVoice(url: url) {
+            pool[cue] = [voice]
         }
         guard var voices = pool[cue], !voices.isEmpty else { return }
         let index: Int
@@ -243,19 +265,19 @@ final class FeedbackSoundPlayer: FeedbackSounding {
     /// Test seam: which cues resolved to real files. A cue missing from this
     /// set is silent by design (see `FeedbackSoundAsset`), never a crash.
     var loadedCues: Set<DictationCue> {
-        Set(pool.keys)
+        Set(urls.keys)
     }
 
     /// How long the start tone runs, measured from the file itself (0 when it
     /// did not resolve). The coordinator hands the media duck this much room so
     /// the tone is not cut to a click the instant preparation finishes.
     var startCueLength: Duration {
-        guard let voice = pool[.listening]?.first else { return .zero }
-        return .seconds(voice.duration)
+        startCueDuration
     }
 
     private var pool: [DictationCue: [AVAudioPlayer]] = [:]
     private var urls: [DictationCue: URL] = [:]
+    private var startCueDuration: Duration = .zero
     private var cursor: [DictationCue: Int] = [:]
     private static let log = Logger(subsystem: "app.Oto", category: "feedbackSound")
 }

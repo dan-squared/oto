@@ -126,6 +126,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         }
         self.flow = flow
         self.isPresented = true
+        self.didNotifyClose = false
         self.generation = UUID()
         let area = screen.visibleFrame
         let size = NSSize(
@@ -167,7 +168,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         // hides them again.
         Self.hideStandardButtons(of: window)
         window.delegate = self
-        window.onEscape = { [weak self] in self?.window?.performClose(nil) }
+        window.onEscape = { [weak self] in self?.window?.close() }
         window.contentView = self.makeHost(flow: flow)
         window.setFrame(canvas, display: false)
         self.window = window
@@ -194,37 +195,34 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     /// Finish: mark seen immediately (so a quit or close during the handoff
     /// animation can never re-trigger onboarding), then fly the mark to the
-    /// menu bar and tear down.
+    /// menu bar and tear down without blanking the page beforehand.
     func finish() {
         guard self.isPresented, !self.finishing else { return }
         self.finishing = true
         OnboardingStore.markSeen()
         OnboardingStore.clearProgress()
-        OnboardingStage.shared.advance(to: .handoff)
         let ticket = self.generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard !reduceMotion,
+              let window = self.window, window.isVisible,
+              let start = self.headerMarkScreenRect(),
+              let screen = window.screen ?? NSScreen.main,
+              let image = OtoMarkSource.tinted(Self.ink)
+        else {
+            self.complete()
+            return
+        }
+        OnboardingStage.shared.markInFlight = true
+        let target = OnboardingHandoff.statusItemTarget(
+            on: screen,
+            aspect: image.size.height > 0 ? image.size.width / image.size.height : 1
+        ) ?? OnboardingHandoff.menuBarTarget(on: screen)
+        OnboardingHandoff.fly(
+            image: image, from: start, to: target,
+            reduceMotion: reduceMotion
+        ) { [weak self] in
             guard let self, self.generation == ticket else { return }
-            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            guard !reduceMotion,
-                  let start = self.headerMarkScreenRect(),
-                  let screen = self.window?.screen ?? NSScreen.main,
-                  let image = OtoMarkSource.tinted(Self.ink)
-            else {
-                self.complete()
-                return
-            }
-            OnboardingStage.shared.markInFlight = true
-            let target = OnboardingHandoff.statusItemTarget(
-                on: screen,
-                aspect: image.size.height > 0 ? image.size.width / image.size.height : 1
-            ) ?? OnboardingHandoff.menuBarTarget(on: screen)
-            OnboardingHandoff.fly(
-                image: image, from: start, to: target,
-                reduceMotion: reduceMotion
-            ) { [weak self] in
-                guard let self, self.generation == ticket else { return }
-                self.complete()
-            }
+            self.complete()
         }
     }
 
@@ -249,7 +247,6 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         OnboardingStore.markSeen()
         OnboardingStore.clearProgress()
         self.tearDown(closeNative: false)
-        self.onClose?()
     }
 
     // MARK: Private
@@ -291,6 +288,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private var generation = UUID()
     /// The finish flight to the menu bar is under way.
     private var finishing = false
+    /// Ensures `onClose` fires exactly once per presented walkthrough, whether
+    /// dismissed via Escape, window close, `close()`, or `finish()`/`complete()`.
+    private var didNotifyClose = false
 
     private func makeHost(flow: OnboardingFlow) -> NSView {
         let host = ClearOnboardingHost(rootView: OnboardingView(flow: flow))
@@ -316,7 +316,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     }
 
     private func tearDown(closeNative: Bool) {
+        let shouldNotify = self.isPresented && !self.didNotifyClose
         self.isPresented = false
+        self.didNotifyClose = true
         self.generation = UUID() // Invalidate queued handoff callbacks.
         OnboardingHandoff.cancelIfNeeded()
         OnboardingStage.shared.markInFlight = false
@@ -326,5 +328,8 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         self.window = nil
         self.flow = nil
         self.finishing = false
+        if shouldNotify {
+            self.onClose?()
+        }
     }
 }

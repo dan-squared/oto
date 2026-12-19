@@ -44,8 +44,10 @@ struct TranscriptPipeline: Sendable {
         }
     }
 
+    // Leading boundary (mirrors DictionaryPatternCache): `ci/cd` must not
+    // veto as a path via its `/cd` tail.
     private nonisolated static let pathRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: "(~|\\.{1,2})?/[\\p{L}\\p{N}._\\-+%@:,/]+"
+        pattern: "(?<![\\p{L}\\p{N}_])(~|\\.{1,2})?/[\\p{L}\\p{N}._\\-+%@:,/]+"
     )
     private nonisolated static let linkDetector = LinkDetectorCache()
     private nonisolated static let trailingSentencePunctuation = CharacterSet(
@@ -415,7 +417,9 @@ struct TranscriptPipeline: Sendable {
         let fullRange = NSRange(location: 0, length: nsText.length)
 
         var protected: [NSRange] = []
-        if trimmed.contains(":") || trimmed.contains("@") || Self.hasMidTokenDot(trimmed) {
+        // Narrow gate: a bare ":" (times like 10:30, ratios) must not pay
+        // for a detector run — only scheme URLs, mailto, emails, domains.
+        if trimmed.contains("://") || trimmed.contains("mailto:") || trimmed.contains("@") || Self.hasMidTokenDot(trimmed) {
             protected += Self.linkDetector.ranges(in: trimmed, fullRange: fullRange)
         }
         if trimmed.contains("/"), let pathRegex = Self.pathRegex {

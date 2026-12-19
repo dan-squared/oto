@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import Synchronization
 import os
 
 /// Explicit scope choice from editors so "Selected apps" with zero picked apps
@@ -125,13 +126,21 @@ nonisolated struct DictionaryRule: Sendable, Hashable, Codable, Identifiable {
         return "for \(InstalledApps.names(for: bundleIDs))"
     }
 
+    private static let whitespaceCollapseRegex = try! NSRegularExpression(pattern: "\\s+")
+
     /// Trim, collapse interior whitespace, NFC. The transcript is used as-is
     /// (renormalizing it would invalidate NSRange splicing), so rules store
     /// NFC and matching documents the residual NFD-miss edge.
     nonisolated static func normalizeSpoken(_ raw: String) -> String {
-        let collapsed = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let ns = trimmed as NSString
+        let collapsed = Self.whitespaceCollapseRegex.stringByReplacingMatches(
+            in: trimmed,
+            options: [],
+            range: NSRange(location: 0, length: ns.length),
+            withTemplate: " "
+        )
         return collapsed.precomposedStringWithCanonicalMapping
     }
 }
@@ -190,11 +199,44 @@ private struct DictionaryImportFile: Codable {
 
 // MARK: - Pure application (no store, no isolation, no shared state)
 
+/// Process-wide compiled-pattern cache for the pure apply path. Patterns
+/// are immutable after creation and thread-safe for matching (the pipeline
+/// caches the same way at init); this serves the Settings preview and
+/// tests without recompiling the detector + path regex + one regex per
+/// rule on every call. Keyed by raw spoken form; bounded by clearing.
+nonisolated private enum DictionaryPatternCache {
+    static let detector = Mutex<NSDataDetector?>(
+        try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue))
+    /// Leading boundary: `ci/cd` must not veto as a path (the `/cd` tail
+    /// matched before); a path only protects from a word boundary.
+    static let pathRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "(?<![\\p{L}\\p{N}_])(~|\\.{1,2})?/[\\p{L}\\p{N}._\\-+%@:,/]+")
+    static let rules = Mutex<[String: (normalized: String, regex: NSRegularExpression)]>([:])
+
+    static func compiledRule(forSpoken rawSpoken: String) -> (normalized: String, regex: NSRegularExpression)? {
+        if let hit = rules.withLock({ $0[rawSpoken] }) { return hit }
+        let normalized = DictionaryRule.normalizeSpoken(rawSpoken)
+        guard !normalized.isEmpty else { return nil }
+        let pattern = "(?<![\\p{L}\\p{N}_])"
+            + NSRegularExpression.escapedPattern(for: normalized)
+            + "(?![\\p{L}\\p{N}_])"
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern,
+            options: [.caseInsensitive, .useUnicodeWordBoundaries]
+        ) else { return nil }
+        rules.withLock { cache in
+            if cache.count > 1024 { cache.removeAll(keepingCapacity: true) }
+            cache[rawSpoken] = (normalized, regex)
+        }
+        return (normalized, regex)
+    }
+}
+
 /// Deterministic single-pass application. Case-insensitive,
 /// diacritic-sensitive, locale-independent; Unicode-aware word boundaries;
 /// URL/email/path ranges vetoed; replacements never re-scanned (no cascade).
-/// All matching state is function-local: NSRegularExpression/NSDataDetector
-/// never cross a Sendable boundary.
+/// Compiled patterns come from `DictionaryPatternCache` (immutable,
+/// thread-safe); no matching state is mutated per call.
 nonisolated func applyDictionaryRules(
     _ rules: [DictionaryRule],
     to text: String,
@@ -211,15 +253,19 @@ nonisolated func applyDictionaryRules(
     let fullRange = NSRange(location: 0, length: nsText.length)
 
     // Protected ranges: links (URLs, emails) + file paths (detector blind spot).
+    // Fast-skip NSDataDetector and pathRegex on plain prose that lacks any
+    // link/email/path trigger characters.
     var protected: [NSRange] = []
-    if let detector = try? NSDataDetector(
-        types: NSTextCheckingResult.CheckingType.link.rawValue
-    ) {
-        protected += detector.matches(in: text, options: [], range: fullRange).map(\.range)
+    let hasLinkMarker = text.utf8.contains { $0 == 0x40 }
+        || text.contains("://")
+        || text.contains("mailto:")
+        || text.utf8.contains { $0 == 0x2E }
+    if hasLinkMarker {
+        protected += DictionaryPatternCache.detector.withLock { detector in
+            detector?.matches(in: text, options: [], range: fullRange).map(\.range) ?? []
+        }
     }
-    if let pathRegex = try? NSRegularExpression(
-        pattern: "(~|\\.{1,2})?/[\\p{L}\\p{N}._\\-+%@:,/]+"
-    ) {
+    if text.utf8.contains(0x2F), let pathRegex = DictionaryPatternCache.pathRegex {
         protected += pathRegex.matches(in: text, options: [], range: fullRange).map(\.range)
     }
 
@@ -232,15 +278,7 @@ nonisolated func applyDictionaryRules(
     }
     var candidates: [Candidate] = []
     for rule in active {
-        let spoken = DictionaryRule.normalizeSpoken(rule.spoken)
-        guard !spoken.isEmpty else { continue }
-        let pattern = "(?<![\\p{L}\\p{N}_])"
-            + NSRegularExpression.escapedPattern(for: spoken)
-            + "(?![\\p{L}\\p{N}_])"
-        guard let regex = try? NSRegularExpression(
-            pattern: pattern,
-            options: [.caseInsensitive, .useUnicodeWordBoundaries]
-        ) else { continue }
+        guard let (_, regex) = DictionaryPatternCache.compiledRule(forSpoken: rule.spoken) else { continue }
         for match in regex.matches(in: text, options: [], range: fullRange) {
             let intersects = protected.contains { NSIntersectionRange($0, match.range).length > 0 }
             guard !intersects else { continue }

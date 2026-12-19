@@ -189,16 +189,53 @@ struct LiveMediaVolumeHAL: MediaVolumeHAL {
 protocol MediaDucking: Sendable {
     func duck(sessionID: UUID) async
     func restore(sessionID: UUID) async
+    /// Sample output activity BEFORE the start tone plays (the tone itself
+    /// activates the output, which defeated duck's inactive-skip gate).
+    /// The sample is consumed by the next `duck()` call.
+    func outputIsActive() -> Bool
+    /// Non-blocking press-path hook: records when Oto's start tone will ring
+    /// (preventing double-tap Tap 2 from mistaking Tap 1's tone for media) and
+    /// samples CoreAudio output activity off `@MainActor`.
+    func prepareForPress(toneDuration: Duration)
+}
+
+extension MediaDucking {
+    func outputIsActive() -> Bool { false }
+    func prepareForPress(toneDuration: Duration) {}
 }
 
 /// Mutes media on `.recording`, restores on every terminal state.
-/// All state is MainActor-isolated; HAL calls are synchronous and fast.
+/// State is MainActor-isolated; the HAL call SEQUENCES run detached
+/// (utility queue) so synchronous AudioObject calls never block the
+/// MainActor — callers still await completion, preserving ordering
+/// (duck lands before recording opens; restore lands before the stop tone).
 @MainActor
 final class MediaDuck: MediaDucking {
     private let defaults: UserDefaults
     private let hal: any MediaVolumeHAL
     private let isEnabledOverride: (@Sendable () -> Bool)?
     private let log = Logger(subsystem: "app.Oto", category: "mediaduck")
+
+    /// Pre-tone activity sample consumed by the next `duck()` (see
+    /// `outputIsActive()` / `prepareForPress(toneDuration:)`).
+    private var preToneActiveSample: Bool?
+    private var pendingSampleTask: Task<Bool, Never>?
+    /// Deadline until which Oto's own `begin_record.caf` start tone may still
+    /// be ringing on the output device (so double-tap Tap 2 never mistakes
+    /// Tap 1's start tone for playing media and falsely mutes volume).
+    private var ownToneActiveUntil: ContinuousClock.Instant?
+    /// Monotonic generation guarding async `duck()` / `restore()` suspensions
+    /// so a rapid cancel + new session can never race or corrupt state.
+    private var operationGeneration: UInt64 = 0
+
+    private enum DuckOutcome {
+        case noControl, silent, inactive, setFailed
+        case ducked(volume: Float32, device: AudioObjectID, uid: String?)
+    }
+
+    private enum RestoreOutcome {
+        case noControl, userRaised(Float32), setFailed, restored
+    }
 
     /// The ducked session + what to put back. Nil = not ducked, so
     /// restore is a no-op (double-restore safe by construction).
@@ -225,8 +262,63 @@ final class MediaDuck: MediaDucking {
         isEnabledOverride?() ?? MediaDuckSettings.isEnabled(defaults: defaults)
     }
 
+    /// Samples output activity synchronously (test seam / legacy callers).
+    /// Press path uses `prepareForPress(toneDuration:)` to stay off MainActor.
+    func outputIsActive() -> Bool {
+        let now = ContinuousClock.now
+        if let toneUntil = ownToneActiveUntil, now < toneUntil {
+            // Our own start tone is still ringing; keep the previous pre-tone
+            // sample (false if none) rather than mistaking our cue for media.
+            let carried = preToneActiveSample ?? false
+            preToneActiveSample = carried
+            return carried
+        }
+        let active: Bool
+        if let current = hal.currentVolume() {
+            active = hal.isOutputActive(onDevice: current.device)
+        } else {
+            active = false
+        }
+        preToneActiveSample = active
+        return active
+    }
+
+    /// Non-blocking press-path sampler: kicks off CoreAudio HAL activity
+    /// inspection off `@MainActor` before the start tone rings, and marks the
+    /// tone's duration so a rapid double-tap doesn't sample Tap 1's own tone.
+    func prepareForPress(toneDuration: Duration) {
+        let now = ContinuousClock.now
+        let toneStillRinging = ownToneActiveUntil.map { now < $0 } ?? false
+        if toneDuration > .zero {
+            // Add small audio buffer drain margin (80 ms) beyond file length.
+            ownToneActiveUntil = now.advanced(by: toneDuration + .milliseconds(80))
+        }
+        guard isEnabled else {
+            pendingSampleTask?.cancel()
+            pendingSampleTask = nil
+            preToneActiveSample = nil
+            return
+        }
+        if toneStillRinging {
+            // Keep the already-sampled pre-tone result from Tap 1.
+            return
+        }
+        pendingSampleTask?.cancel()
+        preToneActiveSample = nil
+        let hal = self.hal
+        pendingSampleTask = Task.detached(priority: .userInitiated) {
+            if let current = hal.currentVolume() {
+                return hal.isOutputActive(onDevice: current.device)
+            }
+            return false
+        }
+    }
+
     func duck(sessionID: UUID) async {
         guard isEnabled else {
+            pendingSampleTask?.cancel()
+            pendingSampleTask = nil
+            preToneActiveSample = nil
             // Heal any stranded slot left behind by a prior failed restore
             // even if the user subsequently toggled MediaDuck off.
             if let stranded = duckedSessionID {
@@ -240,57 +332,93 @@ final class MediaDuck: MediaDucking {
         // its owner restores it — never steal a live duck).
         if duckedSessionID == sessionID { return }
         if let holder = duckedSessionID, holder != sessionID {
-            // Stale owner (its restore failed and kept the slot — the only
-            // way a different session arrives here under one-live-session):
-            // adopt without touching the volume (already 0 from the dead
-            // session's duck). savedVolume/Device/flag stay: they describe
-            // the pre-duck level THIS session must restore. A future
-            // multi-session design must revisit this branch.
             duckedSessionID = sessionID
             log.info("duck adopted stale slot \(holder.uuidString.prefix(8), privacy: .public)")
             return
         }
         guard duckedSessionID == nil else { return }
-        guard let current = hal.currentVolume() else {
+
+        operationGeneration &+= 1
+        let gen = operationGeneration
+
+        let sample: Bool?
+        if let syncSample = preToneActiveSample {
+            preToneActiveSample = nil
+            sample = syncSample
+        } else if let task = pendingSampleTask {
+            pendingSampleTask = nil
+            sample = await task.value
+        } else {
+            sample = nil
+        }
+        guard operationGeneration == gen, duckedSessionID == nil else { return }
+
+        let hal = self.hal
+        let outcome = await Task.detached(priority: .userInitiated) { () -> DuckOutcome in
+            guard let current = hal.currentVolume(),
+                  hal.deviceHasVolumeControl(current.device)
+            else { return .noControl }
+            guard current.volume > 0.001 else { return .silent }
+            let active = sample ?? hal.isOutputActive(onDevice: current.device)
+            guard active else { return .inactive }
+            guard hal.setVolume(0.0, onDevice: current.device) else { return .setFailed }
+            return .ducked(
+                volume: current.volume, device: current.device,
+                uid: hal.deviceUID(for: current.device))
+        }.value
+
+        // If `restore()` or a newer session's `duck()` superseded us while the
+        // detached HAL write was in flight, immediately undo the mute so we
+        // never leave the user's audio stuck muted or clobber a newer session.
+        if operationGeneration != gen {
+            if case .ducked(let volume, let device, _) = outcome {
+                _ = await Task.detached(priority: .userInitiated) {
+                    hal.setVolume(volume, onDevice: device)
+                }.value
+            }
+            return
+        }
+
+        switch outcome {
+        case .noControl:
             log.info("duck skipped — no vmvc control on default output")
             return
-        }
-        guard current.volume > 0.001 else {
+        case .silent:
             log.info("duck skipped — output already silent")
             return
-        }
-        guard hal.isOutputActive(onDevice: current.device) else {
+        case .inactive:
             log.info("duck skipped — no audio playing on default output")
             return
-        }
-        guard hal.setVolume(0.0, onDevice: current.device) else {
+        case .setFailed:
             log.error("duck set failed — leaving volume untouched")
             return
+        case .ducked(let volume, let device, let uid):
+            duckedSessionID = sessionID
+            savedVolume = volume
+            savedDevice = device
+            defaults.set(true, forKey: MediaDuckSettings.crashedKey)
+            defaults.set(volume, forKey: MediaDuckSettings.savedVolumeKey)
+            defaults.set(Int(device), forKey: MediaDuckSettings.savedDeviceKey)
+            if let uid {
+                defaults.set(uid, forKey: MediaDuckSettings.savedDeviceUIDKey)
+            } else {
+                defaults.removeObject(forKey: MediaDuckSettings.savedDeviceUIDKey)
+            }
+            log.info("ducked \(sessionID.uuidString.prefix(8), privacy: .public)")
         }
-        duckedSessionID = sessionID
-        savedVolume = current.volume
-        savedDevice = current.device
-        defaults.set(true, forKey: MediaDuckSettings.crashedKey)
-        defaults.set(current.volume, forKey: MediaDuckSettings.savedVolumeKey)
-        defaults.set(Int(current.device), forKey: MediaDuckSettings.savedDeviceKey)
-        if let uid = hal.deviceUID(for: current.device) {
-            defaults.set(uid, forKey: MediaDuckSettings.savedDeviceUIDKey)
-        } else {
-            defaults.removeObject(forKey: MediaDuckSettings.savedDeviceUIDKey)
-        }
-        log.info("ducked \(sessionID.uuidString.prefix(8), privacy: .public)")
     }
 
     func restore(sessionID: UUID) async {
-        // Session-scoped: never clear another owner's duck. Unreachable
-        // via one-live-session today, but the contract holds regardless —
-        // a foreign restore is a no-op, never an early unduck.
+        // Invalidate any in-flight `duck()` for this or an earlier session and
+        // clear stale pre-tone samples so a cancelled session never leaks them.
+        operationGeneration &+= 1
+        pendingSampleTask?.cancel()
+        pendingSampleTask = nil
+        preToneActiveSample = nil
+        // Session-scoped: never clear another owner's duck.
         guard savedVolume != nil, savedDevice != nil,
               duckedSessionID == sessionID
         else { return }
-        // Immediate by contract: when this returns the output is audible
-        // again (or the failure kept the slot + crash flag for retry). The
-        // stop cue plays right after this call, so a park would swallow it.
         await finishRestore(sessionID: sessionID)
     }
 
@@ -300,32 +428,39 @@ final class MediaDuck: MediaDucking {
         guard let volume = savedVolume, let device = savedDevice,
               duckedSessionID == sessionID
         else { return }
-        // Prefer the ducked device (it may no longer be default after a
-        // mid-session switch); fall back to the current default output.
-        // Either way the user gets sound back — the target is logged.
-        let target: AudioObjectID
-        if hal.deviceHasVolumeControl(device) {
-            target = device
-        } else if let current = hal.currentVolume() {
-            target = current.device
-        } else {
+        let hal = self.hal
+        let outcome = await Task.detached(priority: .utility) { () -> RestoreOutcome in
+            // Prefer the ducked device (it may no longer be default after a
+            // mid-session switch); fall back to the current default output.
+            // Either way the user gets sound back — the target is logged.
+            let target: AudioObjectID
+            if hal.deviceHasVolumeControl(device) {
+                target = device
+            } else if let current = hal.currentVolume() {
+                target = current.device
+            } else {
+                return .noControl
+            }
+            // If the user manually raised volume during dictation, honor
+            // their adjustment instead of clobbering it with the pre-duck level.
+            if let liveVolume = hal.volume(onDevice: target), liveVolume > 0.05 {
+                return .userRaised(liveVolume)
+            }
+            return hal.setVolume(volume, onDevice: target) ? .restored : .setFailed
+        }.value
+        switch outcome {
+        case .noControl:
             log.error("restore failed — no controllable output; launch-restore flag kept")
-            return
-        }
-        // If the user manually raised volume during dictation, honor their
-        // adjustment instead of clobbering it with the pre-duck level.
-        if let liveVolume = hal.volume(onDevice: target), liveVolume > 0.05 {
+        case .userRaised(let liveVolume):
             clearDuckSlot()
             log.info("restore skipped — user raised volume to \(liveVolume, privacy: .public)")
-            return
-        }
-        if hal.setVolume(volume, onDevice: target) {
+        case .restored:
             // Clear ONLY on verified success: a transient set failure
             // keeps slot + flag, so the next restore (or relaunch)
             // retries instead of stranding the user muted.
             clearDuckSlot()
             log.info("restored \(sessionID.uuidString.prefix(8), privacy: .public)")
-        } else {
+        case .setFailed:
             log.error("restore set failed — launch-restore flag kept")
         }
     }

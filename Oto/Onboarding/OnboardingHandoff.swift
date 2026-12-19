@@ -137,18 +137,29 @@ enum OnboardingHandoff {
         self.inFlight = window
 
         let target = end.offsetBy(dx: -cover.minX, dy: -cover.minY)
+        let finishFlight: @MainActor () -> Void = {
+            let stillActive = self.inFlight === window
+            guard stillActive else { return }
+            self.inFlight = nil
+            window.orderOut(nil)
+            window.close()
+            // The tap is the tap of the landing, not of a window closing.
+            OtoHaptics.handoffLanded()
+            arrival()
+        }
         CATransaction.begin()
         CATransaction.setCompletionBlock {
             Task { @MainActor in
-                let stillActive = self.inFlight === window
-                window.orderOut(nil)
-                window.close()
-                if stillActive { self.inFlight = nil }
-                guard stillActive else { return }
-                // The tap is the tap of the landing, not of a window closing.
-                OtoHaptics.handoffLanded()
-                arrival()
+                finishFlight()
             }
+        }
+        // Safety net: if AppKit drops the Core Animation completion callback
+        // (display sleep, space switch), complete instead of stranding a dead
+        // Finish state and lingering overlay window.
+        let fallbackDelay = Self.flightDuration + 0.15
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(fallbackDelay))
+            finishFlight()
         }
         // The same quintic ease the pair rose to the header with.
         let group = CAAnimationGroup()

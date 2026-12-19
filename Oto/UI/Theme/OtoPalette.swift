@@ -10,6 +10,7 @@
 
 import AppKit
 import SwiftUI
+import Synchronization
 
 enum OtoPalette {
     static let ground = Color(nsColor: NS.ground)
@@ -82,7 +83,11 @@ enum OtoPalette {
         )
 
         /// Test-only seam used by `OtoPalette.white(_:for:highContrastOverride:)`.
-        nonisolated(unsafe) static var highContrastOverride: Bool?
+        private nonisolated static let highContrastOverrideStorage = Mutex<Bool?>(nil)
+        nonisolated static var highContrastOverride: Bool? {
+            get { highContrastOverrideStorage.withLock { $0 } }
+            set { highContrastOverrideStorage.withLock { $0 = newValue } }
+        }
 
         nonisolated private static let supportedAppearances: [NSAppearance.Name] = [
             .accessibilityHighContrastDarkAqua,

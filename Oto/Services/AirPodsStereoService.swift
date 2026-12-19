@@ -110,15 +110,20 @@ nonisolated final class CoreAudioBluetoothStereoHAL: BluetoothStereoHAL, @unchec
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        let status = withUnsafePointer(to: &cfDict) { ptr in
-            AudioObjectSetPropertyData(
-                outputID,
-                &address,
-                0,
-                nil,
-                UInt32(MemoryLayout<CFDictionary>.size),
-                ptr
-            )
+        // Keep the bridged dictionary alive for the whole HAL call: it is
+        // passed unretained, and the size must be the pointer's, not the
+        // (opaque) CFDictionary struct's.
+        let status = withExtendedLifetime(dict) {
+            withUnsafePointer(to: &cfDict) { ptr in
+                AudioObjectSetPropertyData(
+                    outputID,
+                    &address,
+                    0,
+                    nil,
+                    UInt32(MemoryLayout<Unmanaged<CFDictionary>?>.size),
+                    ptr
+                )
+            }
         }
         return status == noErr
     }
@@ -351,21 +356,17 @@ nonisolated final class AirPodsStereoService: @unchecked Sendable {
     /// Marks dictation active: engages Stereo HFP (if enabled & supported) and
     /// prevents idle/toggle release until dictation finishes.
     func noteDictationStarted() {
-        // Fast path when opted out (default): never block press-to-ready on
-        // the serial HAL queue.
-        guard enabledProvider() else {
-            queue.async {
-                self.isDictating = true
-                self.pendingReleaseAfterDictation = false
-                self.cancelIdleTimerOnQueue()
-            }
-            return
-        }
-        queue.sync {
+        // Single async enqueue on the serial HAL queue: preserves FIFO order
+        // with `noteDictationFinished()` and `reconcile()`, never blocks
+        // press-to-ready on slow Bluetooth HAL calls, and cannot race a
+        // toggle-off or sleep between setting `isDictating` and engaging.
+        queue.async {
             self.isDictating = true
             self.pendingReleaseAfterDictation = false
             self.cancelIdleTimerOnQueue()
-            self.engageIfCapableOnQueue()
+            if self.enabledProvider() {
+                self.engageIfCapableOnQueue()
+            }
         }
     }
 
@@ -396,7 +397,9 @@ nonisolated final class AirPodsStereoService: @unchecked Sendable {
     // MARK: - Queue-isolated state machine
 
     private func releaseForSleep() {
-        queue.async {
+        // Synchronous: willSleep must complete the release BEFORE the
+        // system suspends — an async block may never run.
+        queue.sync {
             self.isDictating = false
             self.pendingReleaseAfterDictation = false
             self.releaseOnQueue(reason: "system sleep")
@@ -416,8 +419,16 @@ nonisolated final class AirPodsStereoService: @unchecked Sendable {
     }
 
     private func engageIfCapableOnQueue() {
+        guard enabledProvider() else { return }
         guard let target = hal.currentBluetoothInputTarget(), target.stereoHFPCapable else {
-            if !isDictating, engagedTarget != nil {
+            if let engaged = engagedTarget, !hal.isAlive(engaged.outputID) {
+                // Device vanished mid-dictation: drop the stale target
+                // locally and release any warm input hold on the dead device.
+                engagedTarget = nil
+                hal.releaseWarmInput(inputID: engaged.inputID)
+                cancelIdleTimerOnQueue()
+                log.info("dropped stale engaged headset (device gone)")
+            } else if !isDictating, engagedTarget != nil {
                 releaseOnQueue(reason: "target no longer stereo-HFP capable")
             }
             return

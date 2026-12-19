@@ -106,21 +106,29 @@ struct FlagsCaptureState: Equatable, Sendable {
         }
     }
 
+    /// Normalizes Apple Silicon / external keyboard Globe (`179`) to canonical
+    /// `kVK_Function` (`63`) so stored triggers, keycaps, and `holdSlots` agree.
+    private nonisolated static func normalizeCode(_ code: UInt16) -> UInt16 {
+        code == UInt16(HIDEventMonitor.globeKeyCode) ? UInt16(kVK_Function) : code
+    }
+
     nonisolated mutating func stepFlagsDown(code: UInt16) -> Outcome {
-        guard ModifierHoldState.flag(for: code) != nil else { return .none }
+        let canonical = Self.normalizeCode(code)
+        guard ModifierHoldState.flag(for: canonical) != nil else { return .none }
         if let current = armed {
-            guard current != code else { return .none }
+            guard current != canonical else { return .none }
             armed = nil
             return .chord
         }
-        armed = code
+        armed = canonical
         return .none
     }
 
     nonisolated mutating func stepFlagsUp(code: UInt16) -> Outcome {
-        guard armed == code else { return .none }
+        let canonical = Self.normalizeCode(code)
+        guard armed == canonical else { return .none }
         armed = nil
-        return .capture(code: code)
+        return .capture(code: canonical)
     }
 
     /// Any keyDown ends a pending arm (the combo path owns the gesture).

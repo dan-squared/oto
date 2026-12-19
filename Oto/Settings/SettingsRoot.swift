@@ -179,6 +179,7 @@ private struct RadianSettingsSidebarList: View {
     @State private var highlightedPane: SettingsPane?
     @State private var rowFrames: [SettingsPane: CGRect] = [:]
     @State private var hasPlacedSelector = false
+    @State private var arrowKeyMonitor: Any?
 
     private var activeSelection: SettingsPane {
         highlightedPane ?? selection
@@ -252,6 +253,18 @@ private struct RadianSettingsSidebarList: View {
         }
         .onAppear {
             highlightedPane = selection
+            installArrowKeyMonitor()
+        }
+        .onDisappear {
+            removeArrowKeyMonitor()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .otoSettingsWindowWillHide)) { _ in
+            removeArrowKeyMonitor()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if (note.object as? NSWindow)?.title == SettingsWindowLocator.windowTitle {
+                installArrowKeyMonitor()
+            }
         }
         .onChange(of: selection) { _, newValue in
             highlightedPane = newValue
@@ -309,6 +322,38 @@ private struct RadianSettingsSidebarList: View {
             selection = target
         }
     }
+
+    /// Handles Up/Down arrows for the Settings sidebar without hijacking text
+    /// inputs, popups, sliders, or sheets. Because the sidebar list keeps
+    /// `.focusable(false)`, SwiftUI's `.onKeyPress` alone never fires unless a
+    /// row already owns focus.
+    private func installArrowKeyMonitor() {
+        guard arrowKeyMonitor == nil else { return }
+        arrowKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [self] event in
+            guard event.keyCode == 125 || event.keyCode == 126 else { return event }
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            guard mods.isEmpty else { return event }
+            guard let window = event.window,
+                  window.title == SettingsWindowLocator.windowTitle,
+                  window.isKeyWindow,
+                  window.attachedSheet == nil
+            else { return event }
+            if let responder = window.firstResponder,
+               responder is NSText || responder is NSTextField || responder is NSPopUpButton || responder is NSSlider
+            {
+                return event
+            }
+            moveSelection(by: event.keyCode == 126 ? -1 : 1)
+            return nil
+        }
+    }
+
+    private func removeArrowKeyMonitor() {
+        if let monitor = arrowKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            arrowKeyMonitor = nil
+        }
+    }
 }
 
 private struct SidebarRowPressStyle: ButtonStyle {
@@ -347,6 +392,7 @@ struct SettingsRoot: View {
     /// the detail column's top-right corner. Panes publish; the root renders.
     @State private var chrome = SettingsChrome()
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.settingsPaneBridge) private var paneBridge
 
     /// Probe-only entry point: `OTO_SETTINGS_PANE=intelligence` opens that
     /// pane so the screenshot probe can capture it. Absent in normal use.
@@ -422,6 +468,20 @@ struct SettingsRoot: View {
         .task {
             uiState.ensureLoaded()
         }
+        .onAppear {
+            paneBridge?.isMounted = true
+            if let pending = paneBridge?.consumeRequestedPane() {
+                var plain = Transaction()
+                plain.disablesAnimations = true
+                withTransaction(plain) {
+                    self.select(pending)
+                }
+            }
+        }
+        .onChange(of: paneBridge?.requestedPane) { _, requested in
+            guard requested != nil, let pane = paneBridge?.consumeRequestedPane() else { return }
+            self.select(pane)
+        }
 #if DEBUG
         // Probe-only: lets the screenshot walk visit panes without a mouse.
         .onReceive(NotificationCenter.default.publisher(for: .otoProbeSelectPane)) { note in
@@ -441,6 +501,7 @@ struct SettingsRoot: View {
             guard let raw = note.object as? String,
                   let pane = SettingsPane(rawValue: raw)
             else { return }
+            _ = paneBridge?.consumeRequestedPane()
             self.select(pane)
         }
         // Granting happens in System Settings, so coming back must refresh

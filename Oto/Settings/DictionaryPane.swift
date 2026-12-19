@@ -28,20 +28,26 @@ struct DictionaryPane: View {
         VStack(spacing: 0) {
             if dictionary.saveFailed { SaveFailureNote() }
             if dictionary.rules.isEmpty {
-                OtoPaneCanvas {
-                    OtoEmptyState(
-                        symbol: "character.book.closed",
-                        title: "Your words, your way",
-                        message: "Teach Oto how you say things. A spoken form becomes the replacement every time you dictate.",
-                        chips: [
-                            .init(symbol: "person.text.rectangle", label: "Names", color: .crimson),
-                            .init(symbol: "textformat.abc", label: "Jargon", color: .ocean),
-                            .init(symbol: "arrow.right", label: "Shorthand", color: .violet),
-                        ],
-                        actionTitle: "Add your first rule",
-                        action: { addingRule = true },
-                        footnote: dictationFootnote("Applies whenever you dictate with")
-                    )
+                VStack(spacing: 0) {
+                    OtoPaneCanvas {
+                        OtoEmptyState(
+                            symbol: "character.book.closed",
+                            title: "Your words, your way",
+                            message: "Teach Oto how you say things. A spoken form becomes the replacement every time you dictate.",
+                            chips: [
+                                .init(symbol: "person.text.rectangle", label: "Names", color: .crimson),
+                                .init(symbol: "textformat.abc", label: "Jargon", color: .ocean),
+                                .init(symbol: "arrow.right", label: "Shorthand", color: .violet),
+                            ],
+                            actionTitle: "Add your first rule",
+                            action: { addingRule = true },
+                            footnote: dictationFootnote("Applies whenever you dictate with")
+                        )
+                    }
+                    Divider().opacity(0.5)
+                    learnFromCorrectionsRow
+                        .padding(.horizontal, 34)
+                        .padding(.vertical, 12)
                 }
             } else {
                 OtoPaneForm {
@@ -52,18 +58,10 @@ struct DictionaryPane: View {
                     }
 
                     Section {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Toggle("Learn from corrections", isOn: $learnFromCorrections)
-                                .accessibilityIdentifier("LearnFromCorrectionsToggle")
-                                .frame(maxWidth: .infinity)
-                            Text("Automatically adds names and terms you manually fix right after dictating.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        learnFromCorrectionsRow
                         HStack(spacing: 12) {
                             Spacer(minLength: 0)
-                            Button("Clear") { showClearDictionaryConfirm = true }
+                            Button("Clear All…", role: .destructive) { showClearDictionaryConfirm = true }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .tint(.red)
@@ -111,6 +109,18 @@ struct DictionaryPane: View {
             }
         } message: {
             Text("This removes every dictionary rule on this Mac. Cannot be undone.")
+        }
+    }
+
+    private var learnFromCorrectionsRow: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Toggle("Learn from corrections", isOn: $learnFromCorrections)
+                .accessibilityIdentifier("LearnFromCorrectionsToggle")
+                .frame(maxWidth: .infinity)
+            Text("Automatically adds names and terms you manually fix right after dictating.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -199,6 +209,7 @@ private struct DictionaryRuleEditor: View {
     @State private var scopeGlobal = true
     @State private var bundleIDs: [String] = []
     @State private var isEnabled = true
+    @State private var isSaving = false
     @State private var error: String?
     @State private var warning: String?
 
@@ -223,14 +234,20 @@ private struct DictionaryRuleEditor: View {
             }
             HStack {
                 Button("Cancel", role: .cancel) { onDone(nil) }
+                    .disabled(isSaving)
                 Spacer()
-                Button("Save") { save() }
+                Button(isSaving ? "Saving…" : "Save") { save() }
                     .buttonStyle(.borderedProminent)
+                    .disabled(isSaving)
             }
         }
         .formStyle(.grouped)
         .frame(minWidth: 420, minHeight: 320)
         .onAppear { seed() }
+        .onChange(of: spoken) { _, _ in recomputeWarning() }
+        .onChange(of: scopeGlobal) { _, _ in recomputeWarning() }
+        .onChange(of: bundleIDs) { _, _ in recomputeWarning() }
+        .onChange(of: isEnabled) { _, _ in recomputeWarning() }
     }
 
     private func seed() {
@@ -240,13 +257,32 @@ private struct DictionaryRuleEditor: View {
             scopeGlobal = rule.bundleIDs.isEmpty
             bundleIDs = rule.bundleIDs
             isEnabled = rule.isEnabled
-            warning = dictionary.precedenceWarning(for: rule)
         }
+        recomputeWarning()
+    }
+
+    private func recomputeWarning() {
+        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            warning = nil
+            return
+        }
+        let draft = DictionaryRule(
+            id: rule?.id ?? UUID(),
+            spoken: spoken,
+            replacement: replacement,
+            bundleIDs: scopeGlobal ? [] : bundleIDs,
+            isEnabled: isEnabled
+        )
+        warning = dictionary.precedenceWarning(for: draft)
     }
 
     private func save() {
+        guard !isSaving else { return }
         error = nil
+        isSaving = true
         Task {
+            defer { isSaving = false }
             let scope: AppScope = scopeGlobal ? .global : .apps(bundleIDs)
             if let rule {
                 var edited = rule

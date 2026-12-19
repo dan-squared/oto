@@ -134,7 +134,7 @@ private enum DeliveryProbeRunner {
                     continuation.resume(returning: .unavailable)
                 }
             }
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 let probe = work()
                 timeoutTask.cancel()
                 if gate.claim() {
@@ -185,10 +185,10 @@ enum DeliveryVerification {
         }
         let clock = ContinuousClock()
         let deadline = clock.now + .nanoseconds(Int64(clamping: budget))
-        if poll > 0 {
-            await sleep(poll)
-        }
-        while clock.now < deadline {
+        // Read FIRST (fast paste lands are usually already visible), then
+        // sleep only the remaining slice of the poll interval so the loop
+        // never overshoots the deadline by a full poll.
+        while true {
             if Task.isCancelled {
                 return DeliveryResult(outcome: .unverifiable, characterCountGrew: false)
             }
@@ -199,7 +199,17 @@ enum DeliveryVerification {
                 }
                 return DeliveryResult(outcome: .unverifiable, characterCountGrew: false)
             }
-            await sleep(poll)
+            let remaining = deadline - clock.now
+            if remaining <= .zero { break }
+            let pollDuration = Duration.nanoseconds(Int64(clamping: poll))
+            if remaining <= pollDuration {
+                let components = remaining.components
+                let remNs = UInt64(clamping: components.seconds) * 1_000_000_000
+                    + UInt64(components.attoseconds) / 1_000_000_000
+                await sleep(remNs)
+            } else {
+                await sleep(poll)
+            }
         }
         let after = probe.read()
         let grew = after.map { $0.characterCountGrew(from: initial) } ?? false

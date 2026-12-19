@@ -294,8 +294,9 @@ struct OtoApp: App {
         var insertionTimings = InsertionTimings()
         insertionTimings.keyStep = experiment.keyStepNs
         insertionTimings.restoreDelay = experiment.restoreDelayNs
+        let clipboardOwner = SharedClipboardOwner()
         let inserter = RealTextInsertion(
-            events: insertionEvents, timings: insertionTimings
+            events: insertionEvents, timings: insertionTimings, clipboardOwner: clipboardOwner
         )
         let persistence = LocalPersistence()
         let dictionaryStore = DictionaryStore(persistence: persistence)
@@ -337,13 +338,14 @@ struct OtoApp: App {
                 }
             }
         )
+        let mediaDuck = MediaDuck()
         let coordinator = DictationCoordinator(
             audio: audio,
             speech: speech,
             targetService: RealTargetCapture(),
             inserter: inserter,
             history: historyStore,
-            mediaDuck: MediaDuck(),
+            mediaDuck: mediaDuck,
             polish: polishService,
             cleanupProvider: { bundleID in EffectiveCleanup.resolve(for: bundleID) },
             speechCleanupProvider: { SpeechCleanupSettings.current() },
@@ -383,7 +385,9 @@ struct OtoApp: App {
         let modalController = NoTargetModalController()
         let permissionController = PermissionModalController()
         let transformRunner = TransformRunner(
-            grabber: LiveSelectionGrabber(events: insertionEvents, timings: insertionTimings),
+            grabber: LiveSelectionGrabber(
+                events: insertionEvents, timings: insertionTimings, clipboardOwner: clipboardOwner
+            ),
             inserter: inserter,
             targetService: RealTargetCapture(),
             polish: polishService
@@ -408,7 +412,7 @@ struct OtoApp: App {
         self.historyStore = historyStore
         DockRestoreDelegate.history = historyStore
         self.feedbackSounds = feedbackSounds
-        let dispatch = ShortcutDispatch(coordinator: coordinator, sounds: feedbackSounds)
+        let dispatch = ShortcutDispatch(coordinator: coordinator, sounds: feedbackSounds, mediaDuck: mediaDuck)
         self.dispatch = dispatch
         DockRestoreDelegate.dispatch = dispatch
         // Shortcut layer: Carbon combos + HID tap (Right Command hold
@@ -499,11 +503,15 @@ struct OtoApp: App {
         // Cohere model state) off the launch path so opening Settings is instant.
         settingsUIState.ensureLoaded()
         Task {
-            await dictionaryStore.load()
-            await snippetStore.load()
-            await historyStore.load()
+            // Load dictionary & snippets concurrently FIRST and push them to the
+            // coordinator before loading the larger history store so the very
+            // first dictation after launch already has rules & snippets active.
+            async let dictLoad: Void = dictionaryStore.load()
+            async let snippetLoad: Void = snippetStore.load()
+            _ = await (dictLoad, snippetLoad)
             await coordinator.setDictionaryRules(dictionaryStore.rules)
             await coordinator.setSnippets(snippetStore.snippets)
+            await historyStore.load()
         }
     }
 

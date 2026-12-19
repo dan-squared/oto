@@ -38,6 +38,9 @@ struct IntelligencePane: View {
     @State private var customInstruction: String
     @State private var customSaveTask: Task<Void, Never>?
     @State private var appOverrides: [AppCleanupOverride]
+    @State private var sortedAppOverrides: [AppCleanupOverride] = []
+    @State private var resolvedAppNames: [String: String] = [:]
+    @State private var resolvedAppPaths: [String: String] = [:]
     @State private var installedApps: [InstalledApp] = InstalledApps.cached
     @State private var addingAppRule = false
     @State private var editingAppRule: AppCleanupOverride?
@@ -85,6 +88,7 @@ struct IntelligencePane: View {
         }
         .onAppear {
             self.publishAccessory()
+            self.rebuildAppOverrideCache()
             if enabled, level.wrappedValue != .none, availability == .available {
                 polish.prewarm(job: .cleanup(level.wrappedValue))
             }
@@ -92,6 +96,7 @@ struct IntelligencePane: View {
         .task {
             if installedApps.isEmpty {
                 installedApps = await InstalledApps.load()
+                rebuildAppOverrideCache()
             }
         }
         .onChange(of: enabled) { _, on in
@@ -106,11 +111,11 @@ struct IntelligencePane: View {
         }
         .onDisappear {
             flushCustomSave()
-            if recording != nil {
-                recording = nil
-                acceptedRecording = nil
-                transforms.start()
-            }
+            stopRecordingIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .otoSettingsWindowWillHide)) { _ in
+            flushCustomSave()
+            stopRecordingIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             let latestAvailability = polish.availability()
@@ -488,50 +493,79 @@ struct IntelligencePane: View {
         ).save()
     }
 
+    private func stopRecordingIfNeeded() {
+        if recording != nil {
+            recording = nil
+            acceptedRecording = nil
+            transforms.start()
+        }
+    }
+
     // MARK: - Per-App Rules
 
     private func refreshAppOverrides() {
         appOverrides = CleanupAppOverrides.load()
+        rebuildAppOverrideCache()
     }
 
-    private var sortedAppOverrides: [AppCleanupOverride] {
-        // Snapshot running app names once instead of querying NSWorkspace on every sort comparison.
+    /// Computes sorted overrides, display names, and bundle paths once per data
+    /// refresh instead of running LaunchServices IPC and sorting inside `body`.
+    private func rebuildAppOverrideCache() {
+        var appsByID: [String: InstalledApp] = [:]
+        appsByID.reserveCapacity(installedApps.count)
+        for app in installedApps {
+            appsByID[AppCleanupOverride.normalizeBundleID(app.bundleID)] = app
+        }
         var runningNames: [String: String] = [:]
+        var runningPaths: [String: String] = [:]
         for app in NSWorkspace.shared.runningApplications {
-            if let bid = app.bundleIdentifier, let name = app.localizedName, !name.isEmpty {
-                runningNames[AppCleanupOverride.normalizeBundleID(bid)] = name
+            guard let bid = app.bundleIdentifier else { continue }
+            let normalized = AppCleanupOverride.normalizeBundleID(bid)
+            if let name = app.localizedName, !name.isEmpty {
+                runningNames[normalized] = name
+            }
+            if let path = app.bundleURL?.path, !path.isEmpty {
+                runningPaths[normalized] = path
             }
         }
-        return appOverrides.sorted { lhs, rhs in
-            let lhsName = displayName(for: lhs.bundleID, runningNames: runningNames)
-            let rhsName = displayName(for: rhs.bundleID, runningNames: runningNames)
+        var names: [String: String] = [:]
+        var paths: [String: String] = [:]
+        names.reserveCapacity(appOverrides.count)
+        paths.reserveCapacity(appOverrides.count)
+        for rule in appOverrides {
+            let key = rule.bundleID
+            if let app = appsByID[key] {
+                names[key] = app.name
+                if !app.path.isEmpty { paths[key] = app.path }
+            } else if let name = runningNames[key] {
+                names[key] = name
+                if let path = runningPaths[key] { paths[key] = path }
+            } else {
+                names[key] = InstalledApps.name(forBundleID: key) ?? key
+                if let path = NSWorkspace.shared.urlForApplication(withBundleIdentifier: key)?.path {
+                    paths[key] = path
+                }
+            }
+            if paths[key] == nil, let path = runningPaths[key] {
+                paths[key] = path
+            }
+        }
+        resolvedAppNames = names
+        resolvedAppPaths = paths
+        sortedAppOverrides = appOverrides.sorted { lhs, rhs in
+            let lhsName = names[lhs.bundleID] ?? lhs.bundleID
+            let rhsName = names[rhs.bundleID] ?? rhs.bundleID
             let order = lhsName.localizedCaseInsensitiveCompare(rhsName)
             if order != .orderedSame { return order == .orderedAscending }
             return lhs.bundleID < rhs.bundleID
         }
     }
 
-    private func displayName(for normalizedBundleID: String, runningNames: [String: String]? = nil) -> String {
-        if let app = resolvedApp(for: normalizedBundleID) {
-            return app.name
-        }
-        if let runningNames, let name = runningNames[normalizedBundleID] {
-            return name
-        }
-        if runningNames == nil,
-           let running = NSWorkspace.shared.runningApplications.first(where: {
-               $0.bundleIdentifier.map(AppCleanupOverride.normalizeBundleID) == normalizedBundleID
-           }), let name = running.localizedName, !name.isEmpty {
-            return name
-        }
-        return InstalledApps.name(forBundleID: normalizedBundleID) ?? normalizedBundleID
-    }
-
     private func appOverrideRow(for rule: AppCleanupOverride) -> some View {
-        let app = resolvedApp(for: rule.bundleID)
-        let appName = displayName(for: rule.bundleID)
+        let appName = resolvedAppNames[rule.bundleID] ?? rule.bundleID
+        let appPath = resolvedAppPaths[rule.bundleID]
         return HStack(spacing: 10) {
-            appIcon(path: app?.path, bundleID: rule.bundleID, size: 18)
+            appIcon(path: appPath, size: 18)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(appName)
@@ -571,18 +605,10 @@ struct IntelligencePane: View {
         }
     }
 
-    private func resolvedApp(for normalizedBundleID: String) -> InstalledApp? {
-        installedApps.first {
-            AppCleanupOverride.normalizeBundleID($0.bundleID) == normalizedBundleID
-        }
-    }
-
     @ViewBuilder
-    private func appIcon(path: String?, bundleID: String, size: CGFloat) -> some View {
-        let resolvedPath = (path?.isEmpty == false ? path : nil)
-            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.path
-        if let resolvedPath {
-            Image(nsImage: InstalledApps.icon(forPath: resolvedPath))
+    private func appIcon(path: String?, size: CGFloat) -> some View {
+        if let path, !path.isEmpty {
+            Image(nsImage: InstalledApps.icon(forPath: path))
                 .resizable()
                 .frame(width: size, height: size)
         } else {
@@ -634,6 +660,8 @@ private struct AppCleanupRuleEditor: View {
     @State private var isChoosingApp = false
     @State private var query = ""
     @State private var installedApps: [InstalledApp] = InstalledApps.cached
+    @State private var cachedAvailableApps: [InstalledApp] = []
+    @State private var cachedSelectedApp: InstalledApp?
 
     var body: some View {
         Form {
@@ -642,7 +670,7 @@ private struct AppCleanupRuleEditor: View {
                     isChoosingApp = true
                 } label: {
                     HStack(spacing: 8) {
-                        if let app = selectedApp {
+                        if let app = cachedSelectedApp {
                             appIcon(for: app)
                             Text(app.name)
                                 .lineLimit(1)
@@ -724,7 +752,12 @@ private struct AppCleanupRuleEditor: View {
         }
         .formStyle(.grouped)
         .frame(minWidth: 420, minHeight: mode == .custom ? 390 : 270)
-        .onAppear { seed() }
+        .onAppear {
+            seed()
+            rebuildAppCache()
+        }
+        .onChange(of: installedApps) { _, _ in rebuildAppCache() }
+        .onChange(of: selectedBundleID) { _, _ in rebuildAppCache() }
         .onChange(of: isChoosingApp) { _, open in
             if !open { query = "" }
         }
@@ -757,7 +790,7 @@ private struct AppCleanupRuleEditor: View {
         }
     }
 
-    private var availableApps: [InstalledApp] {
+    private func rebuildAppCache() {
         var list = installedApps
         let known = Set(list.map { AppCleanupOverride.normalizeBundleID($0.bundleID) })
         if !normalizedSelectedID.isEmpty, !known.contains(normalizedSelectedID) {
@@ -767,20 +800,20 @@ private struct AppCleanupRuleEditor: View {
                 path: NSWorkspace.shared.urlForApplication(withBundleIdentifier: normalizedSelectedID)?.path ?? ""
             ))
         }
-        return list
-    }
-
-    private var selectedApp: InstalledApp? {
-        guard !normalizedSelectedID.isEmpty else { return nil }
-        return availableApps.first {
-            AppCleanupOverride.normalizeBundleID($0.bundleID) == normalizedSelectedID
+        cachedAvailableApps = list
+        if normalizedSelectedID.isEmpty {
+            cachedSelectedApp = nil
+        } else {
+            cachedSelectedApp = list.first {
+                AppCleanupOverride.normalizeBundleID($0.bundleID) == normalizedSelectedID
+            }
         }
     }
 
     private var filteredApps: [InstalledApp] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).localizedLowercase
-        guard !needle.isEmpty else { return availableApps }
-        return availableApps.filter {
+        guard !needle.isEmpty else { return cachedAvailableApps }
+        return cachedAvailableApps.filter {
             $0.name.localizedLowercase.contains(needle)
                 || $0.bundleID.localizedLowercase.contains(needle)
         }
@@ -851,7 +884,9 @@ private struct AppCleanupRuleEditor: View {
         }
         .frame(width: 264, height: 300)
         .task {
-            installedApps = await InstalledApps.load(forceRefresh: true)
+            if installedApps.isEmpty {
+                installedApps = await InstalledApps.load()
+            }
         }
     }
 

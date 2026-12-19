@@ -7,6 +7,40 @@
         <description>Beta updates for Oto.</description>
         <language>en</language>
         <item>
+            <title>1.2</title>
+            <pubDate>Sat, 19 Dec 2026 22:52:17 +0300</pubDate>
+            <link>https://oto.dani.et</link>
+            <sparkle:version>9</sparkle:version>
+            <sparkle:shortVersionString>1.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<h3>What's New in Oto 1.2</h3>
+<h4>New Features</h4>
+<ul>
+  <li><strong>Live Preview in Flow Bar:</strong> Watch your words stream smoothly in up to 3 lines inside the expanded Liquid Glass pill with monotonic per-word reveal, blinking caret, and zero flicker across Apple Speech and Cohere Transcribe 2 Nano.</li>
+  <li><strong>CleanupTaggerV3.1 On-Device Cleanup:</strong> Optional ~30 MB INT8 ModernBERT Span-CRF model with punctuation and number formatting, instant rule-based fallback, and app-aware casual or prose styling.</li>
+  <li><strong>Accuracy Pack:</strong> Speech-aware release tail, ephemeral active-window screen vocabulary, phonetic sound-alike dictionary matching, built-in tech terms and acronyms, cursor-aware mid-sentence insertion, and post-paste Learn from corrections.</li>
+  <li><strong>AirPods Stereo HFP:</strong> Opt-in support under Dictation &rarr; Microphone.</li>
+</ul>
+<h4>Performance</h4>
+<ul>
+  <li><strong>Faster End-to-End Pipeline:</strong> Parallelized Apple Speech setup, chunked Accelerate/vDSP audio capture, Cohere cold-start model caching with async decoder prediction, and Release <code>-O</code> optimization.</li>
+  <li><strong>Lower Overhead:</strong> Event-driven Flow Bar with zero idle polling, coalesced coordinator snapshots, batched Accessibility reads with caching, reusable TextKit stacks, and concurrent startup loading.</li>
+</ul>
+<h4>Fixes &amp; Polish</h4>
+<ul>
+  <li><strong>Stability &amp; Races:</strong> Fixed an Apple Speech buffer aliasing race, CleanupV3 double-resume crash, shortcut-recorder retain cycles, and Settings prepare continuation cancellation.</li>
+  <li><strong>Hotkeys, Clipboard &amp; Media:</strong> Fixed function-key and Globe key mapping, hands-free Right Option click-stop, Escape reset deadlocks, async clipboard clobbering, large-clipboard direct-typing fallback, Chromium Shift+Return, and double-tap media ducking.</li>
+  <li><strong>UI &amp; Text Quality:</strong> Fixed filler deletion regressions, CJK/RTL/abbreviation Live Preview edge cases, Flow Bar Light/Dark glass contrast and morphing, Speech Cleanup toggle simplification, and History search bar alignment.</li>
+</ul>
+]]></description>
+            <enclosure url="https://oto.dani.et/updates/Oto-1.2-9.zip" length="4682552" type="application/octet-stream" sparkle:edSignature="OHfAJUskhusurvP7slwf495N/hLqGJIaomXXXdsfmWOHAKUTXPK1AdLYtsOFIQUOC10AxaK1q/KVrbKJw5WEDw=="/>
+            <sparkle:deltas>
+                <enclosure url="https://oto.dani.et/updates/Oto9-8.delta" sparkle:deltaFrom="8" length="914866" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="BiWx+1z9cKMcaMoHDb2/OofYGOT3kfTNjXCV9iJPiyXQUsUICC29M2QLbEZi7gPYIqmtppIPweYjTKxmBo9pBQ=="/>
+                <enclosure url="https://oto.dani.et/updates/Oto9-7.delta" sparkle:deltaFrom="7" length="966866" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="PFOn+Im8x/sKOc1Ml4uc7WeVRzlTSOVPyfSH+m6k0FjLwUmDK96KoSrskw6GnEr+Qmtpd43uuyq6druHduRbBA=="/>
+                <enclosure url="https://oto.dani.et/updates/Oto9-6.delta" sparkle:deltaFrom="6" length="987986" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="CL7eIN9rgbGnoobMtJI/lNgfMsJZS2ifmy9mK+PGW98GlsWIhjbbMNCCDeFc9IuU7d+0Daay+mPQpu6wuAYACA=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.1.5</title>
             <pubDate>Thu, 10 Dec 2026 22:11:59 +0300</pubDate>
             <link>https://oto.dani.et</link>
@@ -30,15 +64,6 @@
             <sparkle:deltas>
                 <enclosure url="https://oto.dani.et/updates/Oto7-6.delta" sparkle:deltaFrom="6" length="198558" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="DXOtRqkBb74x7+yWF9j4aFY6XfLVJHgQO2M2ukaMLrJT0SLw3tecyS+m5sl7qzGD7N7ASU/3+HusnKpweQQ7Dg=="/>
             </sparkle:deltas>
-        </item>
-        <item>
-            <title>1.1.3</title>
-            <pubDate>Wed, 09 Dec 2026 22:11:07 +0300</pubDate>
-            <link>https://oto.dani.et</link>
-            <sparkle:version>6</sparkle:version>
-            <sparkle:shortVersionString>1.1.3</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://oto.dani.et/updates/Oto-1.1.3-6.zip" length="4219395" type="application/octet-stream" sparkle:edSignature="JF7acGssNlCm8L80tKcNrEaYiC6trD0Df338hpwRUdjFVjvQMmagNYuyjxKdicZI/oOtOOgUrbY/tWRE7zHrBg=="/>
         </item>
     </channel>
 </rss>

@@ -49,13 +49,15 @@ protocol PolishServing: Sendable {
     /// Synchronous property read — safe to call from anywhere, including
     /// tests and `.onAppear`. Never downloads, never prompts.
     nonisolated func availability() -> PolishAvailability
-    /// Streams cumulative draft snapshots for one job. Finishes empty on
-    /// error (the UI treats empty as "couldn't clean up", raw intact).
-    /// Cancellation propagates: breaking the loop cancels generation.
+    /// Streams cumulative draft snapshots for one job. A mid-stream model
+    /// error THROWS (never finishes normally after partial snapshots) so
+    /// consumers can discard the partial instead of inserting truncated
+    /// text; deliberate skips (`.cleanup(.none)`, oversized input) finish
+    /// empty. Cancellation propagates: breaking the loop cancels generation.
     /// `.cleanup(.none)` is never streamed (callers guard before calling —
     /// zero model contact is the whole point of None); a nil-instructions
     /// job defensively finishes empty.
-    nonisolated func streamCleanup(_ text: String, job: PolishJob) -> AsyncStream<String>
+    nonisolated func streamCleanup(_ text: String, job: PolishJob) -> AsyncThrowingStream<String, Error>
     /// Warms the model while a preview surface is already open, so the first
     /// tap streams instantly. Memory cost only while visible; never called
     /// on the dictation path.
@@ -591,9 +593,16 @@ nonisolated func racePolishText(
 
             let streamTask = Task {
                 var last: String?
-                for await snapshot in polish.streamCleanup(text, job: job) {
-                    if Task.isCancelled { break }
-                    last = snapshot
+                do {
+                    for try await snapshot in polish.streamCleanup(text, job: job) {
+                        if Task.isCancelled { break }
+                        last = snapshot
+                    }
+                } catch {
+                    // Mid-stream error: the last snapshot is a truncated
+                    // partial — discard it (callers fail open on raw text).
+                    settle(with: nil)
+                    return
                 }
                 let result = (last?.isEmpty == false) ? last : nil
                 settle(with: result)
@@ -790,6 +799,9 @@ final class LivePolishService: PolishServing, Sendable {
         /// Light prewarm isn't wasted by an unrelated Transform call.
         var warmSession: LanguageModelSession?
         var warmJob: PolishJob?
+        /// System-instruction token counts by instructions text: the same
+        /// instructions re-tokenize identically every run.
+        var systemTokenCounts: [String: Int] = [:]
         /// Last-run stats for the sheet caption. Cleared at each run start so a
         /// failed run shows no stale caption.
         var runStats: PolishRunStats?
@@ -847,6 +859,10 @@ final class LivePolishService: PolishServing, Sendable {
         case .cleanup, .transform:
             break
         }
+        // Short-circuit if a session is already warm for the exact same job.
+        if state.withLock({ $0.warmSession != nil && $0.warmJob == job }) {
+            return
+        }
         guard let instructions = Self.instructions(for: job) else { return }
         let model = Self.makeModel()
         let session = LanguageModelSession(model: model, instructions: Instructions(instructions))
@@ -861,17 +877,33 @@ final class LivePolishService: PolishServing, Sendable {
         state.withLock { $0.runStats }
     }
 
-    nonisolated func streamCleanup(_ text: String, job: PolishJob) -> AsyncStream<String> {
+    /// Token count for the (fixed per job) system instructions, cached by
+    /// instructions text — identical instructions tokenize identically.
+    nonisolated private func cachedSystemTokenCount(
+        model: SystemLanguageModel, instructions: String
+    ) async throws -> Int {
+        if let hit = state.withLock({ $0.systemTokenCounts[instructions] }) {
+            return hit
+        }
+        let count = try await model.tokenCount(for: Instructions(instructions))
+        state.withLock { s in
+            if s.systemTokenCounts.count > 16 { s.systemTokenCounts.removeAll(keepingCapacity: true) }
+            s.systemTokenCounts[instructions] = count
+        }
+        return count
+    }
+
+    nonisolated func streamCleanup(_ text: String, job: PolishJob) -> AsyncThrowingStream<String, Error> {
         guard let instructions = Self.instructions(for: job) else {
             // `.cleanup(.none)` reaches no model: finish empty, raw intact.
-            return AsyncStream { $0.finish() }
+            return AsyncThrowingStream { $0.finish() }
         }
         let model = Self.makeModel()
         let contextSize = model.contextSize
         guard !Self.exceedsSafeContext(text: text, instructions: instructions, contextSize: contextSize) else {
             // Fail open: text is too large for safe full-output reproduction.
             log.info("cleanup skipped: input exceeds safe context budget chars=\(text.count, privacy: .public)")
-            return AsyncStream { $0.finish() }
+            return AsyncThrowingStream { $0.finish() }
         }
 
         // Only consume the prewarmed slot when it matches `job`; allocate any
@@ -894,16 +926,22 @@ final class LivePolishService: PolishServing, Sendable {
         let inWords = wordCount(text)
         let clock = ContinuousClock()
         let started = clock.now
-        return AsyncStream { continuation in
+        return AsyncThrowingStream { continuation in
             let task = Task {
                 let tokenSpan = PerfTrace.begin(.cleanupFirstToken)
                 var tokenSpanEnded = false
                 do {
                     // Exact token-budget check when available (macOS 26.4+):
                     // fail open if input leaves too little room for the output.
+                    // Every token is >= 1 UTF-8 byte, so `utf8.count` is a true
+                    // O(1) upper bound safe for CJK and symbol-dense text; when
+                    // below half the context, skip the two tokenCount XPC calls.
+                    let byteUpperBound = wrappedInput.utf8.count + instructions.utf8.count + 128
                     var runOptions = fallbackOptions
-                    if let inputTokens = try? await model.tokenCount(for: Prompt(wrappedInput)),
-                       let systemTokens = try? await model.tokenCount(for: Instructions(instructions))
+                    if byteUpperBound >= contextSize / 2,
+                       let inputTokens = try? await model.tokenCount(for: Prompt(wrappedInput)),
+                       let systemTokens = try? await self.cachedSystemTokenCount(
+                           model: model, instructions: instructions)
                     {
                         let totalInput = inputTokens + systemTokens
                         let remaining = contextSize - totalInput - 64
@@ -954,13 +992,19 @@ final class LivePolishService: PolishServing, Sendable {
                     if !tokenSpanEnded {
                         PerfTrace.end(.cleanupFirstToken, tokenSpan)
                     }
-                    continuation.finish()
+                    if Task.isCancelled {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: CancellationError())
+                    }
                 } catch {
                     if !tokenSpanEnded {
                         PerfTrace.end(.cleanupFirstToken, tokenSpan)
                     }
                     self.log.error("cleanup stream failed: \(error.localizedDescription)")
-                    continuation.finish()
+                    // Throw (not finish) so consumers discard partial snapshots
+                    // instead of inserting truncated text.
+                    continuation.finish(throwing: error)
                 }
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -974,15 +1018,23 @@ final class LivePolishService: PolishServing, Sendable {
     }
 }
 
-/// Scripted fake: chunks in order, optional error (finishes empty),
-/// availability override. No store references — it cannot persist by
-/// construction (pinned by the no-persistence test).
+/// Error thrown by `FakePolishService` when scripted to fail.
+enum PolishStreamError: Error, Sendable {
+    case failed
+}
+
+/// Scripted fake: chunks in order, optional error (throws; optionally only
+/// after yielding the chunks, to pin partial-discard), availability override.
+/// No store references — it cannot persist by construction (pinned by the
+/// no-persistence test).
 final class FakePolishService: PolishServing, @unchecked Sendable {
     /// Test-configured on the main actor before streaming; stream Tasks may
     /// read off-thread. Same set-before-use discipline as the other fakes.
     nonisolated(unsafe) var availabilityResult: PolishAvailability = .available
     nonisolated(unsafe) var chunks: [String] = []
     nonisolated(unsafe) var shouldError = false
+    /// When true, yields all chunks first and only then throws.
+    nonisolated(unsafe) var failsAfterChunks = false
 
     private let lock = NSLock()
     nonisolated(unsafe) private var recordedPrompts: [String] = []
@@ -1026,24 +1078,29 @@ final class FakePolishService: PolishServing, @unchecked Sendable {
         lock.withLock { prewarmCount += 1 }
     }
 
-    nonisolated func streamCleanup(_ text: String, job: PolishJob) -> AsyncStream<String> {
+    nonisolated func streamCleanup(_ text: String, job: PolishJob) -> AsyncThrowingStream<String, Error> {
         lock.withLock {
             recordedPrompts.append(text)
             recordedJobs.append(job)
         }
         let chunks = chunks
         let shouldError = shouldError
+        let failsAfterChunks = failsAfterChunks
         let gate = streamGate
-        return AsyncStream { continuation in
+        return AsyncThrowingStream { continuation in
             let task = Task {
                 await gate.waitIfClosed()
-                guard !shouldError else {
-                    continuation.finish()
+                guard !shouldError || failsAfterChunks else {
+                    continuation.finish(throwing: PolishStreamError.failed)
                     return
                 }
                 for chunk in chunks {
                     if Task.isCancelled { break }
                     continuation.yield(chunk)
+                }
+                if shouldError {
+                    continuation.finish(throwing: PolishStreamError.failed)
+                    return
                 }
                 continuation.finish()
             }

@@ -60,6 +60,11 @@ actor RoutingSpeechService: SpeechServing {
         await service(for: engine).cancel()
     }
 
+    func stopStreaming() async {
+        let engine = activeEngine ?? engineProvider()
+        await service(for: engine).stopStreaming()
+    }
+
     func setPartialHandler(_ handler: (@Sendable (SpeechPartialUpdate) -> Void)?) async {
         await apple.setPartialHandler(handler)
         await cohere.setPartialHandler(handler)

@@ -47,10 +47,12 @@ import QuartzCore
 
 /// Pill chrome constants, in one place so the look is swappable.
 enum PillChrome {
-    /// Barely-there legibility floor under the body ramp so white bars stay
-    /// readable over bright windows without smothering Apple's `.clear` Liquid
-    /// Glass optical refraction. Snaps to 1.0 under Reduce Transparency.
-    nonisolated static let scrimAlpha: CGFloat = 0.04
+    /// Dark-tinted legibility floor under the body ramp so white text and bars
+    /// stay readable (≥4.5:1 effective contrast combined with `.darkAqua`
+    /// appearance and body ramp waist) over bright Light-Mode windows while
+    /// keeping Apple's `.clear` Liquid Glass optical refraction visible.
+    /// Snaps to 1.0 under Reduce Transparency.
+    nonisolated static let scrimAlpha: CGFloat = 0.32
 
     /// Stained-glass tint alpha applied to `NSGlassEffectView.tintColor` for
     /// chromatic pills (Crimson, Pink, Violet, Ocean). An alpha-1.0 tintColor
@@ -215,17 +217,20 @@ final class PillContentView: NSView {
     private let ink = NSView()
     private let bg = CAShapeLayer()
     /// Glass stack: `tintGradient` is the axial body ramp; `sheen` is its only
-    /// sublayer, so ONE capsule mask (`capsuleMask`) clips both — a mask clips
-    /// its layer's whole subtree, so no per-layer mask bookkeeping and only
-    /// one antialiased silhouette edge.
+    /// sublayer. Both are clipped cleanly to the capsule silhouette by
+    /// `ink`'s `inkMask` one level up — no redundant nested mask layer.
     private let tintGradient = CAGradientLayer()
     private let sheen = CAGradientLayer()
-    private let capsuleMask = CAShapeLayer()
-    /// The artwork cage: the same capsule, as `ink`'s mask. It replaces the
+    /// The artwork cage: the capsule mask on `ink`. It replaces the
     /// pill's old rectangular `clipsToBounds`/`masksToBounds` pair, which cut
     /// the glass's own outer edge exactly where the capsule touches the
     /// bounds (the "it is clipped" report, 2026-11-01).
     private let inkMask = CAShapeLayer()
+    /// Layout caches to avoid mutating hidden bar/chase layers or calling
+    /// `label.fittingSize` on every 120 Hz morph tick.
+    private var lastBarsLayoutSize: CGSize = .zero
+    private var lastDotsLayoutKey: (width: CGFloat, height: CGFloat, withSpinner: Bool)?
+    private var cachedMessageMeasure: (text: String, maxWidth: CGFloat, width: CGFloat, height: CGFloat)?
     /// Whether the ramp is currently carrying the colour alone (Reduce
     /// Transparency). Nil until the first applyChrome; drives a one-shot
     /// colour swap, never a per-render set (which would re-animate).
@@ -290,7 +295,9 @@ final class PillContentView: NSView {
     private var activeColor: PillColor?
     weak var dragDelegate: PillDragDelegate?
     private var dragGrabOffset = NSSize.zero
+    private var dragStartMouse = NSPoint.zero
     private var dragMoved = false
+    nonisolated static let dragThreshold: CGFloat = 3.0
     nonisolated static let chaseKey = "oto.chase"
     /// Shine-sweep animation key (work verbs). Same render-server discipline
     /// as the chase key above — install-guarded, never poked per frame.
@@ -318,14 +325,20 @@ final class PillContentView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
 
         // Native Apple Liquid Glass with optical refraction (`.clear`) and
-        // macOS 27 interactive specular response. No outer mask clipping: keep
-        // the system's curved specular refraction rim intact on all sides.
+        // macOS 27 interactive specular response. Force `.darkAqua` appearance
+        // on the glass and artwork container (matching `spinner`) so white
+        // bars and text maintain crisp contrast even over bright Light-Mode
+        // windows. No outer mask clipping: keep the system's curved specular
+        // refraction rim intact on all sides.
+        let darkAppearance = NSAppearance(named: .darkAqua)
+        glass.appearance = darkAppearance
         glass.style = .clear
         glass.effectIsInteractive = true
         glass.cornerRadius = VisualizerMath.pillHeight / 2
         glass.frame = bounds
         addSubview(glass)
         glass.wantsLayer = true
+        ink.appearance = darkAppearance
         ink.wantsLayer = true
         ink.layer?.masksToBounds = true
         ink.layer?.backgroundColor = NSColor.clear.cgColor
@@ -359,9 +372,6 @@ final class PillContentView: NSView {
         tintGradient.endPoint = CGPoint(x: 1.0, y: 0.5)
         tintGradient.colors = initialPalette.bodyColors(opaque: false)
         tintGradient.locations = PillPalette.stops.map { NSNumber(value: Double($0)) }
-        tintGradient.mask = capsuleMask
-        capsuleMask.fillColor = NSColor.black.cgColor
-        capsuleMask.strokeColor = nil
         glass.tintColor = initialPalette.tint?.withAlphaComponent(PillChrome.glassTintAlpha)
 
         // The lit rim, v3: ONE feathered gradient instead of a rim stroke.
@@ -432,6 +442,8 @@ final class PillContentView: NSView {
         shineLabel.isHidden = true
         ink.addSubview(shineLabel)
 
+        streamingCaption.setAccessibilityRole(.staticText)
+        streamingCaption.setAccessibilityLabel("Live transcript")
         streamingCaption.isHidden = true
         ink.addSubview(streamingCaption)
 
@@ -489,7 +501,6 @@ final class PillContentView: NSView {
         CATransaction.setDisableActions(true)
         // Cancel any lingering implicit animations on geometry/paths.
         bg.removeAllAnimations()
-        capsuleMask.removeAllAnimations()
         inkMask.removeAllAnimations()
 
         for layer in [tintGradient, sheen] {
@@ -518,8 +529,6 @@ final class PillContentView: NSView {
             roundedRect: CGRect(origin: .zero, size: size),
             cornerWidth: radius, cornerHeight: radius, transform: nil
         )
-        capsuleMask.frame = CGRect(origin: .zero, size: size)
-        capsuleMask.path = capsule
         inkMask.frame = CGRect(origin: .zero, size: size)
         inkMask.path = capsule
         let inset = PillChrome.scrimInset
@@ -537,27 +546,57 @@ final class PillContentView: NSView {
     /// as the window frame expands or contracts.
     private func layoutVisualElements(forWidth width: CGFloat, height h: CGFloat) {
         let midY = h / 2
-        let barsBlock = CGFloat(VisualizerMath.barCount) * VisualizerMath.barPitch
-        let x = (width - barsBlock) / 2
-        for (i, bar) in barLayers.enumerated() {
-            bar.position = CGPoint(x: x + CGFloat(i) * VisualizerMath.barPitch + VisualizerMath.barPitch / 2, y: midY)
+        if currentVisual == .bars || currentVisual == nil {
+            let barsSize = CGSize(width: width, height: h)
+            if barsSize != lastBarsLayoutSize {
+                lastBarsLayoutSize = barsSize
+                let barsBlock = CGFloat(VisualizerMath.barCount) * VisualizerMath.barPitch
+                let x = (width - barsBlock) / 2
+                for (i, bar) in barLayers.enumerated() {
+                    bar.position = CGPoint(x: x + CGFloat(i) * VisualizerMath.barPitch + VisualizerMath.barPitch / 2, y: midY)
+                }
+            }
         }
 
-        let dotsBlock = CGFloat(VisualizerMath.dotCount - 1) * VisualizerMath.chasePitch + VisualizerMath.chaseDot
-        var dotsX = (width - dotsBlock) / 2
-        if currentVisual == .dotsSpinner {
-            dotsX = (width - (dotsBlock + 6.6 + VisualizerMath.spinnerSize)) / 2
-        }
-        for (i, dot) in chaseLayers.enumerated() {
-            dot.position = CGPoint(x: dotsX + CGFloat(i) * VisualizerMath.chasePitch + VisualizerMath.chaseDot / 2, y: midY)
+        let isDots = currentVisual == .dots || currentVisual == .dotsSpinner
+        var dotsBlock: CGFloat = 0
+        var dotsX: CGFloat = 0
+        if isDots {
+            let withSpinner = currentVisual == .dotsSpinner
+            dotsBlock = CGFloat(VisualizerMath.dotCount - 1) * VisualizerMath.chasePitch + VisualizerMath.chaseDot
+            dotsX = withSpinner
+                ? (width - (dotsBlock + 6.6 + VisualizerMath.spinnerSize)) / 2
+                : (width - dotsBlock) / 2
+            let dotsKey = (width: width, height: h, withSpinner: withSpinner)
+            if lastDotsLayoutKey?.width != dotsKey.width
+                || lastDotsLayoutKey?.height != dotsKey.height
+                || lastDotsLayoutKey?.withSpinner != dotsKey.withSpinner
+            {
+                lastDotsLayoutKey = dotsKey
+                for (i, dot) in chaseLayers.enumerated() {
+                    dot.position = CGPoint(x: dotsX + CGFloat(i) * VisualizerMath.chasePitch + VisualizerMath.chaseDot / 2, y: midY)
+                }
+            }
         }
         if currentVisual == .message {
             let maxLabelW = max(0, width - VisualizerMath.messagePadding * 2)
+            let text = label.stringValue
+            let labelW: CGFloat
+            let labelH: CGFloat
+            if let cached = cachedMessageMeasure, cached.text == text, abs(cached.maxWidth - maxLabelW) < 0.01 {
+                labelW = cached.width
+                labelH = min(cached.height, h)
+            } else {
+                let measured = ceil(VisualizerMath.measureWorkText(text))
+                    + VisualizerMath.messageTextSlack
+                let fit = label.fittingSize
+                labelW = min(max(ceil(fit.width) + 2, measured), maxLabelW)
+                labelH = min(label.frame.size.height > 0 ? label.frame.size.height : ceil(fit.height), h)
+                cachedMessageMeasure = (text, maxLabelW, labelW, labelH)
+            }
             var f = label.frame
-            let measured = ceil(VisualizerMath.measureWorkText(label.stringValue))
-                + VisualizerMath.messageTextSlack
-            f.size.width = min(max(ceil(label.fittingSize.width) + 2, measured), maxLabelW)
-            f.size.height = min(f.size.height, h)
+            f.size.width = labelW
+            f.size.height = labelH
             f.origin.x = label.alignment == .center
                 ? (width - f.size.width) / 2
                 : VisualizerMath.messagePadding
@@ -572,10 +611,14 @@ final class PillContentView: NSView {
                 + VisualizerMath.workPadding
             let labelW = min(measured, max(0, width - chromeTail))
             let labelH = min(label.frame.size.height, h)
-            label.frame = CGRect(
+            let labelFrame = CGRect(
                 x: VisualizerMath.workPadding, y: max(0, (h - labelH) / 2),
                 width: labelW, height: labelH
             )
+            label.frame = labelFrame
+            if shineOn {
+                shineLabel.frame = labelFrame
+            }
             spinner.setFrameOrigin(NSPoint(
                 x: VisualizerMath.workPadding + labelW + VisualizerMath.workSpinnerGap,
                 y: midY - VisualizerMath.spinnerSize / 2
@@ -600,11 +643,16 @@ final class PillContentView: NSView {
             if streamingCaption.frame != captionRect {
                 streamingCaption.frame = captionRect
             }
-        } else {
+        } else if isDots {
             spinner.setFrameOrigin(NSPoint(
                 x: dotsX + dotsBlock + 6.6,
                 y: midY - VisualizerMath.spinnerSize / 2
             ))
+            label.frame = CGRect(
+                x: Self.padding, y: 0,
+                width: max(0, width - Self.padding * 2), height: h
+            )
+        } else {
             label.frame = CGRect(
                 x: Self.padding, y: 0,
                 width: max(0, width - Self.padding * 2), height: h
@@ -763,6 +811,9 @@ final class PillContentView: NSView {
         spinner.stopAnimation(nil)
         spinner.isHidden = true
         currentVisual = nil
+        lastBarsLayoutSize = .zero
+        lastDotsLayoutKey = nil
+        cachedMessageMeasure = nil
         displayedWidth = 0
         displayedHeight = VisualizerMath.pillHeight
         targetWidth = 0
@@ -956,20 +1007,34 @@ final class PillContentView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if currentVisual == .message {
-            if let text { label.stringValue = text }
+            if let text, text != label.stringValue {
+                label.stringValue = text
+                cachedMessageMeasure = nil
+            }
             label.alignment = centerText ? .center : .left
             // Vertically center: an NSTextField draws from the top of a
             // tall frame, so fit the label to its text and center it in
             // the pill with messagePadding horizontal air and messageTextSlack
             // so AppKit never ellipsizes centered text on exact fit.
-            label.sizeToFit()
             let h = VisualizerMath.pillHeight
-            let measured = ceil(VisualizerMath.measureWorkText(label.stringValue))
-                + VisualizerMath.messageTextSlack
             let maxLabelW = max(0, currentWidth - VisualizerMath.messagePadding * 2)
+            let labelW: CGFloat
+            let labelH: CGFloat
+            if let cached = cachedMessageMeasure, cached.text == label.stringValue, abs(cached.maxWidth - maxLabelW) < 0.01 {
+                labelW = cached.width
+                labelH = min(cached.height, h)
+            } else {
+                label.sizeToFit()
+                let measured = ceil(VisualizerMath.measureWorkText(label.stringValue))
+                    + VisualizerMath.messageTextSlack
+                let fit = label.fittingSize
+                labelW = min(max(ceil(fit.width) + 2, measured), maxLabelW)
+                labelH = min(label.frame.size.height, h)
+                cachedMessageMeasure = (label.stringValue, maxLabelW, labelW, labelH)
+            }
             var f = label.frame
-            f.size.width = min(max(ceil(label.fittingSize.width) + 2, measured), maxLabelW)
-            f.size.height = min(f.size.height, h)
+            f.size.width = labelW
+            f.size.height = labelH
             f.origin.x = centerText ? (currentWidth - f.size.width) / 2 : VisualizerMath.messagePadding
             f.origin.y = max(0, (h - f.size.height) / 2)
             label.frame = f
@@ -1132,17 +1197,23 @@ final class PillContentView: NSView {
         guard event.buttonNumber == 0, let window else { return }
         // Grab-offset: the pill follows the finger, it never jumps.
         let mouse = NSEvent.mouseLocation
+        dragStartMouse = mouse
         dragGrabOffset = NSSize(
             width: mouse.x - window.frame.origin.x,
             height: mouse.y - window.frame.origin.y
         )
         dragMoved = false
-        dragDelegate?.pillDragBegan()
     }
 
     override func mouseDragged(with event: NSEvent) {
         let mouse = NSEvent.mouseLocation
-        dragMoved = true
+        if !dragMoved {
+            let dx = mouse.x - dragStartMouse.x
+            let dy = mouse.y - dragStartMouse.y
+            guard hypot(dx, dy) >= Self.dragThreshold else { return }
+            dragMoved = true
+            dragDelegate?.pillDragBegan()
+        }
         dragDelegate?.pillDragMoved(toOrigin: NSPoint(
             x: mouse.x - dragGrabOffset.width,
             y: mouse.y - dragGrabOffset.height
@@ -1150,8 +1221,11 @@ final class PillContentView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        dragDelegate?.pillDragEnded(moved: dragMoved)
+        let moved = dragMoved
         dragMoved = false
+        if moved {
+            dragDelegate?.pillDragEnded(moved: true)
+        }
     }
 
     // MARK: - Test hooks (layer model values, no window needed)
@@ -1215,6 +1289,9 @@ final class PillContentView: NSView {
               mask.strokeColor == nil else { return false }
         return path.boundingBox == glass.bounds
     }
+    /// Verifies no redundant nested capsule mask sits on `tintGradient`.
+    func hasRedundantTintMask() -> Bool { tintGradient.mask != nil }
+    func glassIsDarkAqua() -> Bool { glass.appearance?.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
     /// Chrome rule pin: no stroked layer touches the silhouette. Every edge
     /// must be a mask's antialiasing or a gradient stop — a 1 pt round stroke
     /// on a 26 pt pill reads as a drawn black outline.

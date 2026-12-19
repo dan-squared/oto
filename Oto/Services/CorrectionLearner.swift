@@ -19,6 +19,7 @@
 //    words, sentence-start capitalization, or single-letter "I"/"A").
 //
 
+import AppKit
 import ApplicationServices
 import Foundation
 import os
@@ -78,7 +79,17 @@ nonisolated enum CorrectionLearner: Sendable {
         guard edited != baseline else { return [] }
         let trimmedInserted = inserted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInserted.isEmpty else { return [] }
-        guard let insertRange = lastWholeWordRange(of: trimmedInserted, in: baseline) else {
+        // The field holds the SmartSpacing-adapted text, not `inserted`
+        // verbatim (mid-sentence first-letter lowercasing, sentence-start
+        // autocapitalization, trailing-period strip). Locate any variant.
+        var insertRange: Range<String.Index>?
+        for needle in insertNeedles(inserted) {
+            if let found = lastWholeWordRange(of: needle, in: baseline) {
+                insertRange = found
+                break
+            }
+        }
+        guard let insertRange else {
             return []
         }
 
@@ -117,6 +128,12 @@ nonisolated enum CorrectionLearner: Sendable {
             let addedTokens = Array(editTokens[hunk.added]).filter { !$0.core.isEmpty }
             guard !removedCores.isEmpty, !addedTokens.isEmpty else { continue }
 
+            // Never learn time/quantity edits ("3 pm" -> "4 pm", "5 kg" ->
+            // "10 kg"): those are the user changing their mind about a
+            // VALUE, not correcting a misheard name — as a dictionary rule
+            // they would corrupt future numbers.
+            guard !isTimeOrQuantityEdit(removed: removedCores, added: addedTokens.map(\.core)) else { continue }
+
             // Only learn when the replacement contains at least one name-like
             // token in context (acronym, camelCase, alphanumeric, or mid-sentence
             // capitalized proper noun).
@@ -151,6 +168,74 @@ nonisolated enum CorrectionLearner: Sendable {
             }
         }
         return results
+    }
+
+    /// Candidate forms of the inserted text as it may appear in the field
+    /// after SmartSpacing adaptation: verbatim trimmed, first-letter case
+    /// flipped both ways (mid-sentence lowercasing; target-app
+    /// autocapitalization), a single trailing period stripped
+    /// (mid-sentence adaptation), and both combined. Deduped, non-empty,
+    /// verbatim first so the common path locates identically to before.
+    static func insertNeedles(_ inserted: String) -> [String] {
+        let trimmed = inserted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var bases = [trimmed]
+        if let first = trimmed.first {
+            let lowered = first.lowercased() + String(trimmed.dropFirst())
+            if lowered != trimmed { bases.append(lowered) }
+            let uppered = first.uppercased() + String(trimmed.dropFirst())
+            if uppered != trimmed { bases.append(uppered) }
+        }
+        var needles: [String] = []
+        var seen = Set<String>()
+        for base in bases {
+            var variants = [base]
+            if base.hasSuffix("."), !base.hasSuffix("..") {
+                let stripped = String(base.dropLast())
+                if !stripped.isEmpty { variants.append(stripped) }
+            }
+            for variant in variants where seen.insert(variant).inserted {
+                needles.append(variant)
+            }
+        }
+        return needles
+    }
+
+    private static let quantityUnits: Set<String> = [
+        "am", "pm", "kg", "g", "mg", "lb", "lbs", "oz", "km", "m", "cm", "mm",
+        "px", "kb", "mb", "gb", "tb", "hz", "khz", "mhz", "ghz", "ms", "s",
+        "fps", "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes",
+        "hour", "hours", "day", "days", "%", "percent",
+    ]
+
+    /// True when either side of the hunk is a clock time or a quantity+unit
+    /// expression (separate or attached digit+unit like "16GB", "100ms", "3pm",
+    /// "50%", or clock form "3:30"). Does not reject non-digit-led tokens like
+    /// "pnpm 9" or "RAM 2".
+    private static func isTimeOrQuantityEdit(removed: [String], added: [String]) -> Bool {
+        func isAttachedDigitUnit(_ token: String) -> Bool {
+            guard token.first?.isNumber == true else { return false }
+            var idx = token.startIndex
+            while idx < token.endIndex, token[idx].isNumber || token[idx] == "." || token[idx] == "," {
+                idx = token.index(after: idx)
+            }
+            guard idx < token.endIndex else { return false }
+            let suffix = String(token[idx...])
+            return quantityUnits.contains(suffix)
+        }
+
+        func looksLikeTimeOrQuantity(_ cores: [String]) -> Bool {
+            let lowered = cores.map { $0.lowercased() }
+            let hasDigit = lowered.contains { $0.contains(where: \.isNumber) }
+            guard hasDigit else { return false }
+            if lowered.contains(where: { quantityUnits.contains($0) }) { return true }
+            if lowered.contains(where: isAttachedDigitUnit) { return true }
+            // Bare clock forms: "3:30", "12:00".
+            return lowered.contains { token in
+                token.first?.isNumber == true && token.contains(":")
+            }
+        }
+        return looksLikeTimeOrQuantity(removed) || looksLikeTimeOrQuantity(added)
     }
 
     // MARK: - Name-like classifier
@@ -345,10 +430,16 @@ nonisolated enum CorrectionLearner: Sendable {
 /// Never logs field contents; stops cleanly on focus leave, new dictation,
 /// toggle-off, or 60-second timeout.
 actor CorrectionWatcher {
+    private struct FlushOutcome: Sendable {
+        let baseline: String
+        let inserted: String
+        let edited: String
+    }
+
     private let log = Logger(subsystem: "app.Oto", category: "correction-watch")
     private let onLearn: @Sendable ([LearnedCorrection]) async -> Void
     private let existingRulesProvider: @Sendable () async -> [DictionaryRule]
-    private var watchTask: Task<Void, Never>?
+    private var watchTask: Task<FlushOutcome?, Never>?
     private var generation: UInt64 = 0
 
     init(
@@ -359,17 +450,37 @@ actor CorrectionWatcher {
         self.onLearn = onLearn
     }
 
-    func cancelActiveWatch() {
+    /// Cancels the active watch AFTER flushing any observed edit.
+    /// Generation bumps synchronously BEFORE awaiting `task.value`, so a
+    /// concurrent `startWatching()` can never lose its generation or race
+    /// `finishWatch` across the suspension point.
+    func cancelActiveWatch() async {
         generation &+= 1
-        watchTask?.cancel()
-        watchTask = nil
+        if let task = watchTask {
+            watchTask = nil
+            task.cancel()
+            if let outcome = await task.value {
+                await evaluateAndLearn(outcome)
+            }
+        }
     }
 
-    func startWatching(inserted: String, target: TargetApplication) {
+    func startWatching(inserted: String, target: TargetApplication) async {
+        // Bump generation synchronously before awaiting any prior watch flush
+        // so the cancelled task won't double-evaluate and no concurrent caller
+        // can invalidate our new watch's generation.
         generation &+= 1
         let myGen = generation
-        watchTask?.cancel()
-        watchTask = nil
+        if let task = watchTask {
+            watchTask = nil
+            task.cancel()
+            if let outcome = await task.value {
+                await evaluateAndLearn(outcome)
+            }
+        }
+        // If another startWatching/cancelActiveWatch superseded us while
+        // flushing the prior watch, step aside cleanly.
+        guard myGen == generation else { return }
 
         guard CorrectionLearnerSettings.isEnabled(),
               let pid = target.processIdentifier,
@@ -379,56 +490,72 @@ actor CorrectionWatcher {
               !inserted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
 
-        watchTask = Task.detached(priority: .utility) { [weak self] in
+        watchTask = Task.detached(priority: .utility) { [weak self] () -> FlushOutcome? in
             // Allow Cmd+V to settle into the target app's AX value.
             try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            guard let baseline = Self.readFocusedFieldText(pid: pid),
-                  baseline.contains(inserted.trimmingCharacters(in: .whitespacesAndNewlines))
-            else { return }
+            guard !Task.isCancelled else { return nil }
+            // Gate on any SmartSpacing variant: the field holds the adapted
+            // text (case/period may differ from what was passed in).
+            guard let initial = Self.readFocusedField(pid: pid),
+                  CorrectionLearner.insertNeedles(inserted).contains(where: { initial.text.contains($0) })
+            else { return nil }
 
+            let baselineElement = initial.element
+            let baseline = initial.text
             var latest = baseline
             let deadline = ContinuousClock.now.advanced(by: .seconds(60))
 
             while !Task.isCancelled, ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(500))
-                guard !Task.isCancelled, CorrectionLearnerSettings.isEnabled() else { return }
+                guard CorrectionLearnerSettings.isEnabled() else { break }
 
-                // Stop watching once the user switches away from the target app
-                // or clears the field; evaluate the latest edit we saw before leaving.
-                guard let current = Self.readFocusedFieldText(pid: pid) else {
+                // Stop watching once the user switches away from the target
+                // app, moves focus to a DIFFERENT text field (`!CFEqual`),
+                // or clears the field; evaluate the latest edit we saw before
+                // leaving.
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
                     break
                 }
-                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let current = Self.readFocusedField(pid: pid),
+                      CFEqual(baselineElement, current.element)
+                else {
+                    break
+                }
+                let trimmed = current.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     break
                 }
-                latest = current
+                latest = current.text
             }
 
-            guard let self else { return }
-            await self.finishWatch(
-                generation: myGen,
-                baseline: baseline,
-                inserted: inserted,
-                edited: latest
-            )
+            let outcome = latest != baseline
+                ? FlushOutcome(baseline: baseline, inserted: inserted, edited: latest)
+                : nil
+            if Task.isCancelled {
+                // Caller (`cancelActiveWatch` / `startWatching`) awaits our
+                // return value to flush deterministically without racing `generation`.
+                return outcome
+            }
+            if let outcome, let self {
+                await self.finishWatch(generation: myGen, outcome: outcome)
+            }
+            return nil
         }
     }
 
-    private func finishWatch(
-        generation myGen: UInt64,
-        baseline: String,
-        inserted: String,
-        edited: String
-    ) async {
-        guard myGen == generation, CorrectionLearnerSettings.isEnabled() else { return }
-        guard edited != baseline else { return }
+    private func finishWatch(generation myGen: UInt64, outcome: FlushOutcome) async {
+        guard myGen == generation else { return }
+        await evaluateAndLearn(outcome)
+    }
+
+    private func evaluateAndLearn(_ outcome: FlushOutcome) async {
+        guard CorrectionLearnerSettings.isEnabled() else { return }
+        guard outcome.edited != outcome.baseline else { return }
         let existing = await existingRulesProvider()
         let learned = CorrectionLearner.extractCorrections(
-            baseline: baseline,
-            inserted: inserted,
-            edited: edited,
+            baseline: outcome.baseline,
+            inserted: outcome.inserted,
+            edited: outcome.edited,
             existingRules: existing
         )
         guard !learned.isEmpty else { return }
@@ -436,7 +563,7 @@ actor CorrectionWatcher {
         await onLearn(learned)
     }
 
-    private nonisolated static func readFocusedFieldText(pid: pid_t) -> String? {
+    private nonisolated static func readFocusedField(pid: pid_t) -> (element: AXUIElement, text: String)? {
         guard AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.12)
@@ -468,6 +595,6 @@ actor CorrectionWatcher {
             let text = valueRaw as? String,
             text.count <= 8_000
         else { return nil }
-        return text
+        return (focused, text)
     }
 }

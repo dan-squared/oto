@@ -48,6 +48,9 @@ final class ShortcutDispatch {
     /// transition machines stay pure, and a dispatch without a player is a
     /// silent one, never a slower one.
     private let sounds: (any FeedbackSounding)?
+    /// Shared with the coordinator so the press cue can sample output
+    /// activity BEFORE the tone activates it (duck's inactive-skip gate).
+    private let mediaDuck: (any MediaDucking)?
     /// Live macOS `AppleFnUsageType` reader (injectable in tests so fn-mode
     /// behavior is tested deterministically independent of host settings).
     private let systemFnUsageProvider: () -> SystemFnUsage
@@ -124,17 +127,29 @@ final class ShortcutDispatch {
         coordinator: DictationCoordinator,
         configuration: DualShortcutConfiguration = .load(),
         sounds: (any FeedbackSounding)? = nil,
+        mediaDuck: (any MediaDucking)? = nil,
         systemFnUsageProvider: @escaping () -> SystemFnUsage = { SystemFnUsage.read() }
     ) {
         self.coordinator = coordinator
         self.configuration = configuration
         self.sounds = sounds
+        self.mediaDuck = mediaDuck
         self.systemFnUsageProvider = systemFnUsageProvider
 
         holdComboMonitor.onEvent = { [weak self] in self?.receive($0, from: .hold) }
         handsFreeComboMonitor.onEvent = { [weak self] in self?.receive($0, from: .handsFree) }
         hidMonitor.onSlotEvent = { [weak self] in self?.receive($0, from: $1) }
         hidMonitor.onEscape = { [weak self] in self?.receiveEscape() }
+    }
+
+    /// Press cue with non-blocking pre-tone activity sampling: kicks off
+    /// CoreAudio activity inspection off `@MainActor` before the start tone
+    /// rings and tracks tone duration so double-tap Tap 2 doesn't sample
+    /// Tap 1's own tone.
+    private func playListeningCue() {
+        let toneLen = (sounds as? FeedbackSoundPlayer)?.startCueLength ?? .milliseconds(460)
+        mediaDuck?.prepareForPress(toneDuration: toneLen)
+        sounds?.play(.listening)
     }
 
     // MARK: - Lifecycle
@@ -482,6 +497,14 @@ final class ShortcutDispatch {
                 setCalibration(.notSet, for: slot)
             } else if slotRequiresAccessibility(slot), !isAccessibilityTrusted() {
                 setCalibration(.requiresAccessibility, for: slot)
+            } else if slotBackendsLive(slot),
+                      calibration(for: slot) == .notReceivedGlobally
+                          || calibration(for: slot) == .requiresAccessibility
+            {
+                // Backend recovered (tap re-enabled itself / trust granted
+                // since): recalibrate instead of staying stuck on the
+                // stale failure state until the next reconfigure.
+                setCalibration(.untested, for: slot)
             } else if calibration(for: slot) == .untested, !slotBackendsLive(slot) {
                 setCalibration(.notReceivedGlobally, for: slot)
             }
@@ -549,6 +572,9 @@ final class ShortcutDispatch {
 
     /// Time-injected core: production passes `.now`, tests script instants.
     private func receive(_ event: ShortcutEvent, from slot: ShortcutSlot, at now: ContinuousClock.Instant) {
+        // Recovery sweep: a tap that re-enabled itself (or trust granted
+        // mid-session) unsticks calibration without a reconfigure.
+        updateCalibrationForAvailability()
         // Bare fn only needs tap-protection when macOS owns quick fn taps
         // (`AppleFnUsageType != 0`). When set to "Do Nothing" (`.none`), fn
         // runs through the instant hold path with full double-tap support.
@@ -575,9 +601,13 @@ final class ShortcutDispatch {
                 holdTransition.isDown = false
                 return
             }
-            // When a hands-free session is currently active, a single click of
-            // `fn` stops and finalizes it immediately on `.keyDown` (no hold
-            // required) and arms the cooldown against macOS Globe echoes.
+            // Single-click stop for hands-free on bare `fn`: fn has no
+            // tap-tracker keyCode path, so the click stops on `.keyDown`
+            // and the post-stop cooldown absorbs Globe echoes. Modifier
+            // holds (e.g. Right Option) instead stop hands-free on tap
+            // RELEASE via the hold transition/tap tracker below — a
+            // keyDown stop there would break hold-to-talk pressed while
+            // hands-free is recording.
             if case .keyDown(isRepeat: false) = event, isHandsFreeSessionActive {
                 noteObserved(down: true, slot: .hold)
                 noteObserved(down: false, slot: .hold)
@@ -693,13 +723,15 @@ final class ShortcutDispatch {
             switch state {
             case .starting(let ctx) where ctx.interaction == .handsFree,
                  .recording(let ctx) where ctx.interaction == .handsFree:
-                Task { await dispatch.coordinator.toggleHandsFree() }
+                // Stop THIS session by id: toggleHandsFree() would start a
+                // new hands-free session if state flipped in the meantime.
+                Task { await dispatch.coordinator.finish(ctx.id) }
             default:
                 if state.isTerminal {
                     dispatch.fnHandsFreeStoppedAt = nil
                     guard dispatch.fnKeyPhysicallyDown else { return }
                     dispatch.holdTransition.isDown = true
-                    dispatch.sounds?.play(.listening)
+                    dispatch.playListeningCue()
                     if let id = await dispatch.coordinator.beginHold() {
                         dispatch.activeSessionID = id
                     }
@@ -761,21 +793,28 @@ final class ShortcutDispatch {
             break
         case .reset:
             // A CGEventTap timeout/loss mid-hold clears local key-down state;
-            // finish any active hold-to-talk session so the mic is never
-            // stranded open when the key release is missed.
-            if mode == .holdToTalk, !isHandsFreeSessionActive, let id = activeSessionID {
-                activeSessionID = nil
-                enqueueCoordinatorAction { dispatch in
-                    await dispatch.coordinator.finish(id)
-                }
+            // finish any active session via the FIFO (matching `.finish` below)
+            // without blocking `pendingAction` or clearing `activeSessionID`
+            // prematurely so Escape can still interrupt finalization and any
+            // queued `.begin` runs before reading `activeSessionID`.
+            enqueueCoordinatorAction { dispatch in
+                guard let id = dispatch.activeSessionID else { return }
+                dispatch.isHandsFreeSessionActive = false
+                Task { await dispatch.coordinator.finish(id) }
             }
         case .cancel:
             isHandsFreeSessionActive = false
             cancelActiveSession()
         case .begin:
+            // When stopping hands-free with a hold-key click (e.g. Right Option
+            // tap), `.keyDown` lands here before `.keyUp` routes `.finish`:
+            // stay silent instead of playing a bogus start tone.
+            if mode == .holdToTalk && isHandsFreeSessionActive {
+                return
+            }
             // Press cue synchronously on hold begin so it never sits behind
             // the async hop.
-            sounds?.play(.listening)
+            playListeningCue()
             enqueueCoordinatorAction { dispatch in
                 if mode == .handsFree {
                     if let id = await dispatch.coordinator.toggleHandsFree() {
@@ -795,13 +834,15 @@ final class ShortcutDispatch {
                 if case .starting(let ctx) = state, ctx.interaction == .handsFree {
                     // Stopping hands-free runs finalizeSession asynchronously so
                     // Escape can still interrupt mid-finalize without deadlocking.
+                    // Finish by id (not toggle): a state flip cannot turn this
+                    // stop into a phantom new recording.
                     dispatch.isHandsFreeSessionActive = false
-                    Task { await dispatch.coordinator.toggleHandsFree() }
+                    Task { await dispatch.coordinator.finish(ctx.id) }
                     return
                 }
                 if case .recording(let ctx) = state, ctx.interaction == .handsFree {
                     dispatch.isHandsFreeSessionActive = false
-                    Task { await dispatch.coordinator.toggleHandsFree() }
+                    Task { await dispatch.coordinator.finish(ctx.id) }
                     return
                 }
                 // Starting a new hands-free session (or harmless no-op when a
@@ -809,7 +850,7 @@ final class ShortcutDispatch {
                 if let id = await dispatch.coordinator.toggleHandsFree() {
                     dispatch.activeSessionID = id
                     dispatch.isHandsFreeSessionActive = true
-                    dispatch.sounds?.play(.listening)
+                    dispatch.playListeningCue()
                 }
             }
         case .finish:

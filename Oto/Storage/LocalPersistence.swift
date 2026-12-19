@@ -81,10 +81,13 @@ actor LocalPersistence {
         let fileURL = try url(for: filename)
         do {
             return try Data(contentsOf: fileURL)
-        } catch let error as NSError where
-            (error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError)
-            || (error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT))
-        {
+        } catch let error as NSError where Self.isNoSuchFileError(error) {
+            // If the support directory itself was deleted at runtime, reset
+            // `directoryEnsured` so the next write recreates it.
+            let dir = fileURL.deletingLastPathComponent()
+            if !FileManager.default.fileExists(atPath: dir.path) {
+                directoryEnsured = false
+            }
             return nil
         }
     }
@@ -96,7 +99,15 @@ actor LocalPersistence {
     func write(_ data: Data, filename: String) throws {
         try ensureDirectory()
         let fileURL = try url(for: filename)
-        try data.write(to: fileURL, options: .atomic)
+        do {
+            try data.write(to: fileURL, options: .atomic)
+        } catch let error as NSError where Self.isNoSuchFileError(error) {
+            // Support directory vanished while the app was running — recreate
+            // it once and retry instead of permanently failing every save.
+            directoryEnsured = false
+            try ensureDirectory()
+            try data.write(to: fileURL, options: .atomic)
+        }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         if filename == HistoryStore.filename {
             excludeFromBackup(fileURL)
@@ -179,16 +190,25 @@ actor LocalPersistence {
             )
             try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: backups.path)
             excludeFromBackup(backups)
-            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+            let now = Date()
+            let stamp = ISO8601DateFormatter().string(from: now).replacingOccurrences(of: ":", with: "-")
             let suffix = String(UUID().uuidString.prefix(8))
             let base = fileURL.deletingPathExtension().lastPathComponent
             let backupName = "\(base).\(reason)-\(stamp)-\(suffix).json"
             let destination = backups.appendingPathComponent(backupName)
             try manager.moveItem(at: fileURL, to: destination)
-            try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
-            let kept = try manager.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil)
-                .filter { $0.lastPathComponent.hasPrefix(base) }
-                .sorted { $0.path > $1.path }
+            // Stamp the moved backup's modification date to backup time so an
+            // older source file moved aside later still sorts as the newest backup.
+            try? manager.setAttributes(
+                [.posixPermissions: 0o600, .modificationDate: now],
+                ofItemAtPath: destination.path
+            )
+            let entries = try manager.contentsOfDirectory(
+                at: backups,
+                includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey]
+            )
+            .filter { $0.lastPathComponent.hasPrefix(base) }
+            let kept = Self.sortBackupsNewestFirst(entries)
             for stale in kept.dropFirst(Self.maxBackupsPerFile) {
                 try? manager.removeItem(at: stale)
             }
@@ -219,6 +239,30 @@ actor LocalPersistence {
     }
 
     // MARK: - Private
+
+    /// Sorts backup URLs strictly newest-first using actual file timestamps
+    /// (`contentModificationDate`, falling back to `creationDate` and filename
+    /// descending tie-break) so `"schema-..."` never outranks a newer
+    /// `"corrupt-..."` backup lexicographically.
+    nonisolated static func sortBackupsNewestFirst(_ urls: [URL]) -> [URL] {
+        let keyed = urls.map { url -> (url: URL, date: Date) in
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let date = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+            return (url, date)
+        }
+        return keyed.sorted { lhs, rhs in
+            if lhs.date != rhs.date { return lhs.date > rhs.date }
+            return lhs.url.lastPathComponent > rhs.url.lastPathComponent
+        }
+        .map(\.url)
+    }
+
+    nonisolated private static func isNoSuchFileError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain {
+            return error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError
+        }
+        return error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT)
+    }
 
     private func ensureDirectory() throws {
         guard !directoryEnsured else { return }

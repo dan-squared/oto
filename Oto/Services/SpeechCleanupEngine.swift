@@ -55,21 +55,23 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     )
 
     // English Tier-1 unambiguous vocal fillers (never load-bearing content words).
-    // Note: "uh-huh" / "mm-hmm" (affirmative) are intentionally excluded.
+    // Note: "uh-huh" / "mm-hmm" (affirmative), "mm" (millimeters), and uppercase
+    // "ER" (Emergency Room) are intentionally excluded.
     private static let englishPrimaryFillerRegex = try! NSRegularExpression(
-        pattern: "(?i)(?<![\\p{L}\\p{N}'\\-])(?:u+m+h*|u+h+(?!-huh)|e+r+m*|a+h+(?!a)|h+m+|m+m+)(?![\\p{L}\\p{N}'\\-])(?:\\s*[,\\-—])?",
+        pattern: "(?i)(?<![\\p{L}\\p{N}'\\-])(?-i:(?!ER(?![\\p{L}\\p{N}'\\-])))(?:u+m+h*|u+h+(?!-huh)|e+r+m*|a+h+(?!a)|h+m+|m+m+m+)(?![\\p{L}\\p{N}'\\-])(?:\\s*[,\\-—])?",
         options: []
     )
-    // Conservative multi-language fillers (avoids German "er"/"um", Portuguese "um", etc.)
+    // Conservative multi-language fillers (avoids German "er"/"um", Portuguese "um", "mm", etc.)
     private static let universalFillerRegex = try! NSRegularExpression(
         pattern: "(?i)(?<![\\p{L}\\p{N}'\\-])(?:u+h+h*|u+m+m+|e+r+m+|e+u+h+|h+m+m*)(?![\\p{L}\\p{N}'\\-])(?:\\s*[,\\-—])?",
         options: []
     )
     // English Tier-2 discourse fillers ONLY when syntactically isolated by commas
-    // or at utterance start with a trailing comma. Never strips "I like apples" or
-    // "Do you know him?".
+    // or at utterance start with a trailing comma. Uses a positive lookahead on
+    // the trailing comma in mid-sentence so consecutive fillers (", like, you know, ")
+    // both match in a single pass. Never strips "I like apples" or "Do you know him?".
     private static let englishDiscourseFillerRegex = try! NSRegularExpression(
-        pattern: "(?i)(?:^\\s*(?:you\\s+know|like|so\\s+like)\\s*,\\s*|\\s*,\\s*(?:you\\s+know|like)\\s*,\\s*)",
+        pattern: "(?i)(?:^\\s*(?:you\\s+know|like|so\\s+like)\\s*,\\s*|\\s*,\\s*(?:you\\s+know|like)(?=\\s*,))",
         options: []
     )
 
@@ -92,19 +94,9 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         options: []
     )
 
-    // Punctuation & spacing hygiene
-    private static let multiCommaRegex = try! NSRegularExpression(pattern: "(?:,\\s*){2,}", options: [])
-    private static let spaceBeforePunctRegex = try! NSRegularExpression(pattern: "[ \\t]+([,.;:!?])", options: [])
-    private static let leadingPunctRegex = try! NSRegularExpression(pattern: "^[\\s,;:\\-—–]+", options: [])
-    private static let punctuationAfterNewlineRegex = try! NSRegularExpression(pattern: "\\n[ \\t]*[,;:]+[ \\t]*", options: [])
-    private static let commaBeforeTerminalRegex = try! NSRegularExpression(pattern: ",\\s*([.!?])", options: [])
-    private static let missingSpaceAfterPunctRegex = try! NSRegularExpression(
-        pattern: "([,;!?])([\\p{L}])",
-        options: []
-    )
-    private static let multiSpaceRegex = try! NSRegularExpression(pattern: "[ \\t]{2,}", options: [])
+    // Punctuation & casing hygiene (spacing/orphan punctuation runs in a single pass below)
     private static let pronounIRegex = try! NSRegularExpression(
-        pattern: "(?<![\\p{L}\\p{N}'’])i(?=(?:'(?:m|ve|ll|d)|’(?:m|ve|ll|d))?(?![\\p{L}\\p{N}'’]))",
+        pattern: "(?<![\\p{L}\\p{N}'’_])i(?=(?:'(?:m|ve|ll|d)|’(?:m|ve|ll|d))?(?![\\p{L}\\p{N}'’_]|\\.[\\p{L}]))",
         options: []
     )
     private static let sentenceStartCapRegex = try! NSRegularExpression(
@@ -334,9 +326,13 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         var text = input
         // Iterate up to 32 times so long multi-sentence dictations with many
         // self-corrections or chained reversals resolve completely while
-        // guaranteeing a strict upper bound.
+        // guaranteeing a strict upper bound. `searchFrom` advances past
+        // unresolvable matches (cue with no preceding speech) instead of
+        // abandoning later reversals, and resets after each applied edit
+        // (the text before the match is rewritten).
+        var searchFrom = 0
         for _ in 0..<32 {
-            guard let match = nextReversalMatch(in: text) else { break }
+            guard let match = nextReversalMatch(in: text, from: searchFrom) else { break }
             let ns = text as NSString
             let prefix = ns.substring(to: match.range.location)
             let cue = ns.substring(with: match.cueRange).lowercased()
@@ -346,8 +342,12 @@ nonisolated enum SpeechCleanupEngine: Sendable {
                 .trimmingCharacters(in: CharacterSet(charactersIn: ",;:-—–"))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
-            // No spoken content before the cue: cannot reverse anything.
-            guard hasAlphanumeric(prefix) else { break }
+            // No spoken content before the cue: cannot reverse anything —
+            // skip THIS match and keep scanning after it.
+            guard hasAlphanumeric(prefix) else {
+                searchFrom = match.cueRange.location + match.cueRange.length
+                continue
+            }
 
             // Streaming guard: if the user is mid-reversal and hasn't finished
             // saying the replacement yet, leave the partial intact to prevent flicker.
@@ -370,6 +370,7 @@ nonisolated enum SpeechCleanupEngine: Sendable {
             // Split suffix into the immediate replacement segment (up to next
             // sentence boundary or reversal cue) and any trailing sentences.
             text = applyReversal(prefix: prefix, cue: cue, suffix: suffix)
+            searchFrom = 0
         }
         return text
     }
@@ -380,8 +381,13 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     }
 
     private nonisolated static func nextReversalMatch(in text: String) -> ReversalMatch? {
+        nextReversalMatch(in: text, from: 0)
+    }
+
+    private nonisolated static func nextReversalMatch(in text: String, from start: Int) -> ReversalMatch? {
         let ns = text as NSString
-        let full = NSRange(location: 0, length: ns.length)
+        let clampedStart = min(max(0, start), ns.length)
+        let full = NSRange(location: clampedStart, length: ns.length - clampedStart)
         let primary = reversalCueRegex.firstMatch(in: text, options: [], range: full)
         let iMean = iMeanCueRegex.firstMatch(in: text, options: [], range: full)
 
@@ -501,11 +507,28 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         var tokens: [WordToken] = []
         var idx = text.startIndex
         while idx < text.endIndex {
-            // Skip non-word characters
-            while idx < text.endIndex, !isWordChar(text[idx]) {
+            // Skip non-word characters, stopping at protected-span sentinels
+            // (U+E000…idx…U+E001) so sentinels preceded by whitespace or
+            // punctuation are tokenized atomically and never leak raw U+E000.
+            while idx < text.endIndex, !isWordChar(text[idx]), text[idx] != "\u{E000}" {
                 idx = text.index(after: idx)
             }
             guard idx < text.endIndex else { break }
+            if text[idx] == "\u{E000}" {
+                var end = idx
+                while end < text.endIndex, text[end] != "\u{E001}" {
+                    end = text.index(after: end)
+                }
+                if end < text.endIndex {
+                    let raw = String(text[idx...end])
+                    let after = text.index(after: end)
+                    tokens.append(WordToken(range: idx..<after, raw: raw, normalized: raw.lowercased()))
+                    idx = after
+                    continue
+                }
+                idx = text.index(after: idx)
+                continue
+            }
             let start = idx
             while idx < text.endIndex, isWordChar(text[idx]) || text[idx] == "'" || text[idx] == "’" || text[idx] == "-" {
                 idx = text.index(after: idx)
@@ -552,16 +575,25 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     }
 
     private nonisolated static func firstClause(of suffix: String) -> String {
-        // Stop at the first sentence terminator or second reversal cue so
-        // clause-length heuristics measure only the replacement phrase itself.
-        if let end = suffix.firstIndex(where: { $0 == "." || $0 == "!" || $0 == "?" || $0 == "\n" }) {
-            return String(suffix[..<end])
+        // Stop at the EARLIEST of first sentence terminator / next reversal
+        // cue so clause-length heuristics measure only the replacement
+        // phrase itself. (Checking terminator first across the whole suffix
+        // let a cue before a later period inflate the measured clause.)
+        let terminatorClause = suffix.firstIndex(where: { $0 == "." || $0 == "!" || $0 == "?" || $0 == "\n" })
+            .map { String(suffix[..<$0]) }
+        let cueClause = nextReversalMatch(in: suffix).map {
+            (suffix as NSString).substring(to: $0.range.location)
         }
-        if let nextMatch = nextReversalMatch(in: suffix) {
-            let ns = suffix as NSString
-            return ns.substring(to: nextMatch.range.location)
+        switch (terminatorClause, cueClause) {
+        case let (a?, b?):
+            return a.utf16.count <= b.utf16.count ? a : b
+        case let (a?, nil):
+            return a
+        case let (nil, b?):
+            return b
+        case (nil, nil):
+            return suffix
         }
-        return suffix
     }
 
     private nonisolated static func joinSentences(_ earlier: String, _ current: String) -> String {
@@ -604,27 +636,137 @@ nonisolated enum SpeechCleanupEngine: Sendable {
 
     // MARK: - Stage 6: Automatic Punctuation & Casing
 
+    /// Single-pass equivalent of the former five sequential regex passes
+    /// (multi-comma collapse → comma-before-terminal drop → space-before-
+    /// punct removal → missing-space insertion → leading-punct strip →
+    /// punct-after-newline drop → multi-space collapse → trim). Composition
+    /// order matters and is preserved: comma runs resolve BEFORE the
+    /// terminal-drop check (",, ." → "."), missing space inserts only on
+    /// direct punct+letter adjacency for , ; ! ? (never . or :), and a
+    /// single pending space is emitted only before real content.
+    private static let leadingStripSet: Set<Character> = [",", ";", ":", "-", "—", "–"]
+    private static let spaceBeforePunctSet: Set<Character> = [",", ".", ";", ":", "!", "?"]
+    private static let missingSpaceAfterSet: Set<Character> = [",", ";", "!", "?"]
+    private static let afterNewlineDropSet: Set<Character> = [",", ";", ":"]
+
     private nonisolated static func repairSpacingAndOrphanPunctuation(_ input: String) -> String {
-        var out = input
-        if out.contains(",") {
-            out = replace(multiCommaRegex, in: out, with: ",")
-            out = replace(commaBeforeTerminalRegex, in: out, with: "$1")
+        let chars = Array(input)
+        let count = chars.count
+        guard count > 0 else { return "" }
+
+        var out = ""
+        out.reserveCapacity(count)
+        var idx = 0
+
+        // Leading purge (only when the text opens with a strippable char).
+        let first = chars[0]
+        if first.isWhitespace || leadingStripSet.contains(first) {
+            while idx < count, chars[idx].isWhitespace || leadingStripSet.contains(chars[idx]) {
+                idx += 1
+            }
         }
-        if out.contains(",") || out.contains(".") || out.contains("!") || out.contains("?") || out.contains(";") || out.contains(":") {
-            out = replace(spaceBeforePunctRegex, in: out, with: "$1")
-            out = replace(missingSpaceAfterPunctRegex, in: out, with: "$1 $2")
+
+        var pendingSpace = false
+        func flushPendingSpace() {
+            if pendingSpace {
+                out.append(" ")
+                pendingSpace = false
+            }
         }
-        if let first = out.first,
-           first.isWhitespace || first == "," || first == ";" || first == ":" || first == "-" || first == "—" || first == "–" {
-            out = replace(leadingPunctRegex, in: out, with: "")
+
+        while idx < count {
+            let ch = chars[idx]
+
+            if ch == " " || ch == "\t" {
+                pendingSpace = true
+                idx += 1
+                continue
+            }
+
+            if ch == "\n" {
+                flushPendingSpace()
+                out.append("\n")
+                idx += 1
+                // Drop repeated `[ \t]*[,;:]+[ \t]*` runs right after the newline
+                // (e.g. `"hello\n, , world"` after filler deletion).
+                while true {
+                    var j = idx
+                    while j < count, chars[j] == " " || chars[j] == "\t" { j += 1 }
+                    var k = j
+                    while k < count, afterNewlineDropSet.contains(chars[k]) { k += 1 }
+                    if k > j {
+                        while k < count, chars[k] == " " || chars[k] == "\t" { k += 1 }
+                        idx = k
+                    } else {
+                        break
+                    }
+                }
+                continue
+            }
+
+            if ch == "," {
+                // Scan the comma run: commas separated by whitespace.
+                var commas = 0
+                var probe = idx
+                while probe < count {
+                    if chars[probe] == "," {
+                        commas += 1
+                        probe += 1
+                        while probe < count, chars[probe].isWhitespace { probe += 1 }
+                    } else {
+                        break
+                    }
+                }
+                let isTerminal = probe < count && (chars[probe] == "." || chars[probe] == "!" || chars[probe] == "?")
+                if isTerminal {
+                    // Comma(s) before terminal punctuation: drop entirely.
+                    let term = chars[probe]
+                    pendingSpace = false
+                    out.append(term)
+                    if missingSpaceAfterSet.contains(term), probe + 1 < count, chars[probe + 1].isLetter {
+                        out.append(" ")
+                    }
+                    idx = probe + 1
+                } else {
+                    // Space before comma removed; run collapses to one comma.
+                    pendingSpace = false
+                    out.append(",")
+                    if commas >= 2 {
+                        // Trailing whitespace of the run was consumed by the
+                        // pattern; missing-space inserts before a letter.
+                        if probe < count, chars[probe].isLetter {
+                            out.append(" ")
+                        }
+                        idx = probe
+                    } else {
+                        // Single comma: missing-space only on DIRECT adjacency.
+                        if idx + 1 < count, chars[idx + 1].isLetter {
+                            out.append(" ")
+                        }
+                        idx += 1
+                    }
+                }
+                continue
+            }
+
+            if spaceBeforePunctSet.contains(ch) {
+                pendingSpace = false
+                out.append(ch)
+                if missingSpaceAfterSet.contains(ch), idx + 1 < count, chars[idx + 1].isLetter {
+                    out.append(" ")
+                }
+                idx += 1
+                continue
+            }
+
+            flushPendingSpace()
+            out.append(ch)
+            idx += 1
         }
-        if out.contains("\n") {
-            out = replace(punctuationAfterNewlineRegex, in: out, with: "\n")
-        }
-        if out.contains("  ") || out.contains("\t") {
-            out = replace(multiSpaceRegex, in: out, with: " ")
-        }
-        return out.trimmingCharacters(in: .whitespaces)
+
+        // Trailing pending space is the old final trim's trailing half
+        // (leading was stripped above when applicable).
+        return out
     }
 
     private nonisolated static func normalizePunctuationAndCasing(

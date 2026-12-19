@@ -31,10 +31,11 @@ struct OnboardingView: View {
                         .transition(OnboardingStage.chapters(reduceMotion: self.reduceMotion))
                 }
             }
+            .environment(\.onboardingPillTravels, !self.reduceMotion)
             .frame(width: size.width, height: size.height)
-            // The one pill, drawn here and nowhere else while a chapter is on
-            // screen. A step only keeps a place for it, so it stays in the
-            // footer while only its label changes.
+            // The one pill, drawn here and nowhere else across both Welcome
+            // and the chapters. Each screen only keeps a place for it, so the
+            // same pill glides from Welcome into the footer without duplicating.
             .overlayPreferenceValue(OnboardingContinueSlotKey.self) { slot in
                 GeometryReader { proxy in
                     if let slot {
@@ -52,7 +53,7 @@ struct OnboardingView: View {
                     }
                 }
             }
-            .animation(OnboardingStage.stepAnimation, value: self.stage.isWelcome)
+            .animation(self.reduceMotion ? nil : OnboardingStage.stepAnimation, value: self.stage.isWelcome)
         }
         .fontDesign(.rounded)
         .ignoresSafeArea()
@@ -67,15 +68,12 @@ struct OnboardingView: View {
         }
         .onDisappear { self.flow.disarm() }
         // A grant made in System Settings is only visible once the person
-        // comes back; the chapter must not stay on the old status. The tap
-        // heals here too — the last chapter never re-prompts.
+        // comes back; the chapter must not stay on the old status. Never fire
+        // speculative TCC prompts on app activation — only refresh state.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             self.flow.uiState.refreshPermissions()
             self.flow.refreshPermissionGate()
             self.flow.dispatch.refreshAvailability()
-            if self.flow.isLastChapter {
-                self.flow.prepareDictation()
-            }
         }
     }
 
@@ -84,11 +82,10 @@ struct OnboardingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var stage: OnboardingStage { .shared }
 
-    /// Reduce Motion keeps a pill in each place: they change by fading, and
-    /// nothing crosses the window.
+    /// Chapters inherit `onboardingPillTravels` from the outer ZStack so
+    /// Welcome's pill and the footer's pill are a single travelling control.
     private var steps: some View {
         OnboardingChaptersView(flow: self.flow)
-            .environment(\.onboardingPillTravels, !self.reduceMotion)
     }
 
     /// Welcome is the brand hero and one line, still: the mark and the word

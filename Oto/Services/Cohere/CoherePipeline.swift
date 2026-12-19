@@ -84,6 +84,25 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
     private let melFilterFlat: [Float]
     private let fftSetup: vDSP.FFT<DSPSplitComplex>
 
+    /// Prefix-stable cache for streaming growth: when a new call's audio
+    /// extends the previous call's audio unchanged, every frame whose
+    /// window lies entirely in the (left-pad + audio) region produces the
+    /// identical power/mel values, so only the tail frames re-run FFT +
+    /// SGEMM. Log + CMVN still recompute over the full window (their
+    /// statistics depend on the whole window), keeping output
+    /// bit-identical to a cold compute. Guarded by `incrementalLock`
+    /// (held for the whole compute; mel calls are CPU-bound anyway).
+    private struct IncrementalMelCache {
+        var audio: [Float]
+        /// Post-SGEMM, pre-log mel, row-major `[nMels, nFrames]`.
+        var melFlat: [Float]
+        var nFrames: Int
+        var stableFrames: Int
+    }
+
+    private let incrementalLock = NSLock()
+    private var incrementalCache: IncrementalMelCache?
+
     public init(config: Config = Config()) {
         self.config = config
         self.nFFT = Self.nextPowerOfTwo(atLeast: config.winLength)
@@ -98,12 +117,15 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
         }
 
         // torch.stft zero-pads the window symmetrically to n_fft.
+        // Fold the 0.5 vDSP FFT normalization scale directly into the window
+        // (exact power-of-2 exponent shift in IEEE-754 float32, bit-identical)
+        // so every STFT frame skips the per-bin `* 0.25` / `vDSP_vsmul` pass.
         var padded = [Float](repeating: 0, count: self.nFFT)
         if config.winLength < self.nFFT {
             let padLeft = (self.nFFT - config.winLength) / 2
-            for n in 0..<config.winLength { padded[padLeft + n] = hann[n] }
+            for n in 0..<config.winLength { padded[padLeft + n] = hann[n] * 0.5 }
         } else {
-            padded = hann
+            for n in 0..<self.nFFT { padded[n] = hann[n] * 0.5 }
         }
         self.paddedWindow = padded
 
@@ -117,6 +139,12 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
             fatalError("vDSP.FFT setup failed for n=\(self.nFFT)")
         }
         self.fftSetup = setup
+    }
+
+    public func clearCache() {
+        incrementalLock.lock()
+        incrementalCache = nil
+        incrementalLock.unlock()
     }
 
     public func validFrameCount(forSamples n: Int) -> Int { max(0, n) / config.hopLength }
@@ -180,10 +208,12 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
     private func computeFlatRaw(
         audio: [Float]
     ) -> (melFlat: [Float], nFrames: Int, validFrames: Int) {
+        incrementalLock.lock()
+        defer { incrementalLock.unlock() }
         let sampleCount = audio.count
         let validFrames = validFrameCount(forSamples: sampleCount)
 
-        // center=True, constant padding, with preemphasis fused into the copy.
+        // center=True, constant padding, with vectorized preemphasis (`vDSP_vsma`).
         let padSize = nFFT / 2
         var padded = [Float](repeating: 0, count: sampleCount + 2 * padSize)
         let doPreemph = config.preemph != 0 && sampleCount > 1
@@ -193,10 +223,13 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
                 let base = d.advanced(by: padSize)
                 if doPreemph {
                     base[0] = s[0]
-                    let pre = config.preemph
-                    for i in 1..<sampleCount {
-                        base[i] = s[i] - pre * s[i - 1]
-                    }
+                    var negPre = -config.preemph
+                    vDSP_vsma(
+                        s, 1, &negPre,
+                        s.advanced(by: 1), 1,
+                        base.advanced(by: 1), 1,
+                        vDSP_Length(sampleCount - 1)
+                    )
                 } else {
                     base.update(from: s, count: sampleCount)
                 }
@@ -205,6 +238,19 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
 
         let nFrames = 1 + (padded.count - nFFT) / config.hopLength
         let nBins = nFFT / 2 + 1
+
+        // Incremental reuse: identical audio prefix ⇒ identical stable
+        // frames (see IncrementalMelCache). Only tail frames recompute.
+        var reuseFrames = 0
+        var cachedMelFlat: [Float]?
+        var cachedNFrames = 0
+        if let cache = incrementalCache, sampleCount >= cache.audio.count,
+           !cache.audio.isEmpty, audio.starts(with: cache.audio)
+        {
+            reuseFrames = min(cache.stableFrames, nFrames)
+            cachedMelFlat = cache.melFlat
+            cachedNFrames = cache.nFrames
+        }
 
         // Store power spectrum in contiguous row-major `[nFrames, nBins]` so
         // each FFT frame writes sequentially into L1 cache (eliminating the
@@ -217,7 +263,6 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
         var windowed = [Float](repeating: 0, count: nFFT)
         let halfPower = config.magPower / 2
         let isDefaultPower = (halfPower == 1)
-        var scaleSq: Float = 0.25 // 0.5 * 0.5 matching numpy/torch rfft scale
 
         padded.withUnsafeBufferPointer { paddedBuf in
             paddedWindow.withUnsafeBufferPointer { winBuf in
@@ -239,16 +284,17 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
                                 let interiorLen = vDSP_Length(halfN - 1)
 
                                 wBase.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { cbuf in
-                                    for frame in 0..<nFrames {
+                                    for frame in reuseFrames..<nFrames {
                                         let start = frame * config.hopLength
                                         vDSP_vmul(paddedBase.advanced(by: start), 1, winBase, 1, wBase, 1, nFFTLen)
                                         vDSP_ctoz(cbuf, 2, &split, 1, halfNLen)
                                         fftSetup.forward(input: split, output: &split)
 
                                         // vDSP packed: rBase[0] = DC, iBase[0] = Nyquist.
+                                        // 0.5 scale is already folded into `paddedWindow`.
                                         let dst = pBase.advanced(by: frame * nBins)
-                                        let dcSq = (rBase[0] * rBase[0]) * 0.25
-                                        let nySq = (iBase[0] * iBase[0]) * 0.25
+                                        let dcSq = rBase[0] * rBase[0]
+                                        let nySq = iBase[0] * iBase[0]
                                         if isDefaultPower {
                                             dst[0] = dcSq
                                             dst[nBins - 1] = nySq
@@ -257,13 +303,12 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
                                                 imagp: iBase.advanced(by: 1)
                                             )
                                             vDSP_zvmags(&interiorSplit, 1, dst.advanced(by: 1), 1, interiorLen)
-                                            vDSP_vsmul(dst.advanced(by: 1), 1, &scaleSq, dst.advanced(by: 1), 1, interiorLen)
                                         } else {
                                             dst[0] = pow(dcSq, halfPower)
                                             dst[nBins - 1] = pow(nySq, halfPower)
                                             for k in 1..<halfN {
-                                                let r = rBase[k] * 0.5
-                                                let im = iBase[k] * 0.5
+                                                let r = rBase[k]
+                                                let im = iBase[k]
                                                 dst[k] = pow(r * r + im * im, halfPower)
                                             }
                                         }
@@ -277,30 +322,58 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
         }
 
         // Mel filterbank via BLAS SGEMM: `[nMels, nBins] x [nFrames, nBins]^T -> [nMels, nFrames]`.
+        // With an incremental prefix hit, copy the stable columns and run
+        // SGEMM only for the tail columns (same per-frame math ⇒ identical
+        // values). Log + CMVN below still cover the full window.
         var melFlat = [Float](repeating: 0, count: config.nMels * nFrames)
-        melFilterFlat.withUnsafeBufferPointer { fBuf in
-            powerFrames.withUnsafeBufferPointer { pBuf in
-                melFlat.withUnsafeMutableBufferPointer { mBuf in
-                    guard let fBase = fBuf.baseAddress,
-                          let pBase = pBuf.baseAddress,
-                          let mBase = mBuf.baseAddress
-                    else { return }
-                    cblas_sgemm(
-                        CblasRowMajor,
-                        CblasNoTrans,
-                        CblasTrans,
-                        Int32(config.nMels),
-                        Int32(nFrames),
-                        Int32(nBins),
-                        1.0,
-                        fBase, Int32(nBins),
-                        pBase, Int32(nBins),
-                        0.0,
-                        mBase, Int32(nFrames)
-                    )
+        if reuseFrames > 0, let cachedMelFlat {
+            cachedMelFlat.withUnsafeBufferPointer { src in
+                melFlat.withUnsafeMutableBufferPointer { dst in
+                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                    for m in 0..<config.nMels {
+                        d.advanced(by: m * nFrames).update(
+                            from: s.advanced(by: m * cachedNFrames), count: reuseFrames)
+                    }
                 }
             }
         }
+        let tailFrames = nFrames - reuseFrames
+        if tailFrames > 0 {
+            melFilterFlat.withUnsafeBufferPointer { fBuf in
+                powerFrames.withUnsafeBufferPointer { pBuf in
+                    melFlat.withUnsafeMutableBufferPointer { mBuf in
+                        guard let fBase = fBuf.baseAddress,
+                              let pBase = pBuf.baseAddress,
+                              let mBase = mBuf.baseAddress
+                        else { return }
+                        cblas_sgemm(
+                            CblasRowMajor,
+                            CblasNoTrans,
+                            CblasTrans,
+                            Int32(config.nMels),
+                            Int32(tailFrames),
+                            Int32(nBins),
+                            1.0,
+                            fBase, Int32(nBins),
+                            pBase.advanced(by: reuseFrames * nBins), Int32(nBins),
+                            0.0,
+                            mBase.advanced(by: reuseFrames), Int32(nFrames)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Save the pre-log prefix for the next (grown) call. Array COW
+        // keeps this snapshot intact when the log pass mutates `melFlat`.
+        let stableFrames: Int
+        if padSize + sampleCount >= nFFT {
+            stableFrames = min(nFrames, (padSize + sampleCount - nFFT) / config.hopLength + 1)
+        } else {
+            stableFrames = 0
+        }
+        incrementalCache = IncrementalMelCache(
+            audio: audio, melFlat: melFlat, nFrames: nFrames, stableFrames: stableFrames)
 
         // Natural log with additive guard, in place.
         var logGuard = config.logZeroGuard
@@ -485,6 +558,54 @@ public actor CoherePipeline {
     }
 
     private nonisolated let melExtractor: CohereMelSpectrogram
+
+    /// Releases cached incremental mel state (and reusable encoder tensor)
+    /// when a session ends or models unload so user audio is never retained.
+    public nonisolated func clearMelCache() {
+        melExtractor.clearCache()
+        Self.encoderInputPool.clear()
+    }
+
+    private final class EncoderInputPool: @unchecked Sendable {
+        struct Slot {
+            let mel: MLMultiArray
+            let featLen: MLMultiArray
+            let provider: MLDictionaryFeatureProvider
+        }
+        private let lock = NSLock()
+        private var available: [Slot] = []
+
+        func acquire(nMels: Int, nFrames: Int) throws -> Slot {
+            lock.lock()
+            let reused = available.popLast()
+            lock.unlock()
+            if let reused { return reused }
+            let mel = try MLMultiArray(
+                shape: [1, NSNumber(value: nMels), NSNumber(value: nFrames)], dataType: .float32)
+            let featLen = try MLMultiArray(shape: [1], dataType: .int32)
+            let provider = try MLDictionaryFeatureProvider(dictionary: [
+                "input_features": MLFeatureValue(multiArray: mel),
+                "feature_length": MLFeatureValue(multiArray: featLen),
+            ])
+            return Slot(mel: mel, featLen: featLen, provider: provider)
+        }
+
+        func release(_ slot: Slot) {
+            lock.lock()
+            if available.count < 2 {
+                available.append(slot)
+            }
+            lock.unlock()
+        }
+
+        func clear() {
+            lock.lock()
+            available.removeAll(keepingCapacity: false)
+            lock.unlock()
+        }
+    }
+
+    private static let encoderInputPool = EncoderInputPool()
 
     public init(mel: CohereMelSpectrogram = CohereMelSpectrogram()) {
         self.melExtractor = mel
@@ -871,9 +992,9 @@ public actor CoherePipeline {
     /// Mel → encoder → cache-external decode → detokenize for one window of at
     /// most 35 s. `transcribe` and every `transcribeLong` window, serial or
     /// concurrent, go through here so they throw and log the same way. The
-    /// actor's immutable `CohereMelSpectrogram` is shared across windows
-    /// (its `compute` uses only local FFT buffers), so the filterbank and FFT
-    /// setup are built once per pipeline rather than once per window.
+    /// actor's `CohereMelSpectrogram` is shared across windows (filterbank
+    /// and FFT setup built once per pipeline; its incremental prefix cache
+    /// is lock-serialized inside `computeFlatRaw`).
     private static func transcribeWindow(
         audio: [Float],
         models: LoadedModels,
@@ -883,12 +1004,17 @@ public actor CoherePipeline {
     ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
 
+        // Cancelled streams must not burn a mel pass + ANE encode on a
+        // window nobody will read (key-up stopStreaming relies on this).
+        try Task.checkCancellation()
+
         // 1) Mel spectrogram + pad to 3500 (flat row-major, no [[Float]] rows)
         let (paddedMelFlat, featureLength) = melExtractor.computePaddedFlat(
             audio: audio, fixedFrames: 3_500)
         guard featureLength > 0 else {
             throw CohereAsrError.invalidInput("Audio too short to extract mel features")
         }
+        try Task.checkCancellation()
 
         // 2) Encoder
         let enc0 = CFAbsoluteTimeGetCurrent()
@@ -896,6 +1022,7 @@ public actor CoherePipeline {
             paddedMelFlat: paddedMelFlat, featureLength: featureLength, encoder: models.encoder,
             model: models.model)
         let encoderSecs = CFAbsoluteTimeGetCurrent() - enc0
+        try Task.checkCancellation()
 
         // 3) Cache-external decode
         let dec0 = CFAbsoluteTimeGetCurrent()
@@ -1262,12 +1389,13 @@ public actor CoherePipeline {
     static func quietestWindowStart(
         _ audio: [Float], from: Int, to: Int, windowSamples: Int
     ) -> Int {
-        guard to - from > windowSamples, windowSamples > 0 else { return (from + to) / 2 }
+        guard to - from >= windowSamples, windowSamples > 0 else { return (from + to) / 2 }
         var quietest = from
         var lowest = Float.infinity
         audio.withUnsafeBufferPointer { samples in
             var offset = from
-            while offset + windowSamples < to {
+            // `<=`: the final full window ending exactly at `to` is a candidate.
+            while offset + windowSamples <= to {
                 var energy: Float = 0
                 vDSP_svesq(samples.baseAddress! + offset, 1, &energy, vDSP_Length(windowSamples))
                 if energy < lowest {
@@ -1358,23 +1486,22 @@ public actor CoherePipeline {
         let nMels = CohereAsrConfig.numMelBins
         let nFrames = 3_500
 
-        let mel = try MLMultiArray(
-            shape: [1, NSNumber(value: nMels), NSNumber(value: nFrames)], dataType: .float32)
-        let melPtr = mel.dataPointer.bindMemory(to: Float.self, capacity: nMels * nFrames)
-        paddedMelFlat.withUnsafeBufferPointer { src in
-            if let base = src.baseAddress {
-                melPtr.update(from: base, count: nMels * nFrames)
+        let slot = try encoderInputPool.acquire(nMels: nMels, nFrames: nFrames)
+        defer { encoderInputPool.release(slot) }
+
+        slot.mel.withUnsafeMutableBytes { raw, _ in
+            guard let melPtr = raw.bindMemory(to: Float.self).baseAddress else { return }
+            paddedMelFlat.withUnsafeBufferPointer { src in
+                if let base = src.baseAddress {
+                    melPtr.update(from: base, count: nMels * nFrames)
+                }
             }
         }
+        slot.featLen[0] = NSNumber(value: featureLength)
 
-        let featLen = try MLMultiArray(shape: [1], dataType: .int32)
-        featLen[0] = NSNumber(value: featureLength)
-
-        let provider = try MLDictionaryFeatureProvider(dictionary: [
-            "input_features": MLFeatureValue(multiArray: mel),
-            "feature_length": MLFeatureValue(multiArray: featLen),
-        ])
-        let out = try autoreleasepool { try encoder.prediction(from: provider) }
+        // Async prediction suspends instead of occupying a cooperative
+        // thread for the whole ANE encode.
+        let out = try await encoder.prediction(from: slot.provider)
         guard let hidden = out.featureValue(for: "hidden_states")?.multiArrayValue else {
             throw CohereAsrError.encodingFailed("Encoder output missing 'hidden_states'")
         }
@@ -1444,9 +1571,7 @@ public actor CoherePipeline {
             encoderValid: encoderValidFrames,
             dtype: cacheDType)
 
-        var allTokens: [Int] = []
         var outputTokens: [Int] = []
-        allTokens.reserveCapacity(cacheLength)
         outputTokens.reserveCapacity(cacheLength)
         var currentToken = prompt[0]
         var sawEos = false
@@ -1504,6 +1629,7 @@ public actor CoherePipeline {
         // so the fast path is taken exactly when both helpers would be no-ops.
         let needsPenalties = repetitionPenalty != 1.0 || noRepeatNgram > 0
         var logitBuf: [Float] = []
+        var penaltyState = PenaltyState()
 
         for step in 0..<effectiveMax {
             // A cancelled transcription stops between steps instead of
@@ -1523,11 +1649,9 @@ public actor CoherePipeline {
                 provider.set(MLFeatureValue(multiArray: dynMask), for: "attention_mask")
             }
 
-            // Feature values were updated in place above / below.
-            // Each step autoreleases IOSurface-backed outputs (the logits and
-            // 2·L cache tensors); without draining them per step a long run
-            // exhausts IOSurface allocation after a few thousand steps (#1237).
-            let out = try autoreleasepool { try decoder.prediction(from: provider) }
+            // Async prediction suspends off the cooperative pool while the ANE
+            // runs each decoder step (avoids blocking cooperative threads).
+            let out = try await decoder.prediction(from: provider)
 
             let nextToken: Int
             if step < prompt.count - 1 {
@@ -1537,35 +1661,44 @@ public actor CoherePipeline {
                 guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
                     throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
                 }
-                if !needsPenalties && logits.dataType == .float32 {
+                let contiguous = Self.isContiguous(logits)
+                if !needsPenalties && contiguous && logits.dataType == .float32 {
                     // Plain greedy: argmax straight off the output buffer, same
                     // vDSP call (and tie / NaN behaviour) as the penalty path.
+                    // withUnsafeBytes (not raw dataPointer): synchronizes
+                    // IOSurface-backed ANE outputs; dataPointer is deprecated
+                    // and can hand back stale bytes.
                     let count = logits.count
-                    let ptr = logits.dataPointer.bindMemory(to: Float.self, capacity: count)
-                    nextToken = Self.argmax(ptr, count: count)
-                } else if !needsPenalties && logits.dataType == .float16 {
+                    nextToken = logits.withUnsafeBytes { raw -> Int in
+                        guard raw.count >= count * MemoryLayout<Float>.stride,
+                              let ptr = raw.bindMemory(to: Float.self).baseAddress
+                        else {
+                            return Self.argmaxSlow(logits)
+                        }
+                        return Self.argmax(ptr, count: count)
+                    }
+                } else if !needsPenalties && contiguous && logits.dataType == .float16 {
                     // Plain greedy on FP16 logits: scan the half values directly
                     // instead of expanding the whole vocabulary to Float32.
                     let count = logits.count
-                    let ptr = logits.dataPointer.bindMemory(to: UInt16.self, capacity: count)
-                    nextToken = Self.argmaxFloat16(ptr, count: count)
+                    nextToken = logits.withUnsafeBytes { raw -> Int in
+                        guard raw.count >= count * MemoryLayout<UInt16>.stride,
+                              let ptr = raw.bindMemory(to: UInt16.self).baseAddress
+                        else {
+                            return Self.argmaxSlow(logits)
+                        }
+                        return Self.argmaxFloat16(ptr, count: count)
+                    }
                 } else {
                     Self.copyLogitsFloat32(logits, into: &logitBuf)
-                    Self.applyRepetitionPenalty(&logitBuf, history: allTokens, penalty: repetitionPenalty)
-                    Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
+                    penaltyState.applyRepetitionPenalty(&logitBuf, penalty: repetitionPenalty)
+                    penaltyState.applyNoRepeatNgram(&logitBuf, n: noRepeatNgram)
                     nextToken = Self.argmax(logitBuf)
                 }
             }
-            // Record the token that was actually consumed at this step:
-            // a prompt token during prompt-feeding (model prediction discarded,
-            // input is forced) and the previously-generated token afterwards.
-            // Recording the phantom prompt-phase prediction would cause
-            // `applyNoRepeatNgram` to suppress valid output tokens.
-            // Note: at the prompt/output boundary (step == prompt.count - 1),
-            // `currentToken` is still the last prompt token and `nextToken` is
-            // the first real output. The first output is recorded on the next
-            // iteration once it has rotated into `currentToken`.
-            allTokens.append(currentToken)
+            if needsPenalties {
+                penaltyState.record(currentToken, ngramSize: noRepeatNgram)
+            }
 
             if step >= prompt.count - 1, nextToken == CohereAsrConfig.SpecialTokens.eosToken {
                 sawEos = true
@@ -1577,16 +1710,14 @@ public actor CoherePipeline {
 
             for i in 0..<numLayers {
                 guard
-                    let kOut = out.featureValue(for: kOutNames[i])?.multiArrayValue,
-                    let vOut = out.featureValue(for: vOutNames[i])?.multiArrayValue
+                    let kVal = out.featureValue(for: kOutNames[i]),
+                    let vVal = out.featureValue(for: vOutNames[i])
                 else {
                     throw CohereAsrError.decodingFailed(
                         "Missing updated cache for layer \(i)")
                 }
-                kCaches[i] = kOut
-                vCaches[i] = vOut
-                provider.set(MLFeatureValue(multiArray: kOut), for: kInNames[i])
-                provider.set(MLFeatureValue(multiArray: vOut), for: vInNames[i])
+                provider.set(kVal, for: kInNames[i])
+                provider.set(vVal, for: vInNames[i])
             }
 
             currentToken = nextToken
@@ -1670,23 +1801,113 @@ public actor CoherePipeline {
         return dst
     }
 
+    /// Returns true iff `array`'s memory layout is densely row-major contiguous
+    /// so a flat `withUnsafeBytes` read of `array.count` elements is exact.
+    static func isContiguous(_ array: MLMultiArray) -> Bool {
+        let shape = array.shape
+        let strides = array.strides
+        guard shape.count == strides.count, !shape.isEmpty else { return false }
+        var expected = 1
+        for i in stride(from: shape.count - 1, through: 0, by: -1) {
+            let dim = shape[i].intValue
+            if dim > 1 && strides[i].intValue != expected {
+                return false
+            }
+            expected *= max(dim, 1)
+        }
+        return true
+    }
+
+    private static func argmaxSlow(_ logits: MLMultiArray) -> Int {
+        let count = logits.count
+        guard count > 0 else { return 0 }
+        var bestIdx = 0
+        var bestVal = logits[0].floatValue
+        for i in 1..<count {
+            let v = logits[i].floatValue
+            if v > bestVal || bestVal.isNaN {
+                bestVal = v
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
     static func copyLogitsFloat32(_ logits: MLMultiArray, into out: inout [Float]) {
         let count = logits.count
         if out.count != count { out = [Float](repeating: 0, count: count) }
+        guard isContiguous(logits) else {
+            for i in 0..<count { out[i] = logits[i].floatValue }
+            return
+        }
         switch logits.dataType {
         case .float32:
-            let src = logits.dataPointer.bindMemory(to: Float.self, capacity: count)
-            out.withUnsafeMutableBufferPointer { buf in
-                _ = memcpy(buf.baseAddress, src, count * MemoryLayout<Float>.size)
+            logits.withUnsafeBytes { raw in
+                guard raw.count >= count * MemoryLayout<Float>.stride,
+                      let src = raw.bindMemory(to: Float.self).baseAddress
+                else {
+                    for i in 0..<count { out[i] = logits[i].floatValue }
+                    return
+                }
+                out.withUnsafeMutableBufferPointer { buf in
+                    _ = memcpy(buf.baseAddress, src, count * MemoryLayout<Float>.size)
+                }
             }
         case .float16:
-            let src = logits.dataPointer.bindMemory(to: UInt16.self, capacity: count)
-            out.withUnsafeMutableBufferPointer { buf in
-                guard let dst = buf.baseAddress else { return }
-                Float16Conversion.toFloat32(src: src, dst: dst, count: count)
+            logits.withUnsafeBytes { raw in
+                guard raw.count >= count * MemoryLayout<UInt16>.stride,
+                      let src = raw.bindMemory(to: UInt16.self).baseAddress
+                else {
+                    for i in 0..<count { out[i] = logits[i].floatValue }
+                    return
+                }
+                out.withUnsafeMutableBufferPointer { buf in
+                    guard let dst = buf.baseAddress else { return }
+                    Float16Conversion.toFloat32(src: src, dst: dst, count: count)
+                }
             }
         default:
             for i in 0..<count { out[i] = logits[i].floatValue }
+        }
+    }
+
+    /// Incremental penalty state: the per-token helpers below rebuild a Set
+    /// and rescan the full history on EVERY step (O(n²) over a window).
+    /// This state updates in O(1) per appended token and answers queries
+    /// for the current n-gram prefix directly.
+    struct PenaltyState {
+        private(set) var seen: Set<Int> = []
+        /// (n-1)-gram prefix → tokens that followed it anywhere in history.
+        private(set) var followers: [[Int]: Set<Int>] = [:]
+        /// Last n-1 recorded tokens (the query prefix for the next step).
+        private(set) var tail: [Int] = []
+
+        mutating func record(_ token: Int, ngramSize n: Int) {
+            seen.insert(token)
+            guard n > 1 else { return }
+            if tail.count == n - 1 {
+                followers[tail, default: []].insert(token)
+                tail.removeFirst()
+            }
+            tail.append(token)
+        }
+
+        func applyRepetitionPenalty(_ logits: inout [Float], penalty: Float) {
+            guard penalty != 1.0 else { return }
+            for t in seen where t >= 0 && t < logits.count {
+                let v = logits[t]
+                logits[t] = (v >= 0) ? v / penalty : v * penalty
+            }
+        }
+
+        func applyNoRepeatNgram(_ logits: inout [Float], n: Int) {
+            guard n > 0 else { return }
+            if n == 1 {
+                for t in seen where t >= 0 && t < logits.count { logits[t] = -1e9 }
+                return
+            }
+            guard tail.count == n - 1, let forbidden = followers[tail] else { return }
+            for t in forbidden where t >= 0 && t < logits.count { logits[t] = -1e9 }
         }
     }
 
@@ -1749,19 +1970,45 @@ public actor CoherePipeline {
     static func argmaxFloat16(_ bits: UnsafePointer<UInt16>, count: Int) -> Int {
         guard count > 0 else { return 0 }
         let halves = UnsafeRawPointer(bits).bindMemory(to: Float16.self, capacity: count)
-        var maxIdx = 0
-        var maxVal = halves[0]
-        var haveNonNaN = !maxVal.isNaN
-        for i in 1..<count {
-            let v = halves[i]
-            if v.isNaN { continue }
-            if !haveNonNaN || v > maxVal {
-                maxVal = v
-                maxIdx = i
-                haveNonNaN = true
+        // Four stride-4 lanes for instruction-level parallelism, merged in
+        // index order so first-maximum + NaN-skip semantics are identical
+        // to the scalar scan (all-NaN ⇒ 0).
+        var laneVal0: Float16 = .nan, laneVal1: Float16 = .nan, laneVal2: Float16 = .nan, laneVal3: Float16 = .nan
+        var laneIdx0 = -1, laneIdx1 = -1, laneIdx2 = -1, laneIdx3 = -1
+        var i = 0
+        while i + 4 <= count {
+            let a = halves[i]
+            if !a.isNaN, laneIdx0 < 0 || a > laneVal0 { laneVal0 = a; laneIdx0 = i }
+            let b = halves[i + 1]
+            if !b.isNaN, laneIdx1 < 0 || b > laneVal1 { laneVal1 = b; laneIdx1 = i + 1 }
+            let c = halves[i + 2]
+            if !c.isNaN, laneIdx2 < 0 || c > laneVal2 { laneVal2 = c; laneIdx2 = i + 2 }
+            let d = halves[i + 3]
+            if !d.isNaN, laneIdx3 < 0 || d > laneVal3 { laneVal3 = d; laneIdx3 = i + 3 }
+            i += 4
+        }
+        var bestIdx = 0
+        var bestVal: Float16 = .nan
+        var haveBest = false
+        // Merge lane winners + tail in index order (lanes are interleaved,
+        // so compare candidates explicitly by index, strict > keeps first).
+        func consider(_ idx: Int, _ val: Float16) {
+            guard idx >= 0, !val.isNaN else { return }
+            if !haveBest || val > bestVal || (val == bestVal && idx < bestIdx) {
+                bestVal = val
+                bestIdx = idx
+                haveBest = true
             }
         }
-        return maxIdx
+        consider(laneIdx0, laneVal0)
+        consider(laneIdx1, laneVal1)
+        consider(laneIdx2, laneVal2)
+        consider(laneIdx3, laneVal3)
+        while i < count {
+            consider(i, halves[i])
+            i += 1
+        }
+        return bestIdx
     }
 
     static func zeroFill(_ array: MLMultiArray) {

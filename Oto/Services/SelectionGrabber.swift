@@ -47,6 +47,7 @@ final class LiveSelectionGrabber: SelectionGrabbing {
     private let timings: InsertionTimings
     private let pasteboard: NSPasteboard
     private let focusCheck: any FocusChecking
+    private let clipboardOwner: SharedClipboardOwner
     private let axSelectionReader: @Sendable (pid_t) async -> AXSelectionRead
     private let log = Logger(subsystem: "app.Oto", category: "selection")
 
@@ -55,6 +56,7 @@ final class LiveSelectionGrabber: SelectionGrabbing {
         timings: InsertionTimings = InsertionTimings(),
         pasteboard: NSPasteboard = .general,
         focusCheck: any FocusChecking = LiveFocusCheck(),
+        clipboardOwner: SharedClipboardOwner = SharedClipboardOwner(),
         axSelectionReader: @escaping @Sendable (pid_t) async -> AXSelectionRead = {
             await LiveSelectionGrabber.readAXSelection(pid: $0)
         }
@@ -63,6 +65,7 @@ final class LiveSelectionGrabber: SelectionGrabbing {
         self.timings = timings
         self.pasteboard = pasteboard
         self.focusCheck = focusCheck
+        self.clipboardOwner = clipboardOwner
         self.axSelectionReader = axSelectionReader
     }
 
@@ -115,7 +118,15 @@ final class LiveSelectionGrabber: SelectionGrabbing {
         }
 
         PasteKeycodeResolver.warmLayoutCacheOnMainThread()
-        let saved = PasteboardSnapshot.capture(pasteboard)
+        // Adopt any pending original clipboard from an in-flight dictation
+        // restore so we never snapshot Oto's transient marker as the original.
+        let saved = clipboardOwner.adoptOrCapture(from: pasteboard)
+        // If the clipboard cannot be losslessly restored (>20 MB or promised
+        // files), refuse the Cmd+C fallback rather than wiping it.
+        guard !saved.wasTruncatedOrSkipped else {
+            log.info("grab skipped: clipboard has uncapturable/oversized content, leaving untouched")
+            return nil
+        }
         let before = pasteboard.changeCount
         guard await events.postCopy() else {
             log.info("grab failed: no copy keystroke created")
@@ -125,10 +136,12 @@ final class LiveSelectionGrabber: SelectionGrabbing {
             pasteboard: pasteboard, after: before,
             budget: timings.verifyBudget, poll: timings.verifyPoll, sleep: events.sleep
         ) else {
-            // If Cmd+C changed the clipboard (e.g. non-text object or empty
-            // string) without yielding usable text, restore the user's prior
-            // clipboard so it is never permanently clobbered.
-            if pasteboard.changeCount != before {
+            // If Cmd+C changed the clipboard asynchronously (e.g. non-text
+            // object or empty string) without yielding usable text, restore
+            // the user's prior clipboard (only if not superseded by another
+            // Oto paste marker).
+            let currentMarker = pasteboard.string(forType: PasteboardReceipt.markerType)
+            if pasteboard.changeCount != before && currentMarker == nil {
                 PasteboardSnapshot.restore(saved, to: pasteboard)
             }
             log.info("grab empty: clipboard unchanged or non-text (no selection)")

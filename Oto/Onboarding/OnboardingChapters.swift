@@ -152,11 +152,11 @@ struct OnboardingChaptersView: View {
                     }
                     .frame(width: metrics.column, alignment: .leading)
 
-                    self.media(corner: metrics.corner)
+                    self.media(corner: metrics.corner, compact: metrics.compact)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .overlay(alignment: .bottom) {
                             self.pageIndicator(compact: metrics.compact)
-                                .padding(.bottom, metrics.compact ? 16 : 22)
+                                .padding(.bottom, metrics.compact ? 12 : 22)
                         }
                 }
                 .padding(.leading, metrics.leading)
@@ -230,7 +230,7 @@ struct OnboardingChaptersView: View {
 
     /// The chapter's frame on the right: a clean flat surface (no gradient)
     /// hosting the live physics-driven SwiftUI visualization for the active step.
-    private func media(corner: CGFloat) -> some View {
+    private func media(corner: CGFloat, compact: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         return shape
             .fill(OnboardingTheme.mediaSurface)
@@ -239,7 +239,8 @@ struct OnboardingChaptersView: View {
                     step: self.stage.step,
                     holdKind: self.flow.holdKind
                 )
-                .padding(.vertical, 28)
+                .padding(.top, compact ? 14 : 28)
+                .padding(.bottom, compact ? 28 : 28)
             }
             .clipShape(shape)
             .overlay(
@@ -272,17 +273,17 @@ struct OnboardingChaptersView: View {
             .foregroundStyle(OnboardingTheme.tagIdleText)
             .background(OnboardingTheme.tagIdle, in: Capsule())
             Text(copy.title)
-                .font(.system(size: compact ? 30 : 38, weight: .medium))
+                .font(.system(size: compact ? 28 : 38, weight: .medium))
                 .tracking(-1.0)
                 .lineSpacing(-2)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 16)
+                .padding(.top, compact ? 12 : 16)
                 .accessibilityAddTraits(.isHeader)
             Text(copy.subtitle)
-                .font(.system(size: compact ? 14 : 15))
+                .font(.system(size: compact ? 13.5 : 15))
                 .foregroundStyle(OnboardingTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 10)
+                .padding(.top, compact ? 8 : 10)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

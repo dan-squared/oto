@@ -88,10 +88,26 @@ enum PasteboardSnapshot {
         !hasAuthoritativeFlavor || !flags.contains(systemTranslatedFlag)
     }
 
+    /// Items plus whether anything was lost on the way in (promised-file
+    /// types skipped, byte budget exceeded, flavor fetch failed). Restoring
+    /// a truncated snapshot would permanently wipe the uncaptured remainder
+    /// of the user's clipboard, so callers must not restore when this is set.
+    nonisolated struct CaptureResult: Equatable, Sendable {
+        let items: [[NSPasteboard.PasteboardType: Data]]
+        let wasTruncatedOrSkipped: Bool
+    }
+
     nonisolated static func capture(
         _ pasteboard: NSPasteboard,
         maxTotalBytes: Int = PasteboardSnapshot.maxTotalBytes
     ) -> [[NSPasteboard.PasteboardType: Data]] {
+        captureDetailed(pasteboard, maxTotalBytes: maxTotalBytes).items
+    }
+
+    nonisolated static func captureDetailed(
+        _ pasteboard: NSPasteboard,
+        maxTotalBytes: Int = PasteboardSnapshot.maxTotalBytes
+    ) -> CaptureResult {
         if let carbonCaptured = captureViaCarbon(pasteboard, maxTotalBytes: maxTotalBytes) {
             return carbonCaptured
         }
@@ -105,7 +121,7 @@ enum PasteboardSnapshot {
     private nonisolated static func captureViaCarbon(
         _ pasteboard: NSPasteboard,
         maxTotalBytes: Int
-    ) -> [[NSPasteboard.PasteboardType: Data]]? {
+    ) -> CaptureResult? {
         var pbRef: Pasteboard?
         let createStatus = PasteboardCreate(pasteboard.name.rawValue as CFString, &pbRef)
         guard createStatus == noErr, let ref = pbRef else { return nil }
@@ -113,9 +129,10 @@ enum PasteboardSnapshot {
 
         var itemCount: UInt = 0
         guard PasteboardGetItemCount(ref, &itemCount) == noErr else { return nil }
-        guard itemCount > 0 else { return [] }
+        guard itemCount > 0 else { return CaptureResult(items: [], wasTruncatedOrSkipped: false) }
 
         var totalBytes = 0
+        var wasTruncatedOrSkipped = false
         var captured: [[NSPasteboard.PasteboardType: Data]] = []
         for index in 1...Int(itemCount) {
             var itemID: PasteboardItemID?
@@ -142,47 +159,84 @@ enum PasteboardSnapshot {
             var representation: [NSPasteboard.PasteboardType: Data] = [:]
             for entry in entries {
                 let pbType = NSPasteboard.PasteboardType(entry.type)
-                guard !skippedTypes.contains(pbType) else { continue }
+                guard !skippedTypes.contains(pbType) else {
+                    wasTruncatedOrSkipped = true
+                    continue
+                }
                 guard shouldPreserveFlavor(flags: entry.flags, hasAuthoritativeFlavor: hasAuthoritative) else {
                     continue
                 }
                 var dataRef: CFData?
                 let status = PasteboardCopyItemFlavorData(ref, itemID, entry.type as CFString, &dataRef)
                 guard status == noErr, let cfData = dataRef else {
+                    // Skip unreadable auxiliary/lazy flavors without poisoning
+                    // the whole snapshot (if the entire item yields zero
+                    // flavors, the empty-item check below marks it skipped).
                     continue
                 }
                 let data = cfData as Data
-                guard totalBytes + data.count <= maxTotalBytes else { continue }
+                guard totalBytes + data.count <= maxTotalBytes else {
+                    wasTruncatedOrSkipped = true
+                    continue
+                }
                 totalBytes += data.count
                 representation[pbType] = data
             }
             if !representation.isEmpty {
                 captured.append(representation)
+            } else if !entries.isEmpty {
+                wasTruncatedOrSkipped = true
             }
         }
-        return captured
+        return CaptureResult(items: captured, wasTruncatedOrSkipped: wasTruncatedOrSkipped)
     }
 
     private nonisolated static func captureViaAppKit(
         _ pasteboard: NSPasteboard,
         maxTotalBytes: Int
-    ) -> [[NSPasteboard.PasteboardType: Data]] {
+    ) -> CaptureResult {
         var totalBytes = 0
+        var wasTruncatedOrSkipped = false
         var captured: [[NSPasteboard.PasteboardType: Data]] = []
         for item in pasteboard.pasteboardItems ?? [] {
             var representation: [NSPasteboard.PasteboardType: Data] = [:]
             for type in item.types {
-                guard !skippedTypes.contains(type) else { continue }
-                guard let data = item.data(forType: type) else { continue }
-                guard totalBytes + data.count <= maxTotalBytes else { continue }
+                guard !skippedTypes.contains(type) else {
+                    wasTruncatedOrSkipped = true
+                    continue
+                }
+                guard let data = item.data(forType: type) else {
+                    continue
+                }
+                guard totalBytes + data.count <= maxTotalBytes else {
+                    wasTruncatedOrSkipped = true
+                    continue
+                }
                 totalBytes += data.count
                 representation[type] = data
             }
             if !representation.isEmpty {
                 captured.append(representation)
+            } else if !item.types.isEmpty {
+                wasTruncatedOrSkipped = true
             }
         }
-        return captured
+        return CaptureResult(items: captured, wasTruncatedOrSkipped: wasTruncatedOrSkipped)
+    }
+
+    /// Truncation-safe restore: a snapshot that lost data (oversized or
+    /// promised-file clipboard) is never written back — restoring it would
+    /// wipe the uncaptured remainder. The live clipboard (our inserted
+    /// text) stays; the transcript remains recoverable from history.
+    nonisolated static func restore(
+        _ result: CaptureResult,
+        to pasteboard: NSPasteboard
+    ) {
+        guard !result.wasTruncatedOrSkipped else {
+            log.error("clipboard restore skipped: snapshot was truncated/skipped, leaving current contents intact")
+            return
+        }
+        restore(result.items, to: pasteboard)
     }
 
     nonisolated static func restore(
@@ -205,5 +259,73 @@ enum PasteboardSnapshot {
         if !pasteboard.writeObjects(items) {
             log.error("clipboard restore failed after clearing — clipboard left empty")
         }
+    }
+}
+
+/// Shared clipboard-restore coordinator between `RealTextInsertion` and
+/// `LiveSelectionGrabber` so overlapping dictation + transform operations
+/// adopt the user's true original clipboard instead of snapshotting Oto's
+/// transient marker and clobbering the user's clipboard on restore.
+@MainActor
+final class SharedClipboardOwner {
+    private var pendingRestoreTask: Task<Void, Never>?
+    private var pendingRestoreSaved: PasteboardSnapshot.CaptureResult?
+    private var pendingRestoreReceipt: PasteboardReceipt?
+
+    init() {}
+
+    /// Adopts the still-owned original snapshot if an in-flight Oto restore
+    /// owns `pasteboard`; otherwise snapshots `pasteboard` fresh.
+    func adoptOrCapture(from pasteboard: NSPasteboard) -> PasteboardSnapshot.CaptureResult {
+        if let pendingSaved = pendingRestoreSaved,
+           let pendingReceipt = pendingRestoreReceipt,
+           pendingReceipt.stillOwned(by: pasteboard)
+        {
+            pendingRestoreTask?.cancel()
+            pendingRestoreTask = nil
+            pendingRestoreSaved = nil
+            pendingRestoreReceipt = nil
+            return pendingSaved
+        }
+        pendingRestoreTask?.cancel()
+        pendingRestoreTask = nil
+        pendingRestoreSaved = nil
+        pendingRestoreReceipt = nil
+        return PasteboardSnapshot.captureDetailed(pasteboard)
+    }
+
+    func scheduleRestore(
+        saved: PasteboardSnapshot.CaptureResult,
+        receipt: PasteboardReceipt,
+        to pasteboard: NSPasteboard,
+        delay: UInt64,
+        sleep: @escaping @Sendable (UInt64) async -> Void
+    ) {
+        pendingRestoreTask?.cancel()
+        pendingRestoreSaved = saved
+        pendingRestoreReceipt = receipt
+        pendingRestoreTask = Task { [weak self] in
+            await sleep(delay)
+            guard !Task.isCancelled else { return }
+            if let self, self.pendingRestoreReceipt?.marker == receipt.marker {
+                self.pendingRestoreTask = nil
+                self.pendingRestoreSaved = nil
+                self.pendingRestoreReceipt = nil
+            }
+            guard InsertionDecision.shouldRestore(
+                wroteChangeCount: receipt.changeCount,
+                wroteMarker: receipt.marker,
+                currentChangeCount: pasteboard.changeCount,
+                currentMarker: pasteboard.string(forType: PasteboardReceipt.markerType)
+            ) else { return }
+            PasteboardSnapshot.restore(saved, to: pasteboard)
+        }
+    }
+
+    func cancelPending() {
+        pendingRestoreTask?.cancel()
+        pendingRestoreTask = nil
+        pendingRestoreSaved = nil
+        pendingRestoreReceipt = nil
     }
 }

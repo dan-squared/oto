@@ -69,9 +69,14 @@ nonisolated protocol CleanupV3Cleaning: Sendable {
 
 /// One-shot race gate for bounding blocking Core ML prediction against a deadline.
 private nonisolated final class CleanupV3OnceGate: Sendable {
+    private enum Resolution {
+        case open
+        case claimed
+        case cancelled
+    }
+
     private struct State {
-        var settled = false
-        var work: Task<Void, Never>?
+        var resolution: Resolution = .open
         var timeout: Task<Void, Never>?
         var onCancel: (@Sendable () -> Void)?
     }
@@ -79,58 +84,60 @@ private nonisolated final class CleanupV3OnceGate: Sendable {
     private let state = Mutex(State())
 
     var isSettled: Bool {
-        state.withLock { $0.settled }
+        state.withLock { $0.resolution != .open }
     }
 
     func claim() -> Bool {
-        let toCancel: (Task<Void, Never>?, Task<Void, Never>?)? = state.withLock { s in
-            guard !s.settled else { return nil }
-            s.settled = true
-            let w = s.work
+        let toCancel: (Task<Void, Never>?)? = state.withLock { s in
+            guard s.resolution == .open else { return nil }
+            s.resolution = .claimed
             let t = s.timeout
-            s.work = nil
             s.timeout = nil
             s.onCancel = nil
-            return (w, t)
+            return t
         }
-        guard let (w, t) = toCancel else { return false }
-        w?.cancel()
-        t?.cancel()
+        guard let timeoutTask = toCancel else { return false }
+        timeoutTask?.cancel()
         return true
     }
 
     func attach(
-        work: Task<Void, Never>,
         timeout: Task<Void, Never>,
         onCancel: @escaping @Sendable () -> Void
     ) {
-        let alreadySettled = state.withLock { s -> Bool in
-            if s.settled { return true }
-            s.work = work
+        let existingResolution = state.withLock { s -> Resolution in
+            if s.resolution != .open { return s.resolution }
             s.timeout = timeout
             s.onCancel = onCancel
-            return false
+            return .open
         }
-        if alreadySettled {
-            work.cancel()
+        switch existingResolution {
+        case .open:
+            break
+        case .cancelled:
+            // Cancel won before attach: nobody else will fire onCancel, so
+            // resume the continuation once here or the caller hangs forever.
+            timeout.cancel()
+            onCancel()
+        case .claimed:
+            // Timeout or worker already claimed & resumed the continuation:
+            // cancel the timeout task only — NEVER invoke onCancel (would
+            // double-resume the CheckedContinuation and trap).
             timeout.cancel()
         }
     }
 
     func cancel() {
-        let payload: (Task<Void, Never>?, Task<Void, Never>?, (@Sendable () -> Void)?)? = state.withLock { s in
-            guard !s.settled else { return nil }
-            s.settled = true
-            let w = s.work
+        let payload: (Task<Void, Never>?, (@Sendable () -> Void)?)? = state.withLock { s in
+            guard s.resolution == .open else { return nil }
+            s.resolution = .cancelled
             let t = s.timeout
             let c = s.onCancel
-            s.work = nil
             s.timeout = nil
             s.onCancel = nil
-            return (w, t, c)
+            return (t, c)
         }
-        guard let (w, t, onCancel) = payload else { return }
-        w?.cancel()
+        guard let (t, onCancel) = payload else { return }
         t?.cancel()
         onCancel?()
     }
@@ -221,7 +228,7 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
     func prewarmIfInstalled() {
         guard injectedScorer == nil, let dir = modelDirectoryProvider() else { return }
         queue.async {
-            _ = try? self.loadedOnQueue(from: dir)
+            _ = try? self.loadedOnQueue(from: dir, warmUp: true)
             self.scheduleIdleUnloadOnQueue()
         }
     }
@@ -278,14 +285,13 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-                let work = Task.detached(priority: .userInitiated) { }
                 let timeout = Task.detached(priority: .userInitiated) {
                     try? await Task.sleep(for: .nanoseconds(nanos))
                     if gate.claim() {
                         continuation.resume(returning: nil)
                     }
                 }
-                gate.attach(work: work, timeout: timeout) {
+                gate.attach(timeout: timeout) {
                     continuation.resume(returning: nil)
                 }
                 self.queue.async { [self] in
@@ -379,6 +385,9 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         )
         source.setEventHandler { [weak self] in
             self?.loaded = nil
+            // Keep the public flag honest: without this, isLoaded stays true
+            // after pressure dropped the model (unload() clears it).
+            self?.loadedFlag.withLock { $0 = false }
             self?.idleUnloadTask?.cancel()
             self?.idleUnloadTask = nil
         }
@@ -413,8 +422,8 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         }
         guard hasWords else { return text }
 
-        let protected = CleanupV3ProtectedTerms(protectedTerms)
-        let compounds = CleanupV3Post.CompoundVocabulary(terms: protectedTerms)
+        let protected = CleanupV3ProtectedTerms.cached(protectedTerms)
+        let compounds = CleanupV3Post.CompoundVocabulary.cached(terms: protectedTerms)
 
         var cleanedLines: [String] = []
         cleanedLines.reserveCapacity(lines.count)
@@ -457,7 +466,10 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
             return try injectedScorer(words, asr, casual)
         }
         guard let directory else { throw EngineError.notInstalled }
-        let state = try loadedOnQueue(from: directory)
+        // Live path: no warmup sentence — the real scoreWords run below is
+        // itself the warm run; a synthetic one would double the first
+        // dictation's CoreML cost for zero benefit.
+        let state = try loadedOnQueue(from: directory, warmUp: false)
         let logits = try Self.scoreWords(
             words,
             tokenizer: state.tokenizer,
@@ -471,7 +483,7 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         return (logits, state.config)
     }
 
-    private func loadedOnQueue(from directory: URL) throws -> Loaded {
+    private func loadedOnQueue(from directory: URL, warmUp: Bool) throws -> Loaded {
         if let loaded { return loaded }
 
         let runtimeData = try Data(contentsOf: directory.appendingPathComponent(CleanupV3ModelArtifact.runtimeName))
@@ -493,16 +505,20 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
 
         let model = try MLModel(contentsOf: compiledURL, configuration: configuration)
 
-        // Warm one short sentence so the first real dictation pays zero cold start.
-        let warmWords = CleanupV3Atoms(Self.warmUpLine).modelWords()
-        _ = try Self.scoreWords(
-            warmWords,
-            tokenizer: tokenizer,
-            config: config,
-            asr: .qwen3,
-            casual: false
-        ) { ids in
-            try Self.runCoreML(model: model, inputIDs: ids)
+        // Warm one short sentence so the first real dictation pays zero cold
+        // start — only when the load happens off the live path (prewarm).
+        // A live-load's first real run warms the same caches for free.
+        if warmUp {
+            let warmWords = CleanupV3Atoms(Self.warmUpLine).modelWords()
+            _ = try Self.scoreWords(
+                warmWords,
+                tokenizer: tokenizer,
+                config: config,
+                asr: .qwen3,
+                casual: false
+            ) { ids in
+                try Self.runCoreML(model: model, inputIDs: ids)
+            }
         }
 
         let state = Loaded(model: model, tokenizer: tokenizer, config: config)

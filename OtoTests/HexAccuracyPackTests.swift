@@ -240,6 +240,34 @@ struct HexAccuracyPackTests {
         #expect(deduped == [LearnedCorrection(spoken: "super base", replacement: "Supabase")])
     }
 
+    @Test("CorrectionLearner locates inserted text after SmartSpacing adaptation")
+    func correctionLearnerSpacingVariants() {
+        // Field holds the adapted text: first letter lowercased mid-sentence
+        // AND trailing period stripped. `inserted` is the pre-adaptation
+        // text the coordinator passes to the watcher.
+        let baseline = "Notes: we deployed to Versal using super base"
+        let inserted = "We deployed to Versal using super base."
+        let edited = "Notes: we deployed to Vercel using Supabase"
+        let learned = CorrectionLearner.extractCorrections(
+            baseline: baseline,
+            inserted: inserted,
+            edited: edited
+        )
+        #expect(learned == [
+            LearnedCorrection(spoken: "Versal", replacement: "Vercel"),
+            LearnedCorrection(spoken: "super base", replacement: "Supabase"),
+        ])
+
+        // Needle set: verbatim first, case flips, period-stripped combos,
+        // deduped; empty/whitespace-only inserts yield nothing.
+        #expect(CorrectionLearner.insertNeedles("Hello world.") == [
+            "Hello world.", "Hello world", "hello world.", "hello world",
+        ])
+        #expect(CorrectionLearner.insertNeedles("hello").contains("Hello"))
+        #expect(CorrectionLearner.insertNeedles("   ").isEmpty)
+        #expect(CorrectionLearner.insertNeedles("Wait..").allSatisfy { $0.hasSuffix("..") })
+    }
+
     // MARK: - 6. AirPods Stereo HFP
 
     private final class FakeBluetoothStereoHAL: BluetoothStereoHAL, @unchecked Sendable {

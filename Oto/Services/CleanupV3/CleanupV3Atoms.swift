@@ -35,20 +35,40 @@ nonisolated struct CleanupV3Atoms: Equatable, Sendable {
         var built: [CleanupV3Atom] = []
         var pos = first
         while pos < count {
-            let start = pos
-            var end = pos
-            while end < count && !scalars[end].properties.isWhitespace {
-                end += 1
+            // Find the enclosing whitespace-delimited run ONCE so a CJK run of
+            // length N is scanned in O(N) instead of O(N^2) with per-char String allocs.
+            var runEnd = pos
+            while runEnd < count && !scalars[runEnd].properties.isWhitespace {
+                runEnd += 1
             }
-            let token = Self.string(scalars[pos..<end])
-            let opaque = token.contains("://") || token.contains("@") || token.hasPrefix("--")
+            let opaque = Self.isOpaqueRun(scalars, start: pos, end: runEnd)
             if opaque {
-                pos = end
-            } else {
+                let coreEnd = runEnd
+                var sepEnd = coreEnd
+                while sepEnd < count {
+                    let ch = scalars[sepEnd]
+                    if ch.properties.isWhitespace || ch == "\u{2014}" || ch == "\u{2013}" {
+                        sepEnd += 1
+                    } else if sepEnd == coreEnd && Self.startsWithDoubleHyphen(scalars, at: sepEnd) {
+                        sepEnd += 2
+                    } else {
+                        break
+                    }
+                }
+                built.append(CleanupV3Atom(
+                    core: Self.string(scalars[pos..<coreEnd]),
+                    trailingSep: Self.string(scalars[coreEnd..<sepEnd])
+                ))
+                pos = sepEnd
+                continue
+            }
+
+            while pos < runEnd {
+                let start = pos
                 let firstScalar = scalars[pos]
                 pos += 1
                 if !Self.cjk(firstScalar) {
-                    while pos < end {
+                    while pos < runEnd {
                         let ch = scalars[pos]
                         if Self.cjk(ch)
                             || ch == "\u{2014}"
@@ -59,24 +79,44 @@ nonisolated struct CleanupV3Atoms: Equatable, Sendable {
                         pos += 1
                     }
                 }
-            }
-            let coreEnd = pos
-            while pos < count {
-                let ch = scalars[pos]
-                if ch.properties.isWhitespace || ch == "\u{2014}" || ch == "\u{2013}" {
-                    pos += 1
-                } else if pos == coreEnd && Self.startsWithDoubleHyphen(scalars, at: pos) {
-                    pos += 2
-                } else {
+                let coreEnd = pos
+                while pos < count {
+                    let ch = scalars[pos]
+                    if ch.properties.isWhitespace || ch == "\u{2014}" || ch == "\u{2013}" {
+                        pos += 1
+                    } else if pos == coreEnd && Self.startsWithDoubleHyphen(scalars, at: pos) {
+                        pos += 2
+                    } else {
+                        break
+                    }
+                }
+                built.append(CleanupV3Atom(
+                    core: Self.string(scalars[start..<coreEnd]),
+                    trailingSep: Self.string(scalars[coreEnd..<pos])
+                ))
+                // If separator consumed past `runEnd` (whitespace), outer loop starts next run.
+                if pos > runEnd {
                     break
                 }
             }
-            built.append(CleanupV3Atom(
-                core: Self.string(scalars[start..<coreEnd]),
-                trailingSep: Self.string(scalars[coreEnd..<pos])
-            ))
         }
         self.items = built
+    }
+
+    private static func isOpaqueRun(_ scalars: [Unicode.Scalar], start: Int, end: Int) -> Bool {
+        if start + 1 < end, scalars[start] == "-", scalars[start + 1] == "-" {
+            return true
+        }
+        var i = start
+        while i < end {
+            let s = scalars[i]
+            if s == "@" { return true }
+            if s == ":", i + 2 < end, scalars[i + 1] == "/", scalars[i + 2] == "/" {
+                return true
+            }
+            i += 1
+        }
+        return false
     }
 
     /// Words passed to BPE (`core + trailing_sep.trim_end()`).

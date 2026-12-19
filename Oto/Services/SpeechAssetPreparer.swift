@@ -105,8 +105,9 @@ nonisolated struct SpeechAssetPreparer: Sendable {
             reportingOptions: [],
             attributeOptions: []
         )
-        let installed = await SpeechTranscriber.installedLocales
-        let assetStatus = await AssetInventory.status(forModules: [probe])
+        async let installedProbe = SpeechTranscriber.installedLocales
+        async let statusProbe = AssetInventory.status(forModules: [probe])
+        let (installed, assetStatus) = await (installedProbe, statusProbe)
         let readiness = SpeechReadinessMapper.map(
             microphoneGranted: micGranted,
             resolvedLocale: resolved,
@@ -138,8 +139,10 @@ nonisolated struct SpeechAssetPreparer: Sendable {
         guard SpeechTranscriber.isAvailable else {
             return ([], [])
         }
-        let supported = await SpeechTranscriber.supportedLocales
-        let installed = await SpeechTranscriber.installedLocales
+        async let supportedProbe = SpeechTranscriber.supportedLocales
+        async let installedProbe = SpeechTranscriber.installedLocales
+        let supported = await supportedProbe
+        let installed = await installedProbe
         return (supported: supported, installed: installed)
     }
 
@@ -169,8 +172,11 @@ nonisolated struct SpeechAssetPreparer: Sendable {
             reportingOptions: [],
             attributeOptions: []
         )
-        let installed = Set((await SpeechTranscriber.installedLocales).map { $0.identifier(.bcp47) })
-        if installed.contains(tag) {
+        async let installedProbe = SpeechTranscriber.installedLocales
+        async let statusProbe = AssetInventory.status(forModules: [probe])
+        let (installedLocales, assetStatus) = await (installedProbe, statusProbe)
+        let installed = Set(installedLocales.map { $0.identifier(.bcp47) })
+        if installed.contains(tag) && assetStatus == .installed {
             do {
                 try await reserveLocale(resolved)
             } catch {

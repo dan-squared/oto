@@ -26,10 +26,12 @@ struct OnboardingChapterVisual: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var startDate = Date()
     @State private var isMiniaturized = false
+    @State private var isOccluded = false
 
     private var isPaused: Bool {
         self.reduceMotion
             || self.isMiniaturized
+            || self.isOccluded
             || self.step == .welcome
             || self.step == .handoff
     }
@@ -42,6 +44,12 @@ struct OnboardingChapterVisual: View {
             self.scene(elapsed: elapsed)
                 .id(self.step)
         }
+        .onAppear {
+            if let window = NSApp.windows.first(where: { $0.title == "Welcome to Oto" }) {
+                self.isMiniaturized = window.isMiniaturized
+                self.isOccluded = !window.occlusionState.contains(.visible)
+            }
+        }
         .onChange(of: self.step) { _, _ in
             self.startDate = Date()
         }
@@ -53,6 +61,11 @@ struct OnboardingChapterVisual: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { note in
             if (note.object as? NSWindow)?.title == "Welcome to Oto" {
                 self.isMiniaturized = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+            if let window = note.object as? NSWindow, window.title == "Welcome to Oto" {
+                self.isOccluded = !window.occlusionState.contains(.visible)
             }
         }
         .accessibilityHidden(true)
@@ -91,7 +104,7 @@ struct OnboardingChapterVisual: View {
         switch kind {
         case .modifierHold(let code):
             switch Int(code) {
-            case kVK_Function: return "fn"
+            case kVK_Function, 179: return "fn"
             case kVK_RightOption: return "option-right"
             case kVK_Option: return "option"
             case kVK_RightCommand: return "command-right"
@@ -522,71 +535,120 @@ private struct AppleMagicKeyboardView: View {
         return out
     }()
 
+    private static let slotsByID: [String: Slot] = {
+        var map: [String: Slot] = [:]
+        map.reserveCapacity(slots.count)
+        for slot in slots {
+            map[slot.id] = slot
+        }
+        return map
+    }()
+
+    /// Cached static deck, well, and all inactive keycaps rendered once per
+    /// `(colorScheme, activeKeyID, size)` via `.drawingGroup()` so 60 fps
+    /// animation frames only redraw the single moving keycap and ripples.
+    private struct StaticKeyboardLayer: View {
+        let isDark: Bool
+        let activeKeyID: String
+
+        var body: some View {
+            let deckFill = self.isDark ? Color(white: 0.155) : Color(white: 0.905)
+            let wellFill = self.isDark ? Color(white: 0.105) : Color(white: 0.86)
+            let capFill = self.isDark ? Color(white: 0.215) : Color.white
+            let capEdge = self.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
+            let legendColor = self.isDark ? Color.white.opacity(0.42) : Color.black.opacity(0.38)
+            let shadowColor = Color.black.opacity(self.isDark ? 0.38 : 0.07)
+
+            Canvas { ctx, size in
+                let scale = min(size.width / AppleMagicKeyboardView.deckW, size.height / AppleMagicKeyboardView.deckH)
+                let ox = (size.width - AppleMagicKeyboardView.deckW * scale) * 0.5
+                let oy = (size.height - AppleMagicKeyboardView.deckH * scale) * 0.5
+                ctx.translateBy(x: ox, y: oy)
+                ctx.scaleBy(x: scale, y: scale)
+
+                let deckRect = CGRect(x: 0, y: 0, width: AppleMagicKeyboardView.deckW, height: AppleMagicKeyboardView.deckH)
+                let deckPath = Path(roundedRect: deckRect, cornerRadius: 11, style: .continuous)
+                ctx.fill(deckPath, with: .color(deckFill))
+                ctx.stroke(deckPath, with: .color(capEdge), lineWidth: 0.75)
+
+                let wellRect = deckRect.insetBy(dx: AppleMagicKeyboardView.wellInset, dy: AppleMagicKeyboardView.wellInset)
+                let wellPath = Path(roundedRect: wellRect, cornerRadius: 7.5, style: .continuous)
+                ctx.fill(wellPath, with: .color(wellFill))
+
+                for slot in AppleMagicKeyboardView.slots where slot.id != self.activeKeyID {
+                    let r = slot.rect
+                    let radius: CGFloat = r.height < 14 ? 2.2 : 4.2
+                    let shadowPath = Path(roundedRect: r.offsetBy(dx: 0, dy: 0.9), cornerRadius: radius, style: .continuous)
+                    ctx.fill(shadowPath, with: .color(shadowColor))
+
+                    let capPath = Path(roundedRect: r, cornerRadius: radius, style: .continuous)
+                    ctx.fill(capPath, with: .color(capFill))
+                    ctx.stroke(capPath, with: .color(capEdge), lineWidth: 0.55)
+
+                    if !slot.legend.isEmpty {
+                        let fontSize: CGFloat = slot.cornerAlign ? 5.5 : (r.height < 14 ? 4.8 : 7.4)
+                        let resolved = ctx.resolve(
+                            Text(slot.legend)
+                                .font(.system(size: fontSize, weight: .medium, design: .rounded))
+                                .foregroundStyle(legendColor)
+                        )
+                        ctx.draw(resolved, at: CGPoint(x: r.midX, y: r.midY), anchor: .center)
+                    }
+                }
+            }
+            .drawingGroup()
+        }
+    }
+
     var body: some View {
         let isDark = self.colorScheme == .dark
-        let deckFill = isDark ? Color(white: 0.155) : Color(white: 0.905)
-        let wellFill = isDark ? Color(white: 0.105) : Color(white: 0.86)
         let capFill = isDark ? Color(white: 0.215) : Color.white
-        let capEdge = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
-        let legendColor = isDark ? Color.white.opacity(0.42) : Color.black.opacity(0.38)
         let activeFill = isDark ? Color.white : Color(white: 0.10)
         let activeLegend = isDark ? Color.black : Color.white
+        let activeSlot = Self.slotsByID[self.activeKeyID]
 
-        Canvas { ctx, size in
-            let scale = min(size.width / Self.deckW, size.height / Self.deckH)
-            let ox = (size.width - Self.deckW * scale) * 0.5
-            let oy = (size.height - Self.deckH * scale) * 0.5
-            ctx.translateBy(x: ox, y: oy)
-            ctx.scaleBy(x: scale, y: scale)
+        ZStack {
+            StaticKeyboardLayer(isDark: isDark, activeKeyID: self.activeKeyID)
 
-            let deckRect = CGRect(x: 0, y: 0, width: Self.deckW, height: Self.deckH)
-            let deckPath = Path(roundedRect: deckRect, cornerRadius: 11, style: .continuous)
-            ctx.fill(deckPath, with: .color(deckFill))
-            ctx.stroke(deckPath, with: .color(capEdge), lineWidth: 0.75)
+            Canvas { ctx, size in
+                guard let activeSlot else { return }
+                let scale = min(size.width / Self.deckW, size.height / Self.deckH)
+                let ox = (size.width - Self.deckW * scale) * 0.5
+                let oy = (size.height - Self.deckH * scale) * 0.5
+                ctx.translateBy(x: ox, y: oy)
+                ctx.scaleBy(x: scale, y: scale)
 
-            let wellRect = deckRect.insetBy(dx: Self.wellInset, dy: Self.wellInset)
-            let wellPath = Path(roundedRect: wellRect, cornerRadius: 7.5, style: .continuous)
-            ctx.fill(wellPath, with: .color(wellFill))
-
-            var activeSlot: Slot?
-            for slot in Self.slots {
-                let isActive = slot.id == self.activeKeyID
-                if isActive { activeSlot = slot }
-
-                let depth = isActive ? CGFloat(self.pressDepth) : 0
+                let depth = CGFloat(self.pressDepth)
                 let travel = depth * 1.4
-                let r = slot.rect.offsetBy(dx: 0, dy: travel)
-                let radius: CGFloat = slot.rect.height < 14 ? 2.2 : 4.2
+                let r = activeSlot.rect.offsetBy(dx: 0, dy: travel)
+                let radius: CGFloat = activeSlot.rect.height < 14 ? 2.2 : 4.2
 
-                if !isActive || depth < 0.85 {
-                    let shadowRect = slot.rect.offsetBy(dx: 0, dy: 0.9)
+                if depth < 0.85 {
+                    let shadowRect = activeSlot.rect.offsetBy(dx: 0, dy: 0.9)
                     let shadowPath = Path(roundedRect: shadowRect, cornerRadius: radius, style: .continuous)
                     ctx.fill(shadowPath, with: .color(Color.black.opacity(isDark ? 0.38 : 0.07)))
                 }
 
                 let capPath = Path(roundedRect: r, cornerRadius: radius, style: .continuous)
-                let lit = isActive && self.glowAmount > 0.15
+                let lit = self.glowAmount > 0.15
                 ctx.fill(capPath, with: .color(lit ? activeFill : capFill))
                 ctx.stroke(
                     capPath,
-                    with: .color(isActive ? OnboardingTheme.ink.opacity(0.32) : capEdge),
-                    lineWidth: isActive ? 0.9 : 0.55
+                    with: .color(OnboardingTheme.ink.opacity(0.32)),
+                    lineWidth: 0.9
                 )
 
-                if !slot.legend.isEmpty {
-                    let fontSize: CGFloat = slot.cornerAlign ? 5.5 : (slot.rect.height < 14 ? 4.8 : 7.4)
-                    let weight: Font.Weight = isActive ? .semibold : .medium
-                    let color = lit ? activeLegend : (isActive ? OnboardingTheme.ink : legendColor)
+                if !activeSlot.legend.isEmpty {
+                    let fontSize: CGFloat = activeSlot.cornerAlign ? 5.5 : (activeSlot.rect.height < 14 ? 4.8 : 7.4)
+                    let color = lit ? activeLegend : OnboardingTheme.ink
                     let resolved = ctx.resolve(
-                        Text(slot.legend)
-                            .font(.system(size: fontSize, weight: weight, design: .rounded))
+                        Text(activeSlot.legend)
+                            .font(.system(size: fontSize, weight: .semibold, design: .rounded))
                             .foregroundStyle(color)
                     )
                     ctx.draw(resolved, at: CGPoint(x: r.midX, y: r.midY), anchor: .center)
                 }
-            }
 
-            if let activeSlot {
                 for p in self.ripples {
                     let easeOut = 1 - pow(1 - p, 3)
                     let expand = 14.0 * easeOut
@@ -601,6 +663,93 @@ private struct AppleMagicKeyboardView: View {
             }
         }
         .opacity(self.deckOpacity)
+    }
+}
+
+/// Memoizes word-slot measurement and Bézier flights per `(width, height)`
+/// so 60 fps `TimelineView` ticks never re-measure `NSString` widths or rebuild
+/// `WordFlight` arrays unless the window actually resizes.
+@MainActor
+private final class FlightSceneLayoutCache {
+    struct Layout {
+        let cardW: CGFloat
+        let cardH: CGFloat
+        let kbW: CGFloat
+        let kbH: CGFloat
+        let cardOrigin: CGPoint
+        let pillCenter: CGPoint
+        let kbCenter: CGPoint
+        let textOrigin: CGPoint
+        let slots: [MeasuredWord]
+        let flights: [WordFlight]
+    }
+
+    private var lastKey: (w: Int, h: Int)?
+    private var lastLayout: Layout?
+
+    func layout(
+        width w: CGFloat,
+        height h: CGFloat,
+        words: [String],
+        fontSize: CGFloat,
+        textTopOffset: CGFloat?,
+        launchTime: (Int) -> Double,
+        intensity: Double
+    ) -> Layout {
+        let key = (Int((w * 2).rounded()), Int((h * 2).rounded()))
+        if let lastKey, lastKey == key, let lastLayout {
+            return lastLayout
+        }
+
+        let cardW = min(312, max(160, w - 48))
+        let cardH: CGFloat = 88
+        let pillH: CGFloat = VisualizerMath.pillHeight * 1.08
+        let kbW = min(324, max(180, w - 40))
+        let kbH = kbW * (122.0 / 336.0)
+        let gap = min(24, max(10, (h - cardH - pillH - kbH) * 0.5))
+
+        let totalH = cardH + gap + pillH + gap + kbH
+        let topY = (h - totalH) * 0.5
+        let cardOrigin = CGPoint(x: (w - cardW) * 0.5, y: topY)
+        let pillCenter = CGPoint(x: w * 0.5, y: topY + cardH + gap + pillH * 0.5)
+        let kbCenter = CGPoint(x: w * 0.5, y: topY + cardH + gap + pillH + gap + kbH * 0.5)
+        let textOrigin = CGPoint(
+            x: cardOrigin.x + 20,
+            y: cardOrigin.y + (textTopOffset ?? (cardH - 22) * 0.5)
+        )
+        let slots = WordSlotLayout.measure(
+            words: words,
+            fontSize: fontSize,
+            weight: .regular,
+            origin: textOrigin,
+            maxWidth: max(80, cardW - 40),
+            lineHeight: 24
+        )
+        let flights = slots.enumerated().map { idx, slot in
+            WordFlight(
+                from: pillCenter,
+                to: CGPoint(x: slot.rect.midX, y: slot.rect.midY),
+                start: launchTime(idx),
+                intensity: intensity,
+                landSize: fontSize,
+                index: idx
+            )
+        }
+        let built = Layout(
+            cardW: cardW,
+            cardH: cardH,
+            kbW: kbW,
+            kbH: kbH,
+            cardOrigin: cardOrigin,
+            pillCenter: pillCenter,
+            kbCenter: kbCenter,
+            textOrigin: textOrigin,
+            slots: slots,
+            flights: flights
+        )
+        self.lastKey = key
+        self.lastLayout = built
+        return built
     }
 }
 
@@ -637,6 +786,7 @@ private struct SpeakAndLandScene: View {
     private static let holdDown: Double = 0.45
     private static let holdUp: Double = 3.15
     private static let launchTimes: [Double] = [0.92, 1.28, 1.62, 1.94, 2.34, 2.68]
+    @State private var layoutCache = FlightSceneLayoutCache()
 
     var body: some View {
         let t = self.elapsed.truncatingRemainder(dividingBy: Self.loopDuration)
@@ -648,41 +798,25 @@ private struct SpeakAndLandScene: View {
         GeometryReader { proxy in
             let w = proxy.size.width
             let h = proxy.size.height
-
-            let cardW = min(312, w - 48)
-            let cardH: CGFloat = 88
-            let pillH: CGFloat = VisualizerMath.pillHeight * 1.08
-            let kbW = min(324, w - 40)
-            let kbH = kbW * (122.0 / 336.0)
-            let gap1: CGFloat = 24
-            let gap2: CGFloat = 24
-
-            // Mathematically centered horizontally and vertically
-            let totalH = cardH + gap1 + pillH + gap2 + kbH
-            let topY = (h - totalH) * 0.5
-            let cardOrigin = CGPoint(x: (w - cardW) * 0.5, y: topY)
-            let pillCenter = CGPoint(x: w * 0.5, y: topY + cardH + gap1 + pillH * 0.5)
-            let kbCenter = CGPoint(x: w * 0.5, y: topY + cardH + gap1 + pillH + gap2 + kbH * 0.5)
-
-            let textOrigin = CGPoint(x: cardOrigin.x + 20, y: cardOrigin.y + (cardH - 22) * 0.5)
-            let slots = WordSlotLayout.measure(
+            let layout = self.layoutCache.layout(
+                width: w,
+                height: h,
                 words: Self.words,
                 fontSize: 16,
-                weight: .regular,
-                origin: textOrigin,
-                maxWidth: cardW - 40,
-                lineHeight: 24
+                textTopOffset: nil,
+                launchTime: { Self.launchTimes[$0] },
+                intensity: 0.25
             )
-            let flights: [WordFlight] = slots.enumerated().map { idx, slot in
-                WordFlight(
-                    from: pillCenter,
-                    to: CGPoint(x: slot.rect.midX, y: slot.rect.midY),
-                    start: Self.launchTimes[idx],
-                    intensity: 0.25,
-                    landSize: 16,
-                    index: idx
-                )
-            }
+            let cardW = layout.cardW
+            let cardH = layout.cardH
+            let kbW = layout.kbW
+            let kbH = layout.kbH
+            let cardOrigin = layout.cardOrigin
+            let pillCenter = layout.pillCenter
+            let kbCenter = layout.kbCenter
+            let textOrigin = layout.textOrigin
+            let slots = layout.slots
+            let flights = layout.flights
 
             ZStack(alignment: .topLeading) {
                 // Minimal flat document surface
@@ -906,6 +1040,29 @@ private struct CleanupScene: View {
         Token(raw: "Friday.", clean: "Friday.", isFiller: false),
     ]
 
+    private static let tokenOffsets: (offsets: [(rawX: CGFloat, cleanX: CGFloat)], totalRawWidth: CGFloat) = {
+        let font = NSFont.systemFont(ofSize: 16.5, weight: .regular)
+        let spaceW = (" " as NSString).size(withAttributes: [.font: font]).width
+        var rX: CGFloat = 0
+        var cX: CGFloat = 0
+        var out: [(CGFloat, CGFloat)] = []
+        out.reserveCapacity(tokens.count)
+        for tok in tokens {
+            let rw = (tok.raw as NSString).size(withAttributes: [.font: font]).width
+            let rawCenter = rX + rw * 0.5
+            rX += rw + spaceW
+            if tok.isFiller {
+                out.append((rawCenter, rawCenter))
+            } else {
+                let cw = ((tok.clean ?? tok.raw) as NSString).size(withAttributes: [.font: font]).width
+                let cleanCenter = cX + cw * 0.5
+                cX += cw + spaceW
+                out.append((rawCenter, cleanCenter))
+            }
+        }
+        return (out, max(1, rX - spaceW))
+    }()
+
     var body: some View {
         let t = self.elapsed.truncatingRemainder(dividingBy: Self.loopDuration)
         // 0.25–1.35: spoken words appear flush-left
@@ -919,37 +1076,12 @@ private struct CleanupScene: View {
         GeometryReader { proxy in
             let w = proxy.size.width
             let h = proxy.size.height
-            let cardW = min(332, w - 44)
+            let cardW = min(332, max(180, w - 36))
             let cardH: CGFloat = 104
             let cardCenter = CGPoint(x: w * 0.5, y: h * 0.5)
-            let leftEdge = cardCenter.x - cardW * 0.5 + 22
-
-            let font = NSFont.systemFont(ofSize: 16.5, weight: .regular)
-            let spaceW = (" " as NSString).size(withAttributes: [.font: font]).width
-            let rawWidths: [CGFloat] = Self.tokens.map {
-                ($0.raw as NSString).size(withAttributes: [.font: font]).width
-            }
-
-            // Both raw and cleaned lines are flush-left aligned at `leftEdge`
-            let positions: [(rawX: CGFloat, cleanX: CGFloat)] = {
-                var rX = leftEdge
-                var cX = leftEdge
-                var out: [(CGFloat, CGFloat)] = []
-                for (i, tok) in Self.tokens.enumerated() {
-                    let rw = rawWidths[i]
-                    let rawCenter = rX + rw * 0.5
-                    rX += rw + spaceW
-                    if tok.isFiller {
-                        out.append((rawCenter, rawCenter))
-                    } else {
-                        let cw = ((tok.clean ?? tok.raw) as NSString).size(withAttributes: [.font: font]).width
-                        let cleanCenter = cX + cw * 0.5
-                        cX += cw + spaceW
-                        out.append((rawCenter, cleanCenter))
-                    }
-                }
-                return out
-            }()
+            let fitScale = min(1.0, max(0.72, (cardW - 36) / Self.tokenOffsets.totalRawWidth))
+            let innerW = Self.tokenOffsets.totalRawWidth * fitScale
+            let leftEdge = cardCenter.x - innerW * 0.5
 
             ZStack {
                 FlatStageCard(cornerRadius: 16) {
@@ -963,13 +1095,15 @@ private struct CleanupScene: View {
                         0.50 + Double(idx) * 0.09,
                         t
                     )
-                    let pos = positions[idx]
+                    let pos = Self.tokenOffsets.offsets[idx]
                     let displayText = (collapse > 0.50 && tok.clean != nil) ? tok.clean! : tok.raw
+                    let rawX = leftEdge + pos.rawX * fitScale
+                    let cleanX = leftEdge + pos.cleanX * fitScale
                     let x = tok.isFiller
-                        ? pos.rawX
-                        : CGFloat(OnboardingPhysics.lerp(Double(pos.rawX), Double(pos.cleanX), collapse))
+                        ? rawX
+                        : CGFloat(OnboardingPhysics.lerp(Double(rawX), Double(cleanX), collapse))
                     let alpha = arrive * (tok.isFiller ? fillerFade : 1.0) * resetFade
-                    let scale = tok.isFiller ? (0.86 + 0.14 * fillerFade) : 1.0
+                    let scale = (tok.isFiller ? (0.86 + 0.14 * fillerFade) : 1.0) * fitScale
 
                     Text(displayText)
                         .font(.system(size: 16.5, weight: .regular))
@@ -991,6 +1125,12 @@ private struct DictionaryScene: View {
 
     private static let loopDuration: Double = 6.4
     private static let terms = ["PostgreSQL", "Kubernetes", "TypeScript", "SwiftUI"]
+    private static let rawTermW: CGFloat = ("cooper netties" as NSString)
+        .size(withAttributes: [.font: NSFont.systemFont(ofSize: 15.5, weight: .regular)]).width
+    private static let cleanTermW: CGFloat = ("Kubernetes" as NSString)
+        .size(withAttributes: [.font: NSFont.systemFont(ofSize: 15.5, weight: .medium)]).width
+    private static let maxSentenceW: CGFloat = ("Deploy to cooper netties tonight." as NSString)
+        .size(withAttributes: [.font: NSFont.systemFont(ofSize: 15.5, weight: .regular)]).width
 
     var body: some View {
         let t = self.elapsed.truncatingRemainder(dividingBy: Self.loopDuration)
@@ -1045,11 +1185,8 @@ private struct DictionaryScene: View {
                 }
 
                 // Flush-left live transcription line snapping to exact spelling
-                let rawTermW = ("cooper netties" as NSString)
-                    .size(withAttributes: [.font: NSFont.systemFont(ofSize: 15.5, weight: .regular)]).width
-                let cleanTermW = ("Kubernetes" as NSString)
-                    .size(withAttributes: [.font: NSFont.systemFont(ofSize: 15.5, weight: .medium)]).width
-                let animatedTermW = CGFloat(OnboardingPhysics.lerp(Double(rawTermW), Double(cleanTermW), snap))
+                let animatedTermW = CGFloat(OnboardingPhysics.lerp(Double(Self.rawTermW), Double(Self.cleanTermW), snap))
+                let lineFitScale = min(1.0, max(0.76, (cardW - 36) / Self.maxSentenceW))
 
                 FlatStageCard(cornerRadius: 16) {
                     HStack(spacing: 5) {
@@ -1081,6 +1218,7 @@ private struct DictionaryScene: View {
                             .fixedSize()
                         Spacer(minLength: 0)
                     }
+                    .scaleEffect(lineFitScale, anchor: .leading)
                     .padding(.horizontal, 18)
                     .frame(width: cardW, height: 54)
                     .opacity(appear * resetFade)
@@ -1105,6 +1243,7 @@ private struct HandsFreeScene: View {
     private static let tap2Up: Double = 0.83
     private static let stopDown: Double = 5.75
     private static let stopUp: Double = 5.87
+    @State private var layoutCache = FlightSceneLayoutCache()
 
     var body: some View {
         let t = self.elapsed.truncatingRemainder(dividingBy: Self.loopDuration)
@@ -1127,41 +1266,24 @@ private struct HandsFreeScene: View {
         GeometryReader { proxy in
             let w = proxy.size.width
             let h = proxy.size.height
-
-            let cardW = min(312, w - 48)
-            let cardH: CGFloat = 88
-            let pillH: CGFloat = VisualizerMath.pillHeight * 1.08
-            let kbW = min(324, w - 40)
-            let kbH = kbW * (122.0 / 336.0)
-            let gap1: CGFloat = 24
-            let gap2: CGFloat = 24
-
-            // Centered horizontally & vertically
-            let totalH = cardH + gap1 + pillH + gap2 + kbH
-            let topY = (h - totalH) * 0.5
-            let cardOrigin = CGPoint(x: (w - cardW) * 0.5, y: topY)
-            let pillCenter = CGPoint(x: w * 0.5, y: topY + cardH + gap1 + pillH * 0.5)
-            let kbCenter = CGPoint(x: w * 0.5, y: topY + cardH + gap1 + pillH + gap2 + kbH * 0.5)
-
-            let textOrigin = CGPoint(x: cardOrigin.x + 20, y: cardOrigin.y + 20)
-            let slots = WordSlotLayout.measure(
+            let layout = self.layoutCache.layout(
+                width: w,
+                height: h,
                 words: Self.words,
                 fontSize: 15.5,
-                weight: .regular,
-                origin: textOrigin,
-                maxWidth: cardW - 40,
-                lineHeight: 24
+                textTopOffset: 20,
+                launchTime: { 1.12 + Double($0) * 0.44 },
+                intensity: 0.22
             )
-            let flights: [WordFlight] = slots.enumerated().map { idx, slot in
-                WordFlight(
-                    from: pillCenter,
-                    to: CGPoint(x: slot.rect.midX, y: slot.rect.midY),
-                    start: 1.12 + Double(idx) * 0.44,
-                    intensity: 0.22,
-                    landSize: 15.5,
-                    index: idx
-                )
-            }
+            let cardW = layout.cardW
+            let cardH = layout.cardH
+            let kbW = layout.kbW
+            let kbH = layout.kbH
+            let cardOrigin = layout.cardOrigin
+            let pillCenter = layout.pillCenter
+            let kbCenter = layout.kbCenter
+            let slots = layout.slots
+            let flights = layout.flights
 
             ZStack(alignment: .topLeading) {
                 FlatStageCard(cornerRadius: 16) {

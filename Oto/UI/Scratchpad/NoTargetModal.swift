@@ -27,28 +27,45 @@ enum NoTargetModalSettings {
     }
 }
 
-/// Display clamp: at most 50 words, suffixed when cut. Data never
-/// truncates — recovery, clipboard, and history always keep the full
-/// transcript; this shapes pixels only.
+/// Display clamp: at most 50 words (or 280 characters for spaceless scripts
+/// like CJK/Thai), suffixed when cut. Data never truncates — recovery,
+/// clipboard, and history always keep the full transcript; this shapes pixels
+/// only.
 enum CatcherText: Sendable {
     nonisolated static let wordLimit = 50
+    nonisolated static let charLimit = 280
 
     nonisolated static func wordCount(_ text: String) -> Int {
         text.split(whereSeparator: \.isWhitespace).count
     }
 
     nonisolated static func isOverLimit(_ text: String) -> Bool {
-        wordCount(text) > wordLimit
+        wordCount(text) > wordLimit || text.count > charLimit
     }
 
     /// The over-limit pill latch: exactly this word, centered, padded.
     /// Long transcripts never reach pill pixels — recovery owns them.
     nonisolated static let overLimitMessage = "Copied"
 
-    nonisolated static func displayWords(_ text: String, limit: Int = wordLimit) -> String {
+    nonisolated static func displayWords(
+        _ text: String,
+        limit: Int = wordLimit,
+        charLimit: Int = charLimit
+    ) -> String {
         let words = text.split(whereSeparator: \.isWhitespace)
-        guard words.count > limit else { return text }
-        return words.prefix(limit).joined(separator: " ") + "…"
+        var result: String
+        var truncated = false
+        if words.count > limit {
+            result = words.prefix(limit).joined(separator: " ")
+            truncated = true
+        } else {
+            result = text
+        }
+        if result.count > charLimit {
+            result = String(result.prefix(charLimit))
+            truncated = true
+        }
+        return truncated ? result + "…" : result
     }
 }
 
@@ -101,6 +118,25 @@ enum CatcherLayout: Sendable {
     }
 }
 
+/// View-facing catcher state, split from the controller so the hosted
+/// SwiftUI view never retains the controller (controller → hosting →
+/// rootView → controller was a permanent cycle: `isolated deinit` could
+/// never run). The view observes this object; actions arrive as closures
+/// capturing the controller weakly.
+@Observable @MainActor
+final class CatcherCardState {
+    var text = ""
+    var copied = false
+    /// Live card height for the SwiftUI view frame. Set on every show
+    /// BEFORE refreshContent, so content and panel never disagree (a stale
+    /// fixed frame compresses text into default truncation — the dots bug
+    /// class). Starts at the minimum.
+    var cardHeight: CGFloat = NoTargetModalController.height
+    /// True when the catcher appeared because macOS Accessibility/Input
+    /// Monitoring trust was missing or reset (e.g. after an ad-hoc update).
+    var needsAccessibility = false
+}
+
 @Observable @MainActor
 final class NoTargetModalController {
     nonisolated static let width: CGFloat = 464
@@ -117,20 +153,29 @@ final class NoTargetModalController {
     nonisolated static let contentFadeDelay = 0.10
     nonisolated static let contentFadeDuration = 0.18
 
-    private(set) var text = ""
+    /// View-facing state (see CatcherCardState). Private to preserve
+    /// controller-owned mutation boundaries.
+    private let cardState = CatcherCardState()
+    private(set) var text: String {
+        get { cardState.text }
+        set { cardState.text = newValue }
+    }
     /// Full transcript behind the display-capped `text` above. Copy
     /// pastes this (never the capped string) — the card pixels stay
     /// capped, recovery never truncates.
     private(set) var fullText = ""
-    private(set) var copied = false
-    /// Live card height for the SwiftUI view frame. Set on every show
-    /// BEFORE refreshContent, so content and panel never disagree (a stale
-    /// fixed frame compresses text into default truncation — the dots bug
-    /// class). Starts at the minimum.
-    private(set) var cardHeight: CGFloat = height
-    /// True when the catcher appeared because macOS Accessibility/Input
-    /// Monitoring trust was missing or reset (e.g. after an ad-hoc update).
-    private(set) var needsAccessibility = false
+    private(set) var copied: Bool {
+        get { cardState.copied }
+        set { cardState.copied = newValue }
+    }
+    private(set) var cardHeight: CGFloat {
+        get { cardState.cardHeight }
+        set { cardState.cardHeight = newValue }
+    }
+    private(set) var needsAccessibility: Bool {
+        get { cardState.needsAccessibility }
+        set { cardState.needsAccessibility = newValue }
+    }
     /// Build-identity + geometry trail: every catcher appearance logs
     /// words, size, and mode, so a screenshot without a matching line is
     /// stale by construction (never chase ghosts again).
@@ -167,7 +212,11 @@ final class NoTargetModalController {
                 frame: NSRect(x: 0, y: 0, width: Self.width, height: Self.height)
             )
             surface.setCardColor(currentPalette.cardColor)
-            let hosting = NSHostingView(rootView: NoTargetModalView(controller: self))
+            let hosting = NSHostingView(rootView: NoTargetModalView(
+                state: cardState,
+                onCancel: { [weak self] in self?.hide() },
+                onCopy: { [weak self] in self?.copy() }
+            ))
             surface.setContent(hosting)
             self.surface = surface
             self.hosting = hosting
@@ -181,7 +230,7 @@ final class NoTargetModalController {
     /// Card palette for the surface's fill: follows the *effective*
     /// appearance (the surface has no SwiftUI environment to read).
     private var currentPalette: CatcherPalette {
-        CatcherPalette.current(NSApp.effectiveAppearance)
+        CatcherPalette.current(NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing())
     }
 
     /// Clear any layer background SwiftUI resolved on its own (v6 variant A —
@@ -245,6 +294,7 @@ final class NoTargetModalController {
             width: endFrame.width * 0.97, height: endFrame.height * 0.97
         )
         surface?.setCardColor(currentPalette.cardColor)
+        panel?.hasShadow = true
         panel?.ignoresMouseEvents = false
         panel?.setFrame(startFrame, display: false)
         // Settled mask for the frame we are about to show: full card (it
@@ -273,6 +323,7 @@ final class NoTargetModalController {
         cancelPendingTasks()
         copied = false
         panel?.ignoresMouseEvents = false
+        panel?.hasShadow = true
         panel?.orderOut(nil)
     }
 
@@ -346,8 +397,11 @@ final class NoTargetModalController {
         surface.setContentAlpha(reduceMotion ? 1 : 0)
         // Card-sized window, capsule-sized surface: without this the first
         // ~300 ms of the morph would swallow clicks in dead corners the
-        // user cannot see yet.
+        // user cannot see yet. Disable window shadow during the path morph
+        // so WindowServer never flashes a rectangular shadow before the mask
+        // settles.
         panel.ignoresMouseEvents = true
+        panel.hasShadow = false
         // orderFront, never key: the catcher never steals focus (v4 keeps
         // the 6C1 load-bearing call — editing lives in the optional
         // scratchpad, never here).
@@ -356,6 +410,8 @@ final class NoTargetModalController {
         guard !reduceMotion else {
             surface.finishMorph()
             surface.setContentAlpha(1)
+            panel.hasShadow = true
+            panel.invalidateShadow()
             panel.ignoresMouseEvents = false
             return
         }
@@ -372,6 +428,8 @@ final class NoTargetModalController {
             try? await Task.sleep(for: .milliseconds(Int(Self.morphDuration * 1000)))
             guard let self, !Task.isCancelled, generation == self.morphGeneration else { return }
             surface?.finishMorph()
+            panel?.hasShadow = true
+            panel?.invalidateShadow()
             panel?.ignoresMouseEvents = false
         }
     }
@@ -484,7 +542,9 @@ final class NoTargetModalController {
 }
 
 struct NoTargetModalView: View {
-    let controller: NoTargetModalController
+    let state: CatcherCardState
+    var onCancel: () -> Void
+    var onCopy: () -> Void
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -506,12 +566,12 @@ struct NoTargetModalView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ScrollView(.vertical) {
                         VStack(alignment: .leading, spacing: 0) {
-                            if controller.text.isEmpty {
+                            if state.text.isEmpty {
                                 Text("Nothing to paste into.")
                                     .font(.title3)
                                     .foregroundStyle(palette.dim)
                             } else {
-                                Text(controller.text)
+                                Text(state.text)
                                     .font(.title3)
                                     .foregroundStyle(palette.transcript)
                                     .accessibilityHint("Recovery transcript. Copy pastes the full text.")
@@ -522,7 +582,7 @@ struct NoTargetModalView: View {
                     .scrollBounceBehavior(.basedOnSize)
                     Spacer(minLength: 0)
                     HStack(alignment: .center, spacing: 10) {
-                        if controller.needsAccessibility {
+                        if state.needsAccessibility {
                             Button {
                                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                                     NSWorkspace.shared.open(url)
@@ -537,12 +597,19 @@ struct NoTargetModalView: View {
                         }
                         Spacer()
                         OtoPill("Cancel", filled: false, large: true) {
-                            controller.hide()
+                            onCancel()
                         }
-                        OtoPill(controller.copied ? "Copied" : "Copy", filled: true, large: true) {
-                            controller.copy()
+                        OtoPill(
+                            state.copied ? "Copied" : "Copy",
+                            filled: true,
+                            tint: palette.copyBackground,
+                            foreground: palette.copyForeground,
+                            large: true
+                        ) {
+                            onCopy()
                         }
-                        .disabled(controller.copied)
+                        .accessibilityLabel(state.copied ? "Copied transcript" : "Copy transcript")
+                        .disabled(state.copied)
                     }
                     .frame(minHeight: CatcherLayout.actionRowHeight)
                     .padding(.top, CatcherLayout.textToActionsGap)
@@ -552,7 +619,7 @@ struct NoTargetModalView: View {
         }
         .frame(
             width: NoTargetModalController.width,
-            height: controller.cardHeight
+            height: state.cardHeight
         )
         // Belt-and-braces with the layer mask: content can never paint
         // outside the card even if a mask install ever lags a resize.

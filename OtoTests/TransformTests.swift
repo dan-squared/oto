@@ -604,8 +604,8 @@ struct TransformTests {
         // instead of hanging inside a structured task group.
         final class HungPolishService: PolishServing, Sendable {
             nonisolated func availability() -> PolishAvailability { .available }
-            nonisolated func streamCleanup(_ text: String, job: PolishJob) -> AsyncStream<String> {
-                AsyncStream { _ in /* intentionally never finishes */ }
+            nonisolated func streamCleanup(_ text: String, job: PolishJob) -> AsyncThrowingStream<String, Error> {
+                AsyncThrowingStream<String, Error> { _ in /* intentionally never finishes */ }
             }
             nonisolated func prewarm() {}
             nonisolated func lastRunStats() -> PolishRunStats? { nil }

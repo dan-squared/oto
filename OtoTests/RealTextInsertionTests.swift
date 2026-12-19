@@ -1058,6 +1058,32 @@ struct RealTextInsertionTests {
         #expect(hid.count == 0)
     }
 
+    @Test func retryFocusChangedWhenAppSwitchesMidProbe() async {
+        let board = scratchBoard()
+        board.clearContents()
+        board.setString("mine", forType: .string)
+        let hid = HookCount()
+        let pidReads = HookCount()
+        // Frontmost at retry start (99999), switched away by the re-verify
+        // after the clipboard/delivery probes (22222) — Oto never frontmost.
+        let service = RealTextInsertion(
+            events: scriptedEvents(
+                frontmostPID: {
+                    pidReads.bump()
+                    return pidReads.count == 1 ? 99999 : 22222
+                },
+                postedHID: { hid.bump() }
+            ),
+            timings: fastTimings(),
+            pasteboard: board,
+            deliveryCheck: StubDeliveryCheck(scripted: .unavailable)
+        )
+        #expect(await service.retryPostToFrontmost("kept words") == .focusChanged)
+        #expect(hid.count == 0)
+        // Fail-closed exit restores the user's clipboard while still owned.
+        #expect(board.string(forType: .string) == "mine")
+    }
+
     @Test func retryDrainsHeldModifiersBeforePosting() async {
         let board = scratchBoard()
         let checks = HookCount()

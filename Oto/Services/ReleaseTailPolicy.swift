@@ -52,7 +52,9 @@ nonisolated struct ReleaseTailPolicy: Sendable, Equatable {
         totalRecordedMs: Int,
         trailingQuietMs: Int,
         hadSpeechBeforeRelease: Bool,
-        speechAfterRelease: Bool
+        speechAfterRelease: Bool,
+        preReleaseQuietMs: Int? = nil,
+        preReleaseTotalMs: Int? = nil
     ) -> Decision {
         // Hard upper ceiling always terminates.
         if elapsedSinceReleaseMs >= maxTailMs {
@@ -61,10 +63,16 @@ nonisolated struct ReleaseTailPolicy: Sendable, Equatable {
 
         // Fast path: the user finished speaking and paused ≥60 ms BEFORE releasing
         // on a clip long enough to trust (≥250 ms). Still keep `minTailMs` (40 ms).
+        // The quiet credit is measured at RELEASE time (tracker snapshot):
+        // live trailingQuietMs keeps growing with post-release quiet, and
+        // buffer-duration sums can outrun wall-clock elapsed, either of
+        // which would manufacture credit the pre-release audio never had.
+        // Callers without a snapshot fall back to trailing − elapsed.
+        let quietAtRelease = preReleaseQuietMs ?? max(0, trailingQuietMs - elapsedSinceReleaseMs)
         if hadSpeechBeforeRelease,
            !speechAfterRelease,
-           totalRecordedMs >= minQuietCreditMs,
-           trailingQuietMs >= quietWindowMs + elapsedSinceReleaseMs,
+           (preReleaseTotalMs ?? totalRecordedMs) >= minQuietCreditMs,
+           quietAtRelease >= quietWindowMs,
            elapsedSinceReleaseMs >= minTailMs
         {
             return .stopNow
@@ -93,6 +101,10 @@ nonisolated struct ReleaseTailTracker: Sendable {
     private(set) var trailingQuietMs: Int = 0
     private(set) var hadSpeechBeforeRelease: Bool = false
     private(set) var speechAfterRelease: Bool = false
+    /// Quiet/total frozen at `markReleased()` (mirrors the live values
+    /// until then). The fast-path credit reads these, never live values.
+    private(set) var preReleaseQuietMs: Int = 0
+    private(set) var preReleaseTotalMs: Int = 0
     private var released = false
 
     mutating func reset() {
@@ -100,10 +112,14 @@ nonisolated struct ReleaseTailTracker: Sendable {
         trailingQuietMs = 0
         hadSpeechBeforeRelease = false
         speechAfterRelease = false
+        preReleaseQuietMs = 0
+        preReleaseTotalMs = 0
         released = false
     }
 
     mutating func markReleased() {
+        preReleaseQuietMs = trailingQuietMs
+        preReleaseTotalMs = totalRecordedMs
         released = true
     }
 
@@ -129,7 +145,9 @@ nonisolated struct ReleaseTailTracker: Sendable {
             totalRecordedMs: totalRecordedMs,
             trailingQuietMs: trailingQuietMs,
             hadSpeechBeforeRelease: hadSpeechBeforeRelease,
-            speechAfterRelease: speechAfterRelease
+            speechAfterRelease: speechAfterRelease,
+            preReleaseQuietMs: released ? preReleaseQuietMs : nil,
+            preReleaseTotalMs: released ? preReleaseTotalMs : nil
         )
     }
 }

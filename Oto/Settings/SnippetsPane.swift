@@ -140,6 +140,7 @@ private struct SnippetEditor: View {
     @State private var scopeGlobal = true
     @State private var bundleIDs: [String] = []
     @State private var voiceTriggerEnabled = false
+    @State private var isSaving = false
     @State private var error: String?
     @State private var copiedFeedback = false
 
@@ -166,10 +167,12 @@ private struct SnippetEditor: View {
             }
             HStack {
                 Button("Cancel", role: .cancel) { onDone(false) }
+                    .disabled(isSaving)
                 Spacer()
                 Button(copiedFeedback ? "Copied" : "Copy expansion") { copyDraft() }
-                Button("Save") { save() }
+                Button(isSaving ? "Saving…" : "Save") { save() }
                     .buttonStyle(.borderedProminent)
+                    .disabled(isSaving)
             }
         }
         .formStyle(.grouped)
@@ -205,8 +208,11 @@ private struct SnippetEditor: View {
     }
 
     private func save() {
+        guard !isSaving else { return }
         error = nil
+        isSaving = true
         Task {
+            defer { isSaving = false }
             let scope: AppScope = scopeGlobal ? .global : .apps(bundleIDs)
             let result: Result<Snippet, SnippetValidationError>
             if var snippet {

@@ -51,6 +51,13 @@ import Synchronization
 /// Positions that error or are unsupported come back as `NSNull`.
 nonisolated enum AXBatchRead {
     nonisolated static func values(_ element: AXUIElement, _ attributes: [String]) -> [Any] {
+        valuesWithErrors(element, attributes).values
+    }
+
+    nonisolated static func valuesWithErrors(
+        _ element: AXUIElement,
+        _ attributes: [String]
+    ) -> (values: [Any], errors: [AXError?]) {
         var raw: CFArray?
         let status = AXUIElementCopyMultipleAttributeValues(
             element, attributes as CFArray, [], &raw
@@ -59,46 +66,60 @@ nonisolated enum AXBatchRead {
             // Some third-party AX servers only implement single-attribute reads;
             // fall back cleanly so we never lose editable/smart-spacing detection.
             if status == .notImplemented || status == .attributeUnsupported {
-                var fallback: [Any] = []
-                fallback.reserveCapacity(attributes.count)
+                var fallbackValues: [Any] = []
+                var fallbackErrors: [AXError?] = []
+                fallbackValues.reserveCapacity(attributes.count)
+                fallbackErrors.reserveCapacity(attributes.count)
                 for attr in attributes {
                     var value: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(element, attr as CFString, &value) == .success,
-                       let value
-                    {
-                        fallback.append(value)
+                    let err = AXUIElementCopyAttributeValue(element, attr as CFString, &value)
+                    if err == .success, let value {
+                        fallbackValues.append(value)
+                        fallbackErrors.append(nil)
                     } else {
-                        fallback.append(NSNull())
+                        fallbackValues.append(NSNull())
+                        fallbackErrors.append(err)
                     }
                 }
-                return fallback
+                return (fallbackValues, fallbackErrors)
             }
-            return [Any](repeating: NSNull(), count: attributes.count)
+            return (
+                [Any](repeating: NSNull(), count: attributes.count),
+                [AXError?](repeating: status, count: attributes.count)
+            )
         }
         let array = raw as NSArray
-        var out: [Any] = []
-        out.reserveCapacity(attributes.count)
+        var outValues: [Any] = []
+        var outErrors: [AXError?] = []
+        outValues.reserveCapacity(attributes.count)
+        outErrors.reserveCapacity(attributes.count)
         for index in 0..<attributes.count {
             guard index < array.count else {
-                out.append(NSNull())
+                outValues.append(NSNull())
+                outErrors.append(.failure)
                 continue
             }
             let item = array[index]
             if item is NSNull {
-                out.append(NSNull())
+                outValues.append(NSNull())
+                outErrors.append(.noValue)
                 continue
             }
             let object = item as AnyObject
             if CFGetTypeID(object) == AXValueGetTypeID() {
                 let axValue = unsafeDowncast(object, to: AXValue.self)
                 if AXValueGetType(axValue) == .axError {
-                    out.append(NSNull())
+                    var code: AXError = .failure
+                    AXValueGetValue(axValue, .axError, &code)
+                    outValues.append(NSNull())
+                    outErrors.append(code)
                     continue
                 }
             }
-            out.append(item)
+            outValues.append(item)
+            outErrors.append(nil)
         }
-        return out
+        return (outValues, outErrors)
     }
 
     /// Extracts an `AXUIElement` from a batch result, checking the CF type ID.
@@ -610,7 +631,7 @@ struct LiveFocusCheck: FocusChecking {
                     continuation.resume(returning: .unknown)
                 }
             }
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 let read = reader(pid)
                 timeoutTask.cancel()
                 Self.logVerdict(pid: pid, read: read, timedOut: false, bundleID: bundleID)
@@ -757,26 +778,30 @@ struct LiveFocusCheck: FocusChecking {
             )
             return (read, element)
         }
-        var roleRaw: CFTypeRef?
-        let roleError = AXUIElementCopyAttributeValue(
-            element, kAXRoleAttribute as CFString, &roleRaw
-        )
-        guard roleError == .success else {
+        // One batched IPC for role + subrole + selection range (preserving
+        // per-attribute AXError so liveRead's system-wide fallback stays exact).
+        let (batch, errors) = AXBatchRead.valuesWithErrors(element, [
+            kAXRoleAttribute,
+            kAXSubroleAttribute,
+            kAXSelectedTextRangeAttribute,
+        ])
+        guard let role = batch[0] as? String else {
             return (
                 FocusRead(
                     verdict: .unknown,
-                    axError: roleError,
+                    axError: errors[0],
                     hasSelectedText: selectedTextPresent(element: element),
                     source: source
                 ),
                 element
             )
         }
-        let role = roleRaw as? String
-        if let role, EditableFocus.textCapableRoles.contains(role) {
+        let batchedSubrole = batch[1] as? String
+        let rangePresent = Self.liveRangePresent(batch[2])
+        if EditableFocus.textCapableRoles.contains(role) {
             let verdict = EditableFocus.classify(
                 role: role,
-                subrole: secureSubrole(role: role, element: element),
+                subrole: batchedSubrole,
                 pidMatches: true,
                 publishesCaret: true,
                 hasEditableSignal: true
@@ -784,7 +809,7 @@ struct LiveFocusCheck: FocusChecking {
             return (
                 FocusRead(
                     verdict: verdict,
-                    hasSelectedText: true,
+                    hasSelectedText: rangePresent,
                     role: role,
                     source: source
                 ),
@@ -815,6 +840,18 @@ struct LiveFocusCheck: FocusChecking {
             ),
             element
         )
+    }
+
+    /// Decodes a batched `kAXSelectedTextRangeAttribute` value: true when
+    /// it is a live AXValue CFRange (location >= 0, not kCFNotFound).
+    /// Presence only — settability stays `selectedTextPresent`'s call.
+    nonisolated static func liveRangePresent(_ value: Any) -> Bool {
+        let object = value as AnyObject
+        guard CFGetTypeID(object) == AXValueGetTypeID() else { return false }
+        var range = CFRange()
+        return AXValueGetValue(unsafeDowncast(object, to: AXValue.self), .cfRange, &range)
+            && range.location >= 0
+            && range.location != kCFNotFound
     }
 
     /// True ONLY when `element` publishes a live, editable `CFRange` via

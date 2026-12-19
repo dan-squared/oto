@@ -56,16 +56,19 @@ struct HIDDecideDualTests {
             type: .flagsChanged, keyCode: Int64(kVK_RightOption),
             isRepeat: false, flags: [.maskAlternate]
         )
+        // Real `.flagsChanged` flags are cumulative: Command-down while
+        // Option is held reports BOTH modifier bits.
         _ = monitor.decideRouted(
             type: .flagsChanged, keyCode: Int64(kVK_RightCommand),
-            isRepeat: false, flags: [.maskCommand]
+            isRepeat: false, flags: [.maskAlternate, .maskCommand]
         )
         let holdUp = monitor.decideRouted(
             type: .flagsChanged, keyCode: Int64(kVK_RightOption),
-            isRepeat: false, flags: []
+            isRepeat: false, flags: [.maskCommand]
         )
         #expect(holdUp.slot == .hold)
         #expect(holdUp.emit == .keyUp)
+        #expect(holdUp.additionalEmits.isEmpty)
         // The hands-free hold is still down: its release still emits.
         let freeUp = monitor.decideRouted(
             type: .flagsChanged, keyCode: Int64(kVK_RightCommand),
@@ -73,6 +76,28 @@ struct HIDDecideDualTests {
         )
         #expect(freeUp.slot == .handsFree)
         #expect(freeUp.emit == .keyUp)
+    }
+
+    @Test func simultaneousReleaseEmitsBothSlots() {
+        let monitor = dualMonitor()
+        _ = monitor.decideRouted(
+            type: .flagsChanged, keyCode: Int64(kVK_RightOption),
+            isRepeat: false, flags: [.maskAlternate]
+        )
+        _ = monitor.decideRouted(
+            type: .flagsChanged, keyCode: Int64(kVK_RightCommand),
+            isRepeat: false, flags: [.maskAlternate, .maskCommand]
+        )
+        // One `.flagsChanged` clearing BOTH modifiers releases both
+        // slots: the second keyUp rides along instead of stranding the
+        // other hold in `isDown`.
+        let both = monitor.decideRouted(
+            type: .flagsChanged, keyCode: Int64(kVK_RightOption),
+            isRepeat: false, flags: []
+        )
+        #expect(both.slot == .hold)
+        #expect(both.emit == .keyUp)
+        #expect(both.additionalEmits == [RoutedSlotEmit(slot: .handsFree, emit: .keyUp)])
     }
 
     // MARK: - Function code to slot map

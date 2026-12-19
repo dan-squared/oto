@@ -437,6 +437,25 @@ final class PermissionCardView: NSView {
         }
     }
 
+    func cancelMorph() {
+        morphGeneration += 1
+        morphFinishTask?.cancel()
+        morphFinishTask = nil
+        isMorphing = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        revealMask.removeAnimation(forKey: Self.morphAnimationKey)
+        layer?.removeAnimation(forKey: Self.morphAnimationKey)
+        layer?.transform = CATransform3DIdentity
+        layer?.mask = nil
+        revealMask.path = MorphGeometry.path(bounds, radius: Self.cardRadius)
+        title.layer?.removeAllAnimations()
+        button.layer?.removeAllAnimations()
+        title.alphaValue = 1
+        button.alphaValue = 1
+        CATransaction.commit()
+    }
+
     private func fadeContentIn() {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.18
@@ -612,8 +631,15 @@ final class PermissionModalController {
         showGeneration += 1
         hideTask?.cancel()
         hideTask = nil
-        panel?.orderOut(nil)
-        panel?.alphaValue = 1
+        card?.cancelMorph()
+        if let panel {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().alphaValue = 1
+            }
+            panel.orderOut(nil)
+            panel.alphaValue = 1
+        }
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }

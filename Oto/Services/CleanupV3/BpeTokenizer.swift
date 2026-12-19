@@ -61,6 +61,27 @@ nonisolated final class BpeTokenizer: Sendable {
         let type: String
         let vocab: [String: UInt32]
         let merges: [MergeEntry]
+
+        private enum CodingKeys: String, CodingKey { case type, vocab, merges }
+
+        // Array-level merge decoding: probing the element type per entry
+        // (try? decode [String], catch, try String) threw a DecodingError
+        // for every one of ~50k string-form merges. Decode the whole field
+        // as [String] first (joined form), else [[String]] (pair form) —
+        // at most ONE failed decode for the entire tokenizer file.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            type = try container.decode(String.self, forKey: .type)
+            vocab = try container.decode([String: UInt32].self, forKey: .vocab)
+            if let joined = try? container.decode([String].self, forKey: .merges) {
+                merges = joined.map(MergeEntry.joined)
+            } else {
+                let pairs = try container.decode([[String]].self, forKey: .merges)
+                merges = pairs.compactMap { pair in
+                    pair.count == 2 ? MergeEntry.pair(pair[0], pair[1]) : nil
+                }
+            }
+        }
     }
 
     private enum MergeEntry: Decodable {

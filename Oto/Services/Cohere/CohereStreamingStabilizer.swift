@@ -31,7 +31,7 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
             return SpeechPartialUpdate(committedText: lockedPrefix, volatileText: "")
         }
 
-        let words = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        let words = Self.tokenize(trimmed)
         guard !words.isEmpty else {
             return SpeechPartialUpdate(committedText: lockedPrefix, volatileText: "")
         }
@@ -54,8 +54,8 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
         previousWords = words
         latestWords = words
 
-        let windowCommitted = words.prefix(committedWordCount).joined(separator: " ")
-        let windowVolatile = words.dropFirst(committedWordCount).joined(separator: " ")
+        let windowCommitted = Self.joinTokens(words.prefix(committedWordCount))
+        let windowVolatile = Self.joinTokens(words.dropFirst(committedWordCount))
         let fullCommitted = Self.joinSegments(lockedPrefix, windowCommitted)
         return SpeechPartialUpdate(committedText: fullCommitted, volatileText: windowVolatile)
     }
@@ -104,8 +104,60 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
     }
 
     nonisolated static func normalizeWord(_ word: String) -> String {
-        word.lowercased()
-            .trimmingCharacters(in: .punctuationCharacters)
+        let lower = word.lowercased()
+        let trimmed = lower.trimmingCharacters(in: .punctuationCharacters)
+        return trimmed.isEmpty ? lower : trimmed
+    }
+
+    /// True for characters whose scripts write without spaces (Han,
+    /// Hiragana, Katakana, Thai, CJK symbols/punctuation, fullwidth forms).
+    /// Korean uses spaces and is excluded.
+    nonisolated static func isSpaceless(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first else { return false }
+        let v = scalar.value
+        return (0x3000...0x303F).contains(v)   // CJK Symbols & Punctuation (、。「」 etc.)
+            || (0x3040...0x30FF).contains(v)   // Hiragana + Katakana
+            || (0x3400...0x4DBF).contains(v)   // Han extension A
+            || (0x4E00...0x9FFF).contains(v)   // Han
+            || (0xF900...0xFAFF).contains(v)   // Han compatibility
+            || (0xFF01...0xFF60).contains(v)   // Fullwidth ASCII & punctuation (！？， etc.)
+            || (0x0E00...0x0E7F).contains(v)   // Thai
+    }
+
+    /// Whitespace-split for spaced scripts; each spaceless character is
+    /// its own token so LocalAgreement can advance per character instead
+    /// of treating a whole CJK utterance as one uncommittable "word".
+    nonisolated static func tokenize(_ text: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        for ch in text {
+            if ch.isWhitespace {
+                if !current.isEmpty { tokens.append(current); current = "" }
+            } else if isSpaceless(ch) {
+                if !current.isEmpty { tokens.append(current); current = "" }
+                tokens.append(String(ch))
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
+    }
+
+    /// Joins tokens, inserting a space only between two spaced tokens
+    /// (never around spaceless characters — that corrupts CJK text).
+    nonisolated static func joinTokens<S: Sequence>(_ tokens: S) -> String where S.Element == String {
+        var out = ""
+        var previousSpaceless = true
+        for token in tokens {
+            let spaceless = token.first.map(isSpaceless) ?? true
+            if !out.isEmpty, !previousSpaceless, !spaceless {
+                out += " "
+            }
+            out += token
+            previousSpaceless = spaceless
+        }
+        return out
     }
 
     nonisolated static func joinSegments(_ a: String, _ b: String) -> String {
@@ -113,7 +165,8 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
         let rhs = b.trimmingCharacters(in: .whitespacesAndNewlines)
         if lhs.isEmpty { return rhs }
         if rhs.isEmpty { return lhs }
-        return lhs + " " + rhs
+        let needsSpace = !(lhs.last.map(isSpaceless) ?? false || rhs.first.map(isSpaceless) ?? false)
+        return needsSpace ? lhs + " " + rhs : lhs + rhs
     }
 
     /// Joins a pause-committed prefix with a final tail, removing a 1–6 word
@@ -124,12 +177,22 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
         if lhs.isEmpty { return rhs }
         if rhs.isEmpty { return lhs }
 
-        let pWords = lhs.split(whereSeparator: \.isWhitespace).map(String.init)
-        let sWords = rhs.split(whereSeparator: \.isWhitespace).map(String.init)
+        let pWords = tokenize(lhs)
+        let sWords = tokenize(rhs)
         let maxOverlap = min(6, min(pWords.count, sWords.count))
         var overlap = 0
         if maxOverlap > 0 {
             for k in stride(from: maxOverlap, through: 1, by: -1) {
+                if k == 1,
+                   let token = sWords.first,
+                   token.count == 1,
+                   let ch = token.first,
+                   isSpaceless(ch)
+                {
+                    // Never strip a 1-character spaceless overlap across a pause
+                    // seam (e.g. "食べた" + "たのしかった"); require >=2 chars.
+                    continue
+                }
                 let pSlice = pWords.suffix(k).map(normalizeWord)
                 let sSlice = sWords.prefix(k).map(normalizeWord)
                 if pSlice == sSlice {
@@ -139,9 +202,9 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
             }
         }
         if overlap > 0 {
-            let tail = sWords.dropFirst(overlap).joined(separator: " ")
-            return tail.isEmpty ? lhs : lhs + " " + tail
+            let tail = joinTokens(sWords.dropFirst(overlap))
+            return tail.isEmpty ? lhs : joinSegments(lhs, tail)
         }
-        return lhs + " " + rhs
+        return joinSegments(lhs, rhs)
     }
 }

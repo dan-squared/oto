@@ -75,6 +75,9 @@ actor CohereModelManager {
     private var observers: [UUID: AsyncStream<CohereModelState>.Continuation] = [:]
     private var activeTask: Task<Void, Never>?
     private var cancelledByUser = false
+    /// Actor-isolated high-water mark so out-of-order async progress Tasks
+    /// or retries never move the progress bar backwards.
+    private var highWaterDownloadedBytes: Int64 = 0
     /// Optional callback invoked before deleting the installed model so an active
     /// `CohereSpeechService` releases its `MLModel` handles cleanly first.
     private var onWillDeleteModel: (@Sendable () async -> Void)?
@@ -170,6 +173,7 @@ actor CohereModelManager {
         cancelledByUser = false
         let total = manifest.reduce(Int64(0)) { $0 + $1.expectedBytes }
         let existing = Self.stagedBytes(in: stagingDirectory, manifest: manifest)
+        highWaterDownloadedBytes = existing
         state = .downloading(downloadedBytes: existing, totalBytes: total)
 
         activeTask = Task { [weak self] in
@@ -383,15 +387,20 @@ actor CohereModelManager {
         }
         try fm.moveItem(at: partURL, to: destURL)
 
+        let monotonic = min(max(highWaterDownloadedBytes, baseOtherBytes + writtenThisFile), totalBytes)
+        highWaterDownloadedBytes = monotonic
         state = .downloading(
-            downloadedBytes: min(baseOtherBytes + writtenThisFile, totalBytes),
+            downloadedBytes: monotonic,
             totalBytes: totalBytes
         )
     }
 
     private func emitDownloadProgress(downloadedBytes: Int64, totalBytes: Int64) {
         guard case .downloading = state else { return }
-        state = .downloading(downloadedBytes: downloadedBytes, totalBytes: totalBytes)
+        let monotonic = min(max(highWaterDownloadedBytes, downloadedBytes), totalBytes)
+        guard monotonic >= highWaterDownloadedBytes else { return }
+        highWaterDownloadedBytes = monotonic
+        state = .downloading(downloadedBytes: monotonic, totalBytes: totalBytes)
     }
 
     private func verifyAndPromoteStaging() throws {
@@ -539,7 +548,12 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
     private let queue = OperationQueue()
 
     private var fileHandle: FileHandle?
+    /// Guarded by `lock` at EVERY access (reset in the response handler
+    /// and reads in didComplete previously ran unlocked).
     private var totalWritten: Int64 = 0
+    /// High-water mark so reported progress never moves backwards within
+    /// a download (resume resets totalWritten to the on-disk byte count).
+    private var maxProgressReported: Int64 = 0
     private var lastEmit = ContinuousClock.now
     private var continuation: CheckedContinuation<Int64, Error>?
     private var activeTask: URLSessionDataTask?
@@ -678,18 +692,21 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
 
         do {
             let fm = FileManager.default
+            let resetValue: Int64
             if !appendMode {
                 try? fm.removeItem(at: partURL)
                 fm.createFile(atPath: partURL.path, contents: nil)
-                totalWritten = 0
+                resetValue = 0
+            } else if !fm.fileExists(atPath: partURL.path) {
+                fm.createFile(atPath: partURL.path, contents: nil)
+                resetValue = 0
             } else {
-                if !fm.fileExists(atPath: partURL.path) {
-                    fm.createFile(atPath: partURL.path, contents: nil)
-                    totalWritten = 0
-                } else {
-                    totalWritten = existingBytes
-                }
+                resetValue = existingBytes
             }
+            lock.lock()
+            totalWritten = resetValue
+            maxProgressReported = resetValue
+            lock.unlock()
             let handle = try FileHandle(forWritingTo: partURL)
             if appendMode {
                 try handle.seekToEnd()
@@ -723,11 +740,12 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
         do {
             try handle.write(contentsOf: data)
             totalWritten += Int64(data.count)
+            maxProgressReported = max(maxProgressReported, totalWritten)
             let now = ContinuousClock.now
             if lastEmit.duration(to: now) >= .milliseconds(120) {
                 lastEmit = now
                 shouldEmit = true
-                bytesSnapshot = totalWritten
+                bytesSnapshot = maxProgressReported
             }
         } catch {
             writeError = error
@@ -750,8 +768,12 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
                 complete(with: .failure(error))
             }
         } else {
-            onProgress(totalWritten)
-            complete(with: .success(totalWritten))
+            lock.lock()
+            maxProgressReported = max(maxProgressReported, totalWritten)
+            let finalTotal = maxProgressReported
+            lock.unlock()
+            onProgress(finalTotal)
+            complete(with: .success(finalTotal))
         }
     }
 }
