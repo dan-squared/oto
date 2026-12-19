@@ -78,6 +78,10 @@ private nonisolated final class CleanupV3OnceGate: Sendable {
 
     private let state = Mutex(State())
 
+    var isSettled: Bool {
+        state.withLock { $0.settled }
+    }
+
     func claim() -> Bool {
         let toCancel: (Task<Void, Never>?, Task<Void, Never>?)? = state.withLock { s in
             guard !s.settled else { return nil }
@@ -174,6 +178,7 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
     private let defaultBudgetOverride: TimeInterval?
 
     private var loaded: Loaded?
+    private let loadedFlag = Mutex<Bool>(false)
     private var idleUnloadTask: Task<Void, Never>?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
 
@@ -208,7 +213,7 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
     }
 
     var isLoaded: Bool {
-        queue.sync { loaded != nil }
+        loadedFlag.withLock { $0 }
     }
 
     /// Pre-warms the already-installed Core ML model on a background serial queue
@@ -227,6 +232,7 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
             self.idleUnloadTask = nil
             if self.loaded != nil {
                 self.loaded = nil
+                self.loadedFlag.withLock { $0 = false }
                 self.log.info("cleanup v3 Core ML model unloaded")
             }
         }
@@ -272,29 +278,7 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-                let work = Task.detached(priority: .userInitiated) { [self] in
-                    let cleaned: String? = self.queue.sync {
-                        guard ContinuousClock.now < deadline, !Task.isCancelled else { return nil }
-                        let t0 = ContinuousClock.now
-                        let out = try? self.cleanOnQueue(
-                            text,
-                            directory: resolvedDir,
-                            asr: asr,
-                            casual: casual,
-                            protectedTerms: protectedTerms,
-                            deadline: deadline
-                        )
-                        if out != nil {
-                            let ms = PerfTrace.ms(t0.duration(to: .now))
-                            self.log.debug("cleanup v3 ran in \(ms, privacy: .public)ms asr=\(asr.name, privacy: .public)")
-                        }
-                        self.scheduleIdleUnloadOnQueue()
-                        return out
-                    }
-                    if gate.claim() {
-                        continuation.resume(returning: cleaned)
-                    }
-                }
+                let work = Task.detached(priority: .userInitiated) { }
                 let timeout = Task.detached(priority: .userInitiated) {
                     try? await Task.sleep(for: .nanoseconds(nanos))
                     if gate.claim() {
@@ -303,6 +287,31 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
                 }
                 gate.attach(work: work, timeout: timeout) {
                     continuation.resume(returning: nil)
+                }
+                self.queue.async { [self] in
+                    guard !gate.isSettled, ContinuousClock.now < deadline else {
+                        if gate.claim() {
+                            continuation.resume(returning: nil)
+                        }
+                        return
+                    }
+                    let t0 = ContinuousClock.now
+                    let cleaned = try? self.cleanOnQueue(
+                        text,
+                        directory: resolvedDir,
+                        asr: asr,
+                        casual: casual,
+                        protectedTerms: protectedTerms,
+                        deadline: deadline
+                    )
+                    if cleaned != nil {
+                        let ms = PerfTrace.ms(t0.duration(to: .now))
+                        self.log.debug("cleanup v3 ran in \(ms, privacy: .public)ms asr=\(asr.name, privacy: .public)")
+                    }
+                    self.scheduleIdleUnloadOnQueue()
+                    if gate.claim() {
+                        continuation.resume(returning: cleaned)
+                    }
                 }
             }
         } onCancel: {
@@ -342,13 +351,14 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
             if let deadline, ContinuousClock.now >= deadline {
                 throw EngineError.deadlineExpired
             }
-            let tokenLogits = try CleanupV3Logits.fromHeads(heads, count: window.inputIDs.count)
             let windowCount = window.firstTokenPositions.count
-            for (local, at) in window.firstTokenPositions.enumerated() {
+            let tokenLogits = try CleanupV3Logits.fromHeads(
+                heads, count: window.inputIDs.count, at: window.firstTokenPositions)
+            for local in 0..<windowCount {
                 let wordIndex = window.wordRange.lowerBound + local
                 let margin = min(local, windowCount - 1 - local) + 1
                 if margin > margins[wordIndex] {
-                    logits[wordIndex] = tokenLogits[at]
+                    logits[wordIndex] = tokenLogits[local]
                     margins[wordIndex] = margin
                 }
             }
@@ -497,6 +507,7 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
 
         let state = Loaded(model: model, tokenizer: tokenizer, config: config)
         loaded = state
+        loadedFlag.withLock { $0 = true }
         return state
     }
 
@@ -585,6 +596,19 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
                     let srcBase = row * rowStride
                     for col in 0..<classes {
                         flat[dstBase + col] = buffer[srcBase + col * classStride]
+                    }
+                }
+            }
+        } else if scores.dataType == .float16 {
+            scores.withUnsafeBytes { raw in
+                let halves = raw.bindMemory(to: Float16.self)
+                let requiredCount = (length - 1) * rowStride + (classes - 1) * classStride + 1
+                guard length > 0, classes > 0, requiredCount <= halves.count else { return }
+                for row in 0..<length {
+                    let dstBase = row * classes
+                    let srcBase = row * rowStride
+                    for col in 0..<classes {
+                        flat[dstBase + col] = Float(halves[srcBase + col * classStride])
                     }
                 }
             }

@@ -54,7 +54,11 @@ struct LocaleCacheExperiment: Sendable, Equatable {
     nonisolated static let enabledKey = "app.Oto.localeCache"
 
     nonisolated static func current(defaults: UserDefaults = .standard) -> LocaleCacheExperiment {
-        LocaleCacheExperiment(enabled: defaults.bool(forKey: enabledKey))
+        // On by default; an explicit `false` still disables it for A/B runs.
+        if defaults.object(forKey: enabledKey) == nil {
+            return LocaleCacheExperiment(enabled: true)
+        }
+        return LocaleCacheExperiment(enabled: defaults.bool(forKey: enabledKey))
     }
 }
 

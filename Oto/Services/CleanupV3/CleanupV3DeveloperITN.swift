@@ -50,10 +50,11 @@ nonisolated enum CleanupV3DeveloperITN {
         let pieces = splitPreservingSpaces(line)
         guard pieces.count >= 3 else { return line }
         var out = ""
+        out.reserveCapacity(line.count)
         var index = 0
         while index < pieces.count {
             let piece = pieces[index]
-            let tail = Array(pieces[index...])
+            let tail = pieces[index...]
             if let (joined, consumed) = trySpokenVersion(tail) {
                 out.append(piece.gap)
                 out.append(joined)
@@ -109,7 +110,7 @@ nonisolated enum CleanupV3DeveloperITN {
         return (core, String(raw.dropFirst(core.count)))
     }
 
-    private static func parseVersionNumberAt(_ pieces: [SpacePiece], requireSingleSpace: Bool) -> (String, Int, String)? {
+    private static func parseVersionNumberAt(_ pieces: ArraySlice<SpacePiece>, requireSingleSpace: Bool) -> (String, Int, String)? {
         guard let first = pieces.first else { return nil }
         if requireSingleSpace && first.gap != " " { return nil }
         guard !first.token.isEmpty,
@@ -125,13 +126,15 @@ nonisolated enum CleanupV3DeveloperITN {
         if let (tensVal, isTens) = spokenCardinal(core),
            isTens,
            trail.isEmpty,
-           pieces.count >= 2,
-           pieces[1].gap == " ",
-           let nextFirst = pieces[1].token.first,
-           !openDevWrappers.contains(nextFirst) {
-            let (nextCore, nextTrail) = splitCloseDevPunct(pieces[1].token)
-            if let onesVal = spokenOnesNonzero(nextCore) {
-                return (String(tensVal + onesVal), 2, nextTrail)
+           pieces.count >= 2 {
+            let second = pieces[pieces.index(after: pieces.startIndex)]
+            if second.gap == " ",
+               let nextFirst = second.token.first,
+               !openDevWrappers.contains(nextFirst) {
+                let (nextCore, nextTrail) = splitCloseDevPunct(second.token)
+                if let onesVal = spokenOnesNonzero(nextCore) {
+                    return (String(tensVal + onesVal), 2, nextTrail)
+                }
             }
         }
         if let (val, _) = spokenCardinal(core) {
@@ -207,8 +210,9 @@ nonisolated enum CleanupV3DeveloperITN {
         }
     }
 
-    private static func trySpokenVersion(_ pieces: [SpacePiece]) -> (String, Int)? {
+    private static func trySpokenVersion(_ pieces: ArraySlice<SpacePiece>) -> (String, Int)? {
         guard let firstTok = pieces.first?.token, !firstTok.isEmpty else { return nil }
+        let base = pieces.startIndex
         let lead = String(firstTok.prefix(while: { openDevWrappers.contains($0) }))
         let head = String(firstTok.dropFirst(lead.count))
 
@@ -217,7 +221,7 @@ nonisolated enum CleanupV3DeveloperITN {
         var segments: [String]
         if head == "v" || head == "V" {
             guard pieces.count >= 2,
-                  let (major, step, majorTrail) = parseVersionNumberAt(Array(pieces.dropFirst()), requireSingleSpace: true),
+                  let (major, step, majorTrail) = parseVersionNumberAt(pieces.dropFirst(), requireSingleSpace: true),
                   majorTrail.isEmpty else {
                 return nil
             }
@@ -226,7 +230,7 @@ nonisolated enum CleanupV3DeveloperITN {
             segments = [major]
         } else if head.caseInsensitiveCompare("version") == .orderedSame && head.allSatisfy(\.isLetter) {
             guard pieces.count >= 2,
-                  let (major, step, majorTrail) = parseVersionNumberAt(Array(pieces.dropFirst()), requireSingleSpace: true),
+                  let (major, step, majorTrail) = parseVersionNumberAt(pieces.dropFirst(), requireSingleSpace: true),
                   majorTrail.isEmpty else {
                 return nil
             }
@@ -246,9 +250,9 @@ nonisolated enum CleanupV3DeveloperITN {
         var finalTrail = ""
         while dots < 3,
               cursor < pieces.count,
-              isBareDot(pieces[cursor]),
+              isBareDot(pieces[base + cursor]),
               cursor + 1 < pieces.count,
-              let (seg, step, trail) = parseVersionNumberAt(Array(pieces[(cursor + 1)...]), requireSingleSpace: true) {
+              let (seg, step, trail) = parseVersionNumberAt(pieces[(base + cursor + 1)...], requireSingleSpace: true) {
             segments.append(seg)
             cursor += 1 + step
             dots += 1
@@ -259,15 +263,16 @@ nonisolated enum CleanupV3DeveloperITN {
         return ("\(lead)\(prefix)\(segments.joined(separator: "."))\(finalTrail)", cursor)
     }
 
-    private static func trySpokenExtension(_ pieces: [SpacePiece]) -> (String, Int)? {
-        guard pieces.count >= 3, !pieces[0].token.isEmpty else { return nil }
-        let firstTok = pieces[0].token
+    private static func trySpokenExtension(_ pieces: ArraySlice<SpacePiece>) -> (String, Int)? {
+        let base = pieces.startIndex
+        guard pieces.count >= 3, !pieces[base].token.isEmpty else { return nil }
+        let firstTok = pieces[base].token
         let lead = String(firstTok.prefix(while: { openDevWrappers.contains($0) }))
         let stem = String(firstTok.dropFirst(lead.count))
-        guard isValidFilenameStem(stem), isBareDot(pieces[1]) else { return nil }
+        guard isValidFilenameStem(stem), isBareDot(pieces[base + 1]) else { return nil }
 
-        let tok2 = pieces[2].token
-        guard pieces[2].gap == " ",
+        let tok2 = pieces[base + 2].token
+        guard pieces[base + 2].gap == " ",
               !tok2.isEmpty,
               let tok2First = tok2.first,
               !openDevWrappers.contains(tok2First) else {
@@ -277,12 +282,12 @@ nonisolated enum CleanupV3DeveloperITN {
         let midLower = tok2.lowercased()
         if compoundFileMiddles.contains(midLower),
            pieces.count >= 5,
-           isBareDot(pieces[3]),
-           pieces[4].gap == " ",
-           !pieces[4].token.isEmpty,
-           let tok4First = pieces[4].token.first,
+           isBareDot(pieces[base + 3]),
+           pieces[base + 4].gap == " ",
+           !pieces[base + 4].token.isEmpty,
+           let tok4First = pieces[base + 4].token.first,
            !openDevWrappers.contains(tok4First) {
-            let (extCore, trail) = splitCloseDevPunct(pieces[4].token)
+            let (extCore, trail) = splitCloseDevPunct(pieces[base + 4].token)
             let extLower = extCore.lowercased()
             if devFileExtensions.contains(extLower),
                !followedBySpokenDomainTLD(pieces, nextIdx: 5, trail: trail) {
@@ -299,14 +304,15 @@ nonisolated enum CleanupV3DeveloperITN {
         return ("\(lead)\(stem).\(extLower)\(trail)", 3)
     }
 
-    private static func followedBySpokenDomainTLD(_ pieces: [SpacePiece], nextIdx: Int, trail: String) -> Bool {
+    private static func followedBySpokenDomainTLD(_ pieces: ArraySlice<SpacePiece>, nextIdx: Int, trail: String) -> Bool {
+        let base = pieces.startIndex
         guard trail.isEmpty,
               nextIdx + 1 < pieces.count,
-              isBareDot(pieces[nextIdx]),
-              pieces[nextIdx + 1].gap == " " else {
+              isBareDot(pieces[base + nextIdx]),
+              pieces[base + nextIdx + 1].gap == " " else {
             return false
         }
-        let (tldCore, _) = splitCloseDevPunct(pieces[nextIdx + 1].token)
+        let (tldCore, _) = splitCloseDevPunct(pieces[base + nextIdx + 1].token)
         return CleanupV3Post.emailTLDs.contains(tldCore.lowercased())
     }
 

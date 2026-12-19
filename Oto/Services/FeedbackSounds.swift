@@ -152,6 +152,42 @@ final class FeedbackSoundPlayer: FeedbackSounding {
             }
             pool[cue] = voices
         }
+        // Pre-warm prepared voices off `@MainActor` so launch never stalls on
+        // CoreAudio's synchronous `prepareToPlay()` (~105-180 ms). Prepared
+        // instances transfer exclusively to `@MainActor` and replace idle slots.
+        let resolvedURLs = urls
+        if !resolvedURLs.isEmpty {
+            Task.detached(priority: .utility) { [weak self] in
+                var prepared: [(DictationCue, [SendableVoiceBox])] = []
+                prepared.reserveCapacity(resolvedURLs.count)
+                for (cue, url) in resolvedURLs {
+                    var voices: [SendableVoiceBox] = []
+                    for _ in 0 ..< FeedbackSoundPlayer.voicesPerCue {
+                        guard let voice = try? AVAudioPlayer(contentsOf: url) else { break }
+                        voice.volume = 1
+                        _ = voice.prepareToPlay()
+                        voices.append(SendableVoiceBox(player: voice))
+                    }
+                    if !voices.isEmpty {
+                        prepared.append((cue, voices))
+                    }
+                }
+                let ready = prepared
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    for (cue, boxedVoices) in ready {
+                        guard let current = self.pool[cue],
+                              current.allSatisfy({ !$0.isPlaying })
+                        else { continue }
+                        self.pool[cue] = boxedVoices.map(\.player)
+                    }
+                }
+            }
+        }
+    }
+
+    private nonisolated struct SendableVoiceBox: @unchecked Sendable {
+        let player: AVAudioPlayer
     }
 
     /// Synchronous on purpose: the press path must not hop or allocate on the
@@ -201,7 +237,6 @@ final class FeedbackSoundPlayer: FeedbackSounding {
     private static func makeVoice(url: URL) -> AVAudioPlayer? {
         guard let voice = try? AVAudioPlayer(contentsOf: url) else { return nil }
         voice.volume = 1
-        _ = voice.prepareToPlay()
         return voice
     }
 

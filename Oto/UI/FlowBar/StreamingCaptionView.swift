@@ -3,13 +3,14 @@
 //  Oto
 //
 //  GPU-rendered live preview caption view for the expanded Liquid Glass Flow
-//  Bar. Uses a monotonic per-word focus-in reveal:
-//  - Every genuinely new word glides smoothly from soft frosted blur (3.5 pt,
-//    0.35 opacity) to razor-sharp white (0 pt, 1.0 opacity) over 220 ms
-//    ease-out directly on the Core Animation render server.
-//  - Once a word has entered, it NEVER re-blurs on subsequent partial updates
-//    or when older lines scroll off the 3-line top ceiling (zero flicker).
-//  - Followed by a crisp render-server blinking caret (`|`).
+//  Bar. Uses a single-pass, zero-flicker monotonic per-word opacity glide:
+//  - Every genuinely new trailing word glides smoothly from soft translucent
+//    ink (0.08 opacity) to crisp pure white (1.0 opacity) over 160 ms cubic
+//    ease-out at display vsync in ONE single `CaptionPassView` — zero
+//    Core Image filter overlays, zero subview churn, zero gamma handoff pop.
+//  - Already-shown words NEVER re-animate on later partials, in-place word
+//    corrections, or 3-line top-scroll shifts.
+//  - Followed by a smoothly gliding, render-server blinking caret (`|`).
 //
 //  Bounded for arbitrarily long (1-hour+) speeches: measures only the trailing
 //  character window (~360 chars) and slices to at most `maxLines` (3 lines) so
@@ -17,7 +18,6 @@
 //
 
 import AppKit
-import CoreImage
 import QuartzCore
 
 /// Result of laying out live preview text within bounded Liquid Glass
@@ -61,6 +61,19 @@ enum StreamingCaptionLayout {
     /// O(1) guard for 1-hour speeches: never feed more than the trailing 360
     /// characters into TextKit.
     nonisolated static let maxTailCharacters: Int = 360
+
+    /// Reusable TextKit stack for `measure` — avoids allocating a storage,
+    /// container, and layout manager on every live partial.
+    @MainActor
+    private static let measureScratch: (NSTextStorage, NSTextContainer, NSLayoutManager) = {
+        let storage = NSTextStorage()
+        let container = NSTextContainer(size: NSSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        let layoutManager = NSLayoutManager()
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        return (storage, container, layoutManager)
+    }()
 
     @MainActor
     static var font: NSFont { .systemFont(ofSize: 13.5, weight: .medium) }
@@ -121,12 +134,10 @@ enum StreamingCaptionLayout {
         // Reserve a small trailing non-breaking pad so the caret never collides
         // with the capsule's right inner edge.
         let measureString = combined + "\u{00A0}\u{00A0}"
-        let storage = NSTextStorage(string: measureString, attributes: attrs)
-        let container = NSTextContainer(size: NSSize(width: maxTextWidth, height: .greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        let layoutManager = NSLayoutManager()
-        layoutManager.addTextContainer(container)
-        storage.addLayoutManager(layoutManager)
+        let (storage, container, layoutManager) = measureScratch
+        storage.setAttributedString(NSAttributedString(string: measureString, attributes: attrs))
+        container.size = NSSize(width: maxTextWidth, height: .greatestFiniteMagnitude)
+        layoutManager.textContainerChangedGeometry(container)
         layoutManager.ensureLayout(for: container)
 
         var lineCharRanges: [NSRange] = []
@@ -243,10 +254,12 @@ nonisolated struct StreamingWordRevealTracker: Sendable {
         var expiresAt: CFTimeInterval { startedAt + duration }
     }
 
-    static let revealDuration: CFTimeInterval = 0.22
+    static let revealDuration: CFTimeInterval = 0.16
     /// Cap initial burst count when a long pre-existing sentence renders all at
     /// once so only the trailing words glide into focus.
     static let maxInitialBurstWords: Int = 3
+    /// Starting alpha for newly arrived words (smoothly eases to 1.0).
+    static let startAlpha: CGFloat = 0.08
 
     private(set) var currentText: String = ""
     private(set) var words: [WordSlice] = []
@@ -383,36 +396,52 @@ nonisolated struct StreamingWordRevealTracker: Sendable {
             .joined(separator: " ")
     }
 
+    /// Smooth cubic ease-out opacity for word at `index` at media time `now`.
+    /// Settled words return `1.0`; newly arrived words glide `0.08 -> 1.0`.
+    func wordAlpha(at index: Int, now: CFTimeInterval) -> CGFloat {
+        for burst in bursts where burst.wordRange.contains(index) {
+            let progress = max(0, min(1, (now - burst.startedAt) / burst.duration))
+            let eased = 1 - pow(1 - progress, 3)
+            return Self.startAlpha + (1.0 - Self.startAlpha) * CGFloat(eased)
+        }
+        return 1.0
+    }
+
     // MARK: - Overlap alignment & tokenization
 
-    /// Finds the overlap between `previous` and `current` words, handling both
-    /// normal appends (`shift == 0`) and 3-line top-scroll shifts (`shift > 0`)
-    /// so scrolling lines never re-blur.
+    /// Finds the overlap between `previous` and `current` words, handling:
+    /// - Normal appends and in-place corrections (`shift == 0`): keeps EVERY
+    ///   already-visible word index (`0 ..< min(previous.count, current.count)`)
+    ///   settled so editing an earlier word never flashes or re-animates the tail.
+    /// - 3-line top-scroll shifts (`shift > 0`): preserves all scrolled-up words
+    ///   settled and animates only genuinely newly revealed trailing words.
     static func alignOverlap(previous: [String], current: [String]) -> (shift: Int, matchedCount: Int) {
         guard !previous.isEmpty, !current.isEmpty else { return (0, 0) }
 
-        // Fast path: unchanged start of visible window (`shift == 0`).
-        var prefixMatch = 0
         let directLimit = min(previous.count, current.count)
-        while prefixMatch < directLimit && previous[prefixMatch] == current[prefixMatch] {
-            prefixMatch += 1
+        let firstMatches = LiveTranscriptStabilizer.wordsMatch(previous[0], current[0])
+        var directMatches = 0
+        for i in 0..<directLimit where LiveTranscriptStabilizer.wordsMatch(previous[i], current[i]) {
+            directMatches += 1
         }
-        if prefixMatch > 0 {
-            return (0, prefixMatch)
+        if firstMatches || directMatches >= 2 {
+            return (0, directLimit)
         }
 
         // Scroll path: line 1 rolled off the top of the 3-line window. Find the
-        // earliest shift where at least 2 consecutive words match `current`'s start.
+        // earliest shift where at least 2 consecutive normalized words align.
         guard previous.count >= 2, current.count >= 2 else { return (0, 0) }
         for shift in 1..<(previous.count - 1) {
-            guard previous[shift] == current[0] else { continue }
+            guard LiveTranscriptStabilizer.wordsMatch(previous[shift], current[0]) else { continue }
             var matched = 0
             let limit = min(previous.count - shift, current.count)
-            while matched < limit && previous[shift + matched] == current[matched] {
+            while matched < limit
+                && LiveTranscriptStabilizer.wordsMatch(previous[shift + matched], current[matched])
+            {
                 matched += 1
             }
             if matched >= 2 {
-                return (shift, matched)
+                return (shift, limit)
             }
         }
         return (0, 0)
@@ -447,7 +476,10 @@ nonisolated struct StreamingWordRevealTracker: Sendable {
 @MainActor
 private final class CaptionPassView: NSView {
     var attributedText = NSAttributedString() {
-        didSet { needsDisplay = true }
+        didSet {
+            guard !attributedText.isEqual(to: oldValue) else { return }
+            needsDisplay = true
+        }
     }
 
     override var isFlipped: Bool { true }
@@ -462,15 +494,47 @@ private final class CaptionPassView: NSView {
     }
 }
 
+/// Weak trampoline for `StreamingCaptionView`'s demand-only reveal display link.
+@MainActor
+private final class WeakCaptionLinkTarget: NSObject {
+    weak var owner: StreamingCaptionView?
+
+    init(owner: StreamingCaptionView) {
+        self.owner = owner
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let owner else {
+            link.invalidate()
+            return
+        }
+        owner.stepReveal(link)
+    }
+}
+
 /// Self-contained Liquid Glass live preview caption surface:
-/// - Sharp settled white text (`settledView`, zero Core Image filters)
-/// - Per-word smooth GPU focus-in overlays (`3.5 pt blur, 0.35 opacity` ->
-///   `0 pt blur, 1.0 opacity` over `220 ms` ease-out, never re-blurring)
-/// - Crisp render-server blinking caret (`|`) right after the final glyph.
+/// - Single `CaptionPassView` drawing settled words at crisp 1.0 white and
+///   genuinely new trailing words smoothly easing `0.08 -> 1.0` opacity at
+///   display vsync (zero Core Image filter overlays, zero layer handoff pop).
+/// - Smoothly gliding, render-server blinking caret (`|`) after the final glyph.
+/// - Demand-only `CADisplayLink`: runs ONLY during the 160 ms fade-in / caret
+///   glide window and invalidates automatically to 0% idle CPU once settled.
 @MainActor
 final class StreamingCaptionView: NSView {
-    private let settledView = CaptionPassView()
-    private var burstViews: [UInt64: CaptionPassView] = [:]
+    private let captionView = CaptionPassView()
+    /// Reusable TextKit stack for caret geometry (avoids per-render allocs).
+    private let caretStorage = NSTextStorage()
+    private let caretContainer: NSTextContainer = {
+        let c = NSTextContainer(size: NSSize(width: 1, height: 200))
+        c.lineFragmentPadding = 0
+        return c
+    }()
+    private lazy var caretLayout: NSLayoutManager = {
+        let lm = NSLayoutManager()
+        lm.addTextContainer(caretContainer)
+        caretStorage.addLayoutManager(lm)
+        return lm
+    }()
     private let caretLayer = CALayer()
     private let topFadeMask = CAGradientLayer()
 
@@ -479,13 +543,14 @@ final class StreamingCaptionView: NSView {
     private var lastReduceMotion = false
     private var isCaretBlinking = false
     private var lastLayoutWidth: CGFloat = 0
-    private var pruneTask: Task<Void, Never>?
 
-    private nonisolated static let startBlurRadius: CGFloat = 3.5
-    private nonisolated static let startOpacity: Float = 0.35
-    private nonisolated static let focusFilterName = "otoFocusBlur"
-    private nonisolated static let focusBlurAnimKey = "oto.stream.focus.blur"
-    private nonisolated static let focusOpacityAnimKey = "oto.stream.focus.opacity"
+    private var revealLink: CADisplayLink?
+    private var lastTickTimestamp: CFTimeInterval = 0
+    private var hasCaretPosition = false
+    private var currentCaretPosition: CGPoint = .zero
+    private var targetCaretPosition: CGPoint = .zero
+    private var lastPaintedHadBursts = false
+
     private nonisolated static let caretBlinkKey = "oto.stream.caret.blink"
 
     override var isFlipped: Bool { true }
@@ -497,9 +562,9 @@ final class StreamingCaptionView: NSView {
         layer?.masksToBounds = false
         layer?.backgroundColor = NSColor.clear.cgColor
 
-        settledView.wantsLayer = true
-        settledView.layer?.backgroundColor = NSColor.clear.cgColor
-        addSubview(settledView)
+        captionView.wantsLayer = true
+        captionView.layer?.backgroundColor = NSColor.clear.cgColor
+        addSubview(captionView)
 
         // Crisp rounded blinking caret (`|`) animated on the render server.
         caretLayer.bounds = CGRect(
@@ -529,6 +594,13 @@ final class StreamingCaptionView: NSView {
         fatalError("StreamingCaptionView has no nib")
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopRevealLink()
+        }
+    }
+
     func update(
         committed: String,
         volatile: String,
@@ -550,148 +622,141 @@ final class StreamingCaptionView: NSView {
         let widthChanged = abs(bounds.width - lastLayoutWidth) > 0.5
 
         if textChanged || reduceChanged || widthChanged || newBurst != nil {
-            syncBurstViews(newlyCreated: newBurst)
-            rebuildAttributedPasses()
-            scheduleNextPrune(now: now)
+            paintCaption(at: now)
         }
 
         updateTopFadeMask()
         updateCaretMotion(reduceMotion: reduceMotion, resetBright: textChanged)
-        positionCaret()
+        if textChanged || widthChanged || reduceChanged {
+            updateCaretTarget(reduceMotion: reduceMotion)
+        }
+
+        if reduceMotion {
+            stopRevealLink()
+        } else {
+            syncRevealLinkIfNeeded()
+        }
     }
 
     func stopAnimations() {
-        pruneTask?.cancel()
-        pruneTask = nil
+        stopRevealLink()
         caretLayer.removeAnimation(forKey: Self.caretBlinkKey)
         isCaretBlinking = false
-        for (_, view) in burstViews {
-            view.layer?.removeAllAnimations()
-            view.removeFromSuperview()
-        }
-        burstViews.removeAll()
+        hasCaretPosition = false
+        lastPaintedHadBursts = false
         tracker.reset()
-        settledView.attributedText = NSAttributedString()
+        captionView.attributedText = NSAttributedString()
     }
 
     override func layout() {
         super.layout()
         let textRect = bounds
-        if settledView.frame != textRect { settledView.frame = textRect }
-        for (_, view) in burstViews where view.frame != textRect {
-            view.frame = textRect
-        }
+        if captionView.frame != textRect { captionView.frame = textRect }
         if abs(bounds.width - lastLayoutWidth) > 0.5 {
             lastLayoutWidth = bounds.width
-            rebuildAttributedPasses()
+            paintCaption(at: CACurrentMediaTime())
+            updateCaretTarget(reduceMotion: lastReduceMotion)
         }
         updateTopFadeMask()
-        positionCaret()
     }
 
-    // MARK: - Per-word GPU reveal passes
+    // MARK: - Demand-only 120 Hz single-pass reveal & caret glide
 
-    private func syncBurstViews(newlyCreated: StreamingWordRevealTracker.Burst?) {
-        let activeIDs = Set(tracker.bursts.map(\.id))
-        for (id, view) in burstViews where !activeIDs.contains(id) {
-            view.layer?.removeAllAnimations()
-            view.removeFromSuperview()
-            burstViews.removeValue(forKey: id)
-        }
-
-        guard let created = newlyCreated, burstViews[created.id] == nil else { return }
-        let overlay = CaptionPassView(frame: bounds)
-        overlay.wantsLayer = true
-        overlay.layerUsesCoreImageFilters = true
-        overlay.layer?.backgroundColor = NSColor.clear.cgColor
-        overlay.layer?.masksToBounds = false
-
-        // Model layer sits at the final crisp state (0 pt blur, 1.0 opacity) so
-        // removing the overlay at completion is pixel-identical to `settledView`.
-        if let blur = CIFilter(name: "CIGaussianBlur") {
-            blur.name = Self.focusFilterName
-            blur.setValue(0.0, forKey: kCIInputRadiusKey)
-            overlay.layer?.filters = [blur]
-        }
-        overlay.layer?.opacity = 1.0
-        addSubview(overlay)
-
-        let easeOut = CAMediaTimingFunction(name: .easeOut)
-        let blurAnim = CABasicAnimation(keyPath: "filters.\(Self.focusFilterName).inputRadius")
-        blurAnim.fromValue = Self.startBlurRadius
-        blurAnim.toValue = 0.0
-        blurAnim.duration = created.duration
-        blurAnim.timingFunction = easeOut
-        overlay.layer?.add(blurAnim, forKey: Self.focusBlurAnimKey)
-
-        let opacityAnim = CABasicAnimation(keyPath: "opacity")
-        opacityAnim.fromValue = Self.startOpacity
-        opacityAnim.toValue = 1.0
-        opacityAnim.duration = created.duration
-        opacityAnim.timingFunction = easeOut
-        overlay.layer?.add(opacityAnim, forKey: Self.focusOpacityAnimKey)
-
-        burstViews[created.id] = overlay
-    }
-
-    private func scheduleNextPrune(now: CFTimeInterval) {
-        pruneTask?.cancel()
-        guard let earliest = tracker.bursts.map(\.expiresAt).min() else {
-            pruneTask = nil
+    private func syncRevealLinkIfNeeded() {
+        let caretMoving = hasCaretPosition
+            && !caretLayer.isHidden
+            && abs(targetCaretPosition.x - currentCaretPosition.x) > 0.25
+        let needsFrames = !tracker.bursts.isEmpty || caretMoving
+        guard needsFrames, window != nil else {
+            if !needsFrames { stopRevealLink() }
             return
         }
-        let remaining = max(0.01, earliest - now)
-        let nanos = Int64((remaining * 1_000_000_000).rounded())
-        pruneTask = Task { [weak self] in
-            try? await Task.sleep(for: .nanoseconds(nanos))
-            guard !Task.isCancelled, let self else { return }
-            let t = CACurrentMediaTime()
-            if self.tracker.pruneExpired(at: t) {
-                self.syncBurstViews(newlyCreated: nil)
-                self.rebuildAttributedPasses()
+        guard revealLink == nil else { return }
+        lastTickTimestamp = CACurrentMediaTime()
+        let target = WeakCaptionLinkTarget(owner: self)
+        let link = displayLink(target: target, selector: #selector(WeakCaptionLinkTarget.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        revealLink = link
+    }
+
+    private func stopRevealLink() {
+        revealLink?.invalidate()
+        revealLink = nil
+        lastTickTimestamp = 0
+    }
+
+    fileprivate func stepReveal(_ link: CADisplayLink) {
+        let now = link.timestamp
+        let dt = lastTickTimestamp > 0 ? min(1.0 / 30.0, max(0.0, now - lastTickTimestamp)) : (1.0 / 60.0)
+        lastTickTimestamp = now
+
+        let hadBursts = !tracker.bursts.isEmpty
+        _ = tracker.pruneExpired(at: now)
+        if hadBursts || lastPaintedHadBursts {
+            paintCaption(at: now)
+        }
+
+        var caretStillMoving = false
+        if hasCaretPosition && !caretLayer.isHidden {
+            let dx = targetCaretPosition.x - currentCaretPosition.x
+            if abs(dx) > 0.25 {
+                let factor = CGFloat(1.0 - exp(-dt * 28.0))
+                currentCaretPosition.x += dx * factor
+                currentCaretPosition.y = targetCaretPosition.y
+                applyCaretPosition(currentCaretPosition)
+                caretStillMoving = abs(targetCaretPosition.x - currentCaretPosition.x) > 0.25
+            } else if currentCaretPosition != targetCaretPosition {
+                currentCaretPosition = targetCaretPosition
+                applyCaretPosition(currentCaretPosition)
             }
-            self.scheduleNextPrune(now: t)
+        }
+
+        if tracker.bursts.isEmpty && !caretStillMoving {
+            stopRevealLink()
         }
     }
 
-    private func rebuildAttributedPasses() {
+    private func paintCaption(at now: CFTimeInterval) {
         lastLayoutWidth = bounds.width
         let combined = tracker.currentText
         guard !combined.isEmpty else {
-            settledView.attributedText = NSAttributedString()
-            for (_, view) in burstViews {
-                view.attributedText = NSAttributedString()
-            }
+            lastPaintedHadBursts = false
+            captionView.attributedText = NSAttributedString()
             return
         }
 
         let font = StreamingCaptionLayout.font
         let style = StreamingCaptionLayout.paragraphStyle()
+        let attr = NSMutableAttributedString(string: combined, attributes: [
+            .font: font,
+            .paragraphStyle: style,
+            .foregroundColor: NSColor.white,
+        ])
 
-        func makePass(visibleRanges: [NSRange]) -> NSAttributedString {
-            let attr = NSMutableAttributedString(string: combined, attributes: [
-                .font: font,
-                .paragraphStyle: style,
-                .foregroundColor: NSColor.clear,
-            ])
-            for range in visibleRanges {
-                attr.addAttribute(.foregroundColor, value: NSColor.white, range: range)
+        if !lastReduceMotion, !tracker.bursts.isEmpty {
+            for burst in tracker.bursts {
+                let progress = max(0, min(1, (now - burst.startedAt) / burst.duration))
+                let eased = 1 - pow(1 - progress, 3)
+                let alpha = StreamingWordRevealTracker.startAlpha
+                    + (1.0 - StreamingWordRevealTracker.startAlpha) * CGFloat(eased)
+                let color = NSColor.white.withAlphaComponent(alpha)
+                for range in tracker.utf16Ranges(for: burst) {
+                    attr.addAttribute(.foregroundColor, value: color, range: range)
+                }
             }
-            return attr
+            lastPaintedHadBursts = true
+        } else {
+            lastPaintedHadBursts = false
         }
 
-        settledView.attributedText = makePass(visibleRanges: tracker.settledUTF16Ranges())
-        for burst in tracker.bursts {
-            if let overlay = burstViews[burst.id] {
-                overlay.attributedText = makePass(visibleRanges: tracker.utf16Ranges(for: burst))
-            }
-        }
+        captionView.attributedText = attr
     }
 
-    private func positionCaret() {
+    private func updateCaretTarget(reduceMotion: Bool) {
         let combined = tracker.currentText
         guard !combined.isEmpty, bounds.width > 0 else {
             caretLayer.isHidden = true
+            hasCaretPosition = false
             return
         }
         caretLayer.isHidden = false
@@ -700,17 +765,18 @@ final class StreamingCaptionView: NSView {
             .font: StreamingCaptionLayout.font,
             .paragraphStyle: StreamingCaptionLayout.paragraphStyle(),
         ]
-        let storage = NSTextStorage(string: combined, attributes: attrs)
-        let container = NSTextContainer(size: NSSize(width: bounds.width, height: max(bounds.height, 200)))
-        container.lineFragmentPadding = 0
-        let layoutManager = NSLayoutManager()
-        layoutManager.addTextContainer(container)
-        storage.addLayoutManager(layoutManager)
+        let layoutManager = caretLayout
+        let container = caretContainer
+        let storage = caretStorage
+        storage.setAttributedString(NSAttributedString(string: combined, attributes: attrs))
+        container.size = NSSize(width: bounds.width, height: max(bounds.height, 200))
+        layoutManager.textContainerChangedGeometry(container)
         layoutManager.ensureLayout(for: container)
 
         let glyphCount = layoutManager.numberOfGlyphs
         guard glyphCount > 0 else {
             caretLayer.isHidden = true
+            hasCaretPosition = false
             return
         }
         let lastGlyph = glyphCount - 1
@@ -723,23 +789,40 @@ final class StreamingCaptionView: NSView {
         let halfW = StreamingCaptionLayout.caretWidth / 2
         let rawX = glyphRect.maxX + StreamingCaptionLayout.caretLeadingGap + halfW
         let clampedX = min(bounds.width - halfW, rawX)
-        let centerY = lineRect.midY
+        let target = CGPoint(x: clampedX, y: lineRect.midY)
 
+        targetCaretPosition = target
+        let lineWrapped = hasCaretPosition && abs(target.y - currentCaretPosition.y) > 4
+        if !hasCaretPosition || reduceMotion || lineWrapped || window == nil {
+            hasCaretPosition = true
+            currentCaretPosition = target
+            applyCaretPosition(target)
+        }
+    }
+
+    private func applyCaretPosition(_ point: CGPoint) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        caretLayer.position = CGPoint(x: clampedX, y: centerY)
+        caretLayer.position = point
         CATransaction.commit()
     }
 
     private func updateTopFadeMask() {
         if lastTruncatedTop, bounds.height > 44 {
+            let targetFrame = bounds.insetBy(dx: -8, dy: -4)
+            let needsMask = layer?.mask !== topFadeMask
+            let needsFrame = topFadeMask.frame != targetFrame
+            guard needsMask || needsFrame else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            topFadeMask.frame = bounds.insetBy(dx: -8, dy: -4)
-            layer?.mask = topFadeMask
+            if needsFrame { topFadeMask.frame = targetFrame }
+            if needsMask { layer?.mask = topFadeMask }
             CATransaction.commit()
         } else if layer?.mask != nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             layer?.mask = nil
+            CATransaction.commit()
         }
     }
 
@@ -769,8 +852,10 @@ final class StreamingCaptionView: NSView {
 
     var visibleCommittedText: String { tracker.settledText }
     var visibleVolatileText: String { tracker.revealingText }
-    var volatileBlurEnabled: Bool {
-        burstViews.values.contains { !($0.layer?.filters?.isEmpty ?? true) }
+    /// True while newly arrived words are actively gliding in (always false
+    /// under Reduce Motion).
+    var revealAnimating: Bool {
+        !lastReduceMotion && !tracker.bursts.isEmpty
     }
     var caretVisible: Bool { !caretLayer.isHidden }
     var caretAnimating: Bool { caretLayer.animation(forKey: Self.caretBlinkKey) != nil }

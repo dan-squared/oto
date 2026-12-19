@@ -109,6 +109,19 @@ actor LocalPersistence {
         try FileManager.default.removeItem(at: fileURL)
     }
 
+    private var directoryEnsured = false
+    private let sharedEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }()
+    private let sharedDecoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }()
+
     /// Decodes a versioned store file off `@MainActor`. Distinguishes missing
     /// files from I/O errors, and backs up corrupt or unknown-schema files.
     func loadVersioned<T: Codable & Sendable>(_ type: T.Type, filename: String) -> StoreLoadOutcome<T> {
@@ -124,9 +137,7 @@ actor LocalPersistence {
             // Symmetric with `save`: dates are ISO-8601 strings. A default
             // decoder expects reference-date Doubles and would mark every
             // file this app writes as corrupt on the next launch.
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let envelope = try decoder.decode(VersionedFile<T>.self, from: data)
+            let envelope = try sharedDecoder.decode(VersionedFile<T>.self, from: data)
             guard envelope.schemaVersion == Self.schemaVersion else {
                 guard moveAside(filename: filename, reason: "schema") else {
                     return .readError
@@ -144,10 +155,7 @@ actor LocalPersistence {
 
     /// Encodes and atomically writes a versioned store file off `@MainActor`.
     func saveVersioned<T: Codable & Sendable>(_ items: [T], filename: String) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(VersionedFile<T>(
+        let data = try sharedEncoder.encode(VersionedFile<T>(
             schemaVersion: Self.schemaVersion, items: items
         ))
         try write(data, filename: filename)
@@ -213,6 +221,7 @@ actor LocalPersistence {
     // MARK: - Private
 
     private func ensureDirectory() throws {
+        guard !directoryEnsured else { return }
         let dir = try url(for: "probe").deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: dir,
@@ -220,6 +229,7 @@ actor LocalPersistence {
             attributes: [.posixPermissions: 0o700]
         )
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        directoryEnsured = true
     }
 
     private func excludeFromBackup(_ url: URL) {

@@ -93,12 +93,82 @@ nonisolated struct Snippet: Sendable, Hashable, Codable, Identifiable {
 
     /// List-row preview: first 120 chars, newlines flattened, "+N more".
     nonisolated func preview() -> String {
-        let flat = expansion
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard flat.count > Self.previewLength else { return flat }
-        let head = String(flat.prefix(Self.previewLength)).trimmingCharacters(in: .whitespaces)
-        return "\(head)… (+\(flat.count - Self.previewLength) more)"
+        // Fast pure-ASCII UTF-8 scan (avoids ICU regex AND grapheme-cluster
+        // iteration on the 99%+ ASCII case).
+        let isPureASCII = expansion.utf8.allSatisfy { $0 < 0x80 }
+        if isPureASCII {
+            var headBytes: [UInt8] = []
+            headBytes.reserveCapacity(min(expansion.utf8.count, Self.previewLength))
+            var totalFlatCount = 0
+            var inSpace = true
+            var pendingSpace = false
+
+            for b in expansion.utf8 {
+                let isWS = b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+                if isWS {
+                    if !inSpace {
+                        pendingSpace = true
+                        inSpace = true
+                    }
+                } else {
+                    if pendingSpace {
+                        if totalFlatCount < Self.previewLength {
+                            headBytes.append(0x20)
+                        }
+                        totalFlatCount += 1
+                        pendingSpace = false
+                    }
+                    if totalFlatCount < Self.previewLength {
+                        headBytes.append(b)
+                    }
+                    totalFlatCount += 1
+                    inSpace = false
+                }
+            }
+
+            if totalFlatCount <= Self.previewLength {
+                return String(decoding: headBytes, as: UTF8.self)
+            }
+            while headBytes.last == 0x20 {
+                headBytes.removeLast()
+            }
+            let head = String(decoding: headBytes, as: UTF8.self)
+            return "\(head)… (+\(totalFlatCount - Self.previewLength) more)"
+        }
+
+        var head = ""
+        head.reserveCapacity(min(expansion.count, Self.previewLength))
+        var totalFlatCount = 0
+        var inSpace = true
+        var pendingSpace = false
+
+        for ch in expansion {
+            if ch.isWhitespace {
+                if !inSpace {
+                    pendingSpace = true
+                    inSpace = true
+                }
+            } else {
+                if pendingSpace {
+                    if totalFlatCount < Self.previewLength {
+                        head.append(" ")
+                    }
+                    totalFlatCount += 1
+                    pendingSpace = false
+                }
+                if totalFlatCount < Self.previewLength {
+                    head.append(ch)
+                }
+                totalFlatCount += 1
+                inSpace = false
+            }
+        }
+
+        guard totalFlatCount > Self.previewLength else { return head }
+        while head.last?.isWhitespace == true {
+            head.removeLast()
+        }
+        return "\(head)… (+\(totalFlatCount - Self.previewLength) more)"
     }
 }
 

@@ -35,7 +35,7 @@ nonisolated enum CleanupV3Decoder {
         }
         var states = CleanupV3CRF.actionCRF(config.actionCRF, keepBias: settings.keepBias)
             .gated(emissions, floor: settings.minSpanProb)
-        let spans = CleanupV3CRF.spanCRF().viterbi(logits.map(\.span))
+        let spans = CleanupV3CRF.sharedSpanCRF.viterbi(logits.map(\.span))
         var actions = states.map(CleanupV3Action.fromState)
         let paired = states.map { $0 >= 11 }
         let words = atoms.items.map(\.core)
@@ -188,59 +188,69 @@ nonisolated enum CleanupV3Decoder {
             let right = next ?? actions.count
             let seam = right > i + 1
 
-            var features = [Float](repeating: 0, count: 131)
-            for k in 0..<64 {
-                features[k] = logits[i].left[k]
-            }
-            if let j = next {
-                for k in 0..<64 {
-                    features[64 + k] = logits[j].right[k]
-                }
-            }
-            features[128] = seam ? 1 : 0
-            let hasCommaOrDash = atom.core.hasSuffix(",")
-                || atom.trailingSep.contains("\u{2014}")
-                || atom.trailingSep.contains("\u{2013}")
-                || atom.trailingSep.contains("--")
-            features[129] = hasCommaOrDash ? 1 : 0
-            let hadDeletedTerminal = ((i + 1) < right) && atoms.items[(i + 1)..<right].contains { deleted in
-                endsWithScalar(in: terminalMarks, strippingClosingWrappersFrom: deleted.core)
-            }
-            features[130] = hadDeletedTerminal ? 1 : 0
-
-            var scores = [Float](repeating: 0, count: 9)
-            for row in 0..<9 {
-                var sum = pair.bias[row]
-                let weights = pair.weight[row]
-                for col in 0..<131 {
-                    sum += weights[col] * features[col]
-                }
-                scores[row] = sum
-            }
-
-            let rawPunct = endsWithScalar(in: rawPunctMarks, strippingClosingWrappersFrom: atom.core)
-                || atom.trailingSep.contains("\u{2014}")
-                || atom.trailingSep.contains("\u{2013}")
-                || atom.trailingSep.contains("--")
-
-            for edit in 1..<9 {
-                let allowed: Bool
-                if asr.punctuated {
-                    allowed = (seam || rawPunct) && (1...4).contains(edit)
-                } else {
-                    allowed = seam || (!rawPunct && (2...4).contains(edit))
-                }
-                if !allowed || (next == nil && (edit == 7 || edit == 8)) {
-                    scores[edit] = -.infinity
-                }
-            }
-
             let surfaceLocked = CleanupV3Safety.surfaceLocked(core)
                 || atoms.items[start...i].contains { CleanupV3Safety.surfaceLocked($0.core) }
-            let punctFloor = (asr.punctuated && !seam)
-                ? Double(decode.minNonseamPunctEditProb)
-                : decode.minPunctEditProb
-            let punctEdit = surfaceLocked ? 0 : winner(scores, floor: punctFloor)
+
+            let punctEdit: Int
+            if surfaceLocked {
+                punctEdit = 0
+            } else {
+                let rawPunct = endsWithScalar(in: rawPunctMarks, strippingClosingWrappersFrom: atom.core)
+                    || atom.trailingSep.contains("\u{2014}")
+                    || atom.trailingSep.contains("\u{2013}")
+                    || atom.trailingSep.contains("--")
+                // For punctuated ASR (Apple Speech / Cohere Nano), edits 1..<9
+                // are all masked to -inf whenever `!seam && !rawPunct`, so
+                // punctEdit is guaranteed 0 — skip the 9×131 MatVec completely.
+                if asr.punctuated && !seam && !rawPunct {
+                    punctEdit = 0
+                } else {
+                    let hasCommaOrDash = atom.core.hasSuffix(",")
+                        || atom.trailingSep.contains("\u{2014}")
+                        || atom.trailingSep.contains("\u{2013}")
+                        || atom.trailingSep.contains("--")
+                    let hadDeletedTerminal = ((i + 1) < right) && atoms.items[(i + 1)..<right].contains { deleted in
+                        endsWithScalar(in: terminalMarks, strippingClosingWrappersFrom: deleted.core)
+                    }
+                    let leftVec = logits[i].left
+                    let rightVec = next.map { logits[$0].right }
+                    let rowLimit = asr.punctuated ? 5 : 9
+
+                    var scores = [Float](repeating: -.infinity, count: 9)
+                    for row in 0..<rowLimit {
+                        if row >= 1 {
+                            let allowed: Bool
+                            if asr.punctuated {
+                                allowed = (seam || rawPunct) && (1...4).contains(row)
+                            } else {
+                                allowed = seam || (!rawPunct && (2...4).contains(row))
+                            }
+                            if !allowed || (next == nil && (row == 7 || row == 8)) {
+                                continue
+                            }
+                        }
+                        var sum = pair.bias[row]
+                        let weights = pair.weight[row]
+                        for k in 0..<64 {
+                            sum += weights[k] * leftVec[k]
+                        }
+                        if let rightVec {
+                            for k in 0..<64 {
+                                sum += weights[64 + k] * rightVec[k]
+                            }
+                        }
+                        if seam { sum += weights[128] }
+                        if hasCommaOrDash { sum += weights[129] }
+                        if hadDeletedTerminal { sum += weights[130] }
+                        scores[row] = sum
+                    }
+
+                    let punctFloor = (asr.punctuated && !seam)
+                        ? Double(decode.minNonseamPunctEditProb)
+                        : decode.minPunctEditProb
+                    punctEdit = winner(scores, floor: punctFloor)
+                }
+            }
 
             let caseLocked = CleanupV3Safety.caseLocked(core)
                 || atoms.items[start...i].contains { CleanupV3Safety.caseLocked($0.core) }

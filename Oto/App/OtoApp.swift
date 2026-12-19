@@ -7,6 +7,7 @@
 
 import AppKit
 import SwiftUI
+import Synchronization
 
 /// Restores the persisted Dock visibility once NSApplication exists.
 /// NSApp is nil in App.init (crash-proven 2026-09-21), so this lives in
@@ -20,12 +21,26 @@ final class DockRestoreDelegate: NSObject, NSApplicationDelegate {
     static var settings: OtoSettingsWindowController?
     static var dispatch: ShortcutDispatch?
     static var airPodsStereo: AirPodsStereoService?
+    static var history: HistoryStore?
     private var wakeObserver: NSObjectProtocol?
 
     /// Quit during dictation must not leave the Mac muted. The launch
     /// backstop already heals this on next start, but the person may not
     /// relaunch — restore synchronously before the process goes.
     func applicationWillTerminate(_ notification: Notification) {
+        if let history = Self.history {
+            // Flush any background history write before the process exits.
+            // Pump the main run loop briefly so the MainActor task can finish.
+            let finished = Mutex(false)
+            Task { @MainActor in
+                await history.flushPendingSaves()
+                finished.withLock { $0 = true }
+            }
+            let deadline = Date().addingTimeInterval(1.5)
+            while !finished.withLock({ $0 }) && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+        }
         MediaDuck.restoreIfCrashed()
         Self.airPodsStereo?.shutdownSync()
         // If the user quits or macOS TCC triggers "Quit & Reopen" while
@@ -391,6 +406,7 @@ struct OtoApp: App {
         self.dictionaryStore = dictionaryStore
         self.snippetStore = snippetStore
         self.historyStore = historyStore
+        DockRestoreDelegate.history = historyStore
         self.feedbackSounds = feedbackSounds
         let dispatch = ShortcutDispatch(coordinator: coordinator, sounds: feedbackSounds)
         self.dispatch = dispatch
@@ -418,10 +434,15 @@ struct OtoApp: App {
         // swap race; the HID tap fires nothing now.)
         CleanupMigrator.migrateIfNeeded()
         let launchCleanup = CleanupBehavior.current()
-        if launchCleanup.enabled, launchCleanup.level != .none,
-           polishService.availability() == .available
-        {
-            polishService.prewarm(job: .cleanup(launchCleanup.level))
+        if launchCleanup.enabled, launchCleanup.level != .none {
+            // Prewarm Apple Intelligence after launch returns instead of
+            // constructing the model/session synchronously inside init.
+            let polish = polishService
+            Task.detached(priority: .utility) {
+                if polish.availability() == .available {
+                    polish.prewarm(job: .cleanup(launchCleanup.level))
+                }
+            }
         }
         // Hoisted UI state first: onboarding shares it (permissions/speech
         // render from one model, never duplicated per surface).

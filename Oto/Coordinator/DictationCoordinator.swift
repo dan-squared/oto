@@ -170,6 +170,10 @@ actor DictationCoordinator {
     /// cancel, or failure.
     private(set) var liveTranscript: LiveTranscriptSnapshot?
     private var liveTranscriptSequence: UInt64 = 0
+    /// Memo for the cleaned committed prefix across live partials (the
+    /// committed span usually changes only when the recognizer commits a new
+    /// word, while volatile deltas arrive many times per second).
+    private var liveCommittedCache: LiveCommittedCache?
 
     /// Multi-subscriber change notifications for event-driven UI (Flow Bar, Menu Bar).
     private var stateObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -226,6 +230,7 @@ actor DictationCoordinator {
     /// and enabled replacement terms are forwarded to speech recognition as
     /// contextual strings.
     func setDictionaryRules(_ rules: [DictionaryRule]) async {
+        liveCommittedCache = nil
         pipeline = TranscriptPipeline(
             dictionaryRules: rules,
             snippets: pipeline.snippets,
@@ -237,11 +242,8 @@ actor DictationCoordinator {
 
     /// Live snippet refresh from the snippets store (Snippets pane saves).
     func setSnippets(_ snippets: [Snippet]) async {
-        pipeline = TranscriptPipeline(
-            dictionaryRules: pipeline.dictionaryRules,
-            snippets: snippets,
-            cleanupSettings: pipeline.defaultCleanupSettings
-        )
+        liveCommittedCache = nil
+        pipeline = pipeline.withSnippets(snippets)
     }
 
     /// Most recent non-empty finalized transcript in memory (nil before the
@@ -251,6 +253,17 @@ actor DictationCoordinator {
     /// Current live streaming transcript snapshot (nil outside `.recording` or
     /// before the first live word arrives).
     func currentLiveTranscript() -> LiveTranscriptSnapshot? { liveTranscript }
+
+    /// One coalesced read of everything the Flow Bar polls, so its refresh
+    /// makes one actor hop instead of four.
+    func flowBarSnapshot() -> (
+        state: DictationState,
+        recovery: String?,
+        liveTranscript: LiveTranscriptSnapshot?,
+        work: WorkLabel?
+    ) {
+        (state, recoveryTranscript?.text, liveTranscript, currentWork)
+    }
 
     /// Dedicated change stream for live streaming transcript updates.
     func liveTranscriptChanges() -> AsyncStream<LiveTranscriptSnapshot?> {
@@ -383,6 +396,7 @@ actor DictationCoordinator {
             log.info("finish requested during starting \(sessionID.uuidString.prefix(8), privacy: .public) — will finalize when ready")
         case .recording:
             setLiveTranscript(nil)
+            liveCommittedCache = nil
             state = .finalizing(context)
             log.info("finalizing \(sessionID.uuidString.prefix(8), privacy: .public)")
             await finalizeSession(sessionID: sessionID, context: context)
@@ -411,6 +425,7 @@ actor DictationCoordinator {
         currentSessionID = nil
         currentWork = nil
         setLiveTranscript(nil)
+        liveCommittedCache = nil
         sessionScreenVocabTask?.cancel()
         sessionScreenVocabTask = nil
         airPodsStereo?.noteDictationFinished()
@@ -549,14 +564,19 @@ actor DictationCoordinator {
         recovery = nil
         currentWork = nil
         setLiveTranscript(nil)
+        liveCommittedCache = nil
         sessionScreenVocabTask?.cancel()
         sessionScreenVocabTask = nil
         if let watcher = correctionWatcher {
             Task { await watcher.cancelActiveWatch() }
         }
-        airPodsStereo?.noteDictationStarted()
         state = .starting(context)
         log.info("begin \(context.id.uuidString.prefix(8), privacy: .public) mode=\(String(describing: interaction), privacy: .public) target=\(context.target.bundleIdentifier ?? "?", privacy: .public)")
+
+        // Launch preparation immediately so prewarm / AX / screen vocab never
+        // delay audio & speech bring-up.
+        Task { await self.runPreparation(sessionID: context.id) }
+
         prewarmForSession(for: target)
         prewarmAccessibility(for: target)
         if let provider = screenVocabularyProvider {
@@ -565,8 +585,6 @@ actor DictationCoordinator {
                 provider(target, known)
             }
         }
-
-        Task { await self.runPreparation(sessionID: context.id) }
         return context.id
     }
 
@@ -616,6 +634,15 @@ actor DictationCoordinator {
         }
 
         guard currentSessionID == sessionID else { return }
+
+        // Engage AirPods Stereo HFP (when opted in) right before opening the
+        // mic so BT output never drops from A2DP stereo to mono SCO, without
+        // stalling `.starting` UI in `begin()`.
+        airPodsStereo?.noteDictationStarted()
+        guard currentSessionID == sessionID else {
+            airPodsStereo?.noteDictationFinished()
+            return
+        }
 
         do {
             try await audio.start()
@@ -1088,21 +1115,25 @@ actor DictationCoordinator {
     ) async -> ProcessedTranscript {
         let locale = localeProvider?()
         let settings = speechCleanupProvider?() ?? pipeline.defaultCleanupSettings
-        let screenTerms: [String]
-        if let vocabTask = sessionScreenVocabTask {
-            sessionScreenVocabTask = nil
-            screenTerms = await vocabTask.value
-        } else {
-            screenTerms = []
-        }
 
+        // Exact voice snippets win verbatim; check before awaiting AX screen vocab.
         if let expansion = pipeline.matchVoiceSnippet(
             raw,
             for: target,
             locale: locale,
             cleanupSettings: settings
         ) {
+            sessionScreenVocabTask?.cancel()
+            sessionScreenVocabTask = nil
             return ProcessedTranscript(text: expansion, matchedSnippet: true)
+        }
+
+        let screenTerms: [String]
+        if let vocabTask = sessionScreenVocabTask {
+            sessionScreenVocabTask = nil
+            screenTerms = await vocabTask.value
+        } else {
+            screenTerms = []
         }
 
         let userTerms = Self.contextualStrings(from: pipeline.dictionaryRules)
@@ -1182,14 +1213,17 @@ actor DictationCoordinator {
 
         let locale = localeProvider?()
         let cleanup = speechCleanupProvider?() ?? pipeline.defaultCleanupSettings
+        var committedCache = liveCommittedCache
         let (committed, volatile) = Self.formatLiveTranscript(
             rawCommitted: rawCommitted,
             rawVolatile: rawVolatile,
             pipeline: pipeline,
             target: context.target,
             locale: locale,
-            cleanup: cleanup
+            cleanup: cleanup,
+            committedCache: &committedCache
         )
+        liveCommittedCache = committedCache
         guard !committed.isEmpty || !volatile.isEmpty else { return }
 
         if let existing = liveTranscript,
@@ -1208,6 +1242,14 @@ actor DictationCoordinator {
         ))
     }
 
+    nonisolated struct LiveCommittedCache: Sendable, Equatable {
+        let raw: String
+        let targetBundleID: String?
+        let localeID: String?
+        let cleanup: SpeechCleanupSettings
+        let cleaned: String
+    }
+
     /// Formats committed + volatile spans together so fillers and reversals
     /// spanning the seam resolve cleanly in real time while preserving the
     /// sharp committed prefix vs blurred volatile tail boundary.
@@ -1217,7 +1259,8 @@ actor DictationCoordinator {
         pipeline: TranscriptPipeline,
         target: TargetApplication,
         locale: Locale?,
-        cleanup: SpeechCleanupSettings
+        cleanup: SpeechCleanupSettings,
+        committedCache: inout LiveCommittedCache?
     ) -> (committed: String, volatile: String) {
         let joinedRaw: String
         if rawCommitted.isEmpty {
@@ -1240,17 +1283,43 @@ actor DictationCoordinator {
         if rawCommitted.isEmpty {
             return ("", cleanedCombined)
         }
+        let localeID = locale?.identifier
         if rawVolatile.isEmpty {
+            committedCache = LiveCommittedCache(
+                raw: rawCommitted,
+                targetBundleID: target.bundleIdentifier,
+                localeID: localeID,
+                cleanup: cleanup,
+                cleaned: cleanedCombined
+            )
             return (cleanedCombined, "")
         }
 
-        let cleanedCommitted = pipeline.processStreaming(
-            rawCommitted,
-            for: target,
-            locale: locale,
-            cleanupSettings: cleanup,
-            isStreamingPartial: true
-        )
+        let cleanedCommitted: String
+        if let cached = committedCache,
+           cached.raw == rawCommitted,
+           cached.targetBundleID == target.bundleIdentifier,
+           cached.localeID == localeID,
+           cached.cleanup == cleanup
+        {
+            cleanedCommitted = cached.cleaned
+        } else {
+            let computed = pipeline.processStreaming(
+                rawCommitted,
+                for: target,
+                locale: locale,
+                cleanupSettings: cleanup,
+                isStreamingPartial: true
+            )
+            committedCache = LiveCommittedCache(
+                raw: rawCommitted,
+                targetBundleID: target.bundleIdentifier,
+                localeID: localeID,
+                cleanup: cleanup,
+                cleaned: computed
+            )
+            cleanedCommitted = computed
+        }
         guard !cleanedCommitted.isEmpty else {
             return ("", cleanedCombined)
         }

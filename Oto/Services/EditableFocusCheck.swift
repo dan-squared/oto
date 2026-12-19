@@ -46,6 +46,69 @@ import Foundation
 import os
 import Synchronization
 
+/// Batched AX attribute reads: one cross-process IPC for several attributes
+/// (`AXUIElementCopyMultipleAttributeValues`) instead of one per attribute.
+/// Positions that error or are unsupported come back as `NSNull`.
+nonisolated enum AXBatchRead {
+    nonisolated static func values(_ element: AXUIElement, _ attributes: [String]) -> [Any] {
+        var raw: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(
+            element, attributes as CFArray, [], &raw
+        )
+        guard status == .success, let raw else {
+            // Some third-party AX servers only implement single-attribute reads;
+            // fall back cleanly so we never lose editable/smart-spacing detection.
+            if status == .notImplemented || status == .attributeUnsupported {
+                var fallback: [Any] = []
+                fallback.reserveCapacity(attributes.count)
+                for attr in attributes {
+                    var value: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(element, attr as CFString, &value) == .success,
+                       let value
+                    {
+                        fallback.append(value)
+                    } else {
+                        fallback.append(NSNull())
+                    }
+                }
+                return fallback
+            }
+            return [Any](repeating: NSNull(), count: attributes.count)
+        }
+        let array = raw as NSArray
+        var out: [Any] = []
+        out.reserveCapacity(attributes.count)
+        for index in 0..<attributes.count {
+            guard index < array.count else {
+                out.append(NSNull())
+                continue
+            }
+            let item = array[index]
+            if item is NSNull {
+                out.append(NSNull())
+                continue
+            }
+            let object = item as AnyObject
+            if CFGetTypeID(object) == AXValueGetTypeID() {
+                let axValue = unsafeDowncast(object, to: AXValue.self)
+                if AXValueGetType(axValue) == .axError {
+                    out.append(NSNull())
+                    continue
+                }
+            }
+            out.append(item)
+        }
+        return out
+    }
+
+    /// Extracts an `AXUIElement` from a batch result, checking the CF type ID.
+    nonisolated static func element(_ value: Any) -> AXUIElement? {
+        let object = value as AnyObject
+        guard CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
+        return unsafeDowncast(object, to: AXUIElement.self)
+    }
+}
+
 /// Verdict on whether keystrokes have somewhere to land.
 enum EditableFocus: Equatable, Sendable {
     /// A text-capable element holds focus — proceed.
@@ -260,35 +323,38 @@ enum EditableFocus: Equatable, Sendable {
     /// `AXGroup` composers continue to fail open via `classify()`.
     nonisolated static func webContentHidesEditable(element: AXUIElement) -> Bool {
         AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
-        for attr in [kAXEditableAncestorAttribute as String, "AXHighestEditableAncestor"] {
-            var ancestor: CFTypeRef?
-            if AXUIElementCopyAttributeValue(
-                element, attr as CFString, &ancestor
-            ) == .success,
-                let raw = ancestor, CFGetTypeID(raw) == AXUIElementGetTypeID()
-            {
+        let batch = AXBatchRead.values(element, [
+            kAXRoleAttribute,
+            kAXEditableAncestorAttribute as String,
+            "AXHighestEditableAncestor",
+            "AXIsEditable",
+        ])
+        for index in 1...2 {
+            let value = batch[index] as AnyObject
+            if CFGetTypeID(value) == AXUIElementGetTypeID() {
                 return true
             }
         }
-        var isEditableRaw: CFTypeRef?
-        if AXUIElementCopyAttributeValue(
-            element, "AXIsEditable" as CFString, &isEditableRaw
-        ) == .success,
-            let number = isEditableRaw as? NSNumber,
-            number.boolValue
-        {
+        if let number = batch[3] as? NSNumber, number.boolValue {
             return true
         }
-        guard role(of: element) == kAXButtonRole as String else {
+        guard (batch[0] as? String) == kAXButtonRole as String else {
             return false
         }
-        var current = parent(of: element)
+        // Walk ancestors one batched IPC per hop (role + parent together).
+        let first = AXBatchRead.values(element, [kAXParentAttribute])
+        var current = AXBatchRead.element(first[0])
         var hops = 0
         while let node = current, hops < 24 {
-            if isWebContentRole(role(of: node)) {
+            AXUIElementSetMessagingTimeout(node, axTimeoutSeconds)
+            let values = AXBatchRead.values(node, [
+                kAXParentAttribute,
+                kAXRoleAttribute,
+            ])
+            if isWebContentRole(values[1] as? String) {
                 return true
             }
-            current = parent(of: node)
+            current = AXBatchRead.element(values[0])
             hops += 1
         }
         return false
@@ -390,27 +456,6 @@ enum EditableFocus: Equatable, Sendable {
             return true
         }
         return false
-    }
-
-    nonisolated fileprivate static func role(of element: AXUIElement) -> String? {
-        AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element, kAXRoleAttribute as CFString, &value
-        ) == .success else { return nil }
-        return value as? String
-    }
-
-    nonisolated fileprivate static func parent(of element: AXUIElement) -> AXUIElement? {
-        AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element, kAXParentAttribute as CFString, &value
-        ) == .success,
-            let raw = value,
-            CFGetTypeID(raw) == AXUIElementGetTypeID()
-        else { return nil }
-        return unsafeDowncast(raw, to: AXUIElement.self)
     }
 }
 
@@ -589,15 +634,19 @@ struct LiveFocusCheck: FocusChecking {
         }
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, EditableFocus.axTimeoutSeconds)
-        let wide = readFocusedElement(
-            systemWide, source: .systemWide, pid: pid, bundleID: bundle
+        let wideDetailed = readFocusedElementDetailed(
+            systemWide, source: .systemWide, pid: pid, bundleID: bundle,
+            allowWake: true, reuse: nil
         )
+        let wide = wideDetailed.read
         if wide.verdict == .editable || wide.verdict == .secureField { return wide }
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, EditableFocus.axTimeoutSeconds)
-        let app = readFocusedElement(
-            appElement, source: .app, pid: pid, bundleID: bundle
-        )
+        let reuse = wideDetailed.element.map { (element: $0, read: wide) }
+        let app = readFocusedElementDetailed(
+            appElement, source: .app, pid: pid, bundleID: bundle,
+            allowWake: false, reuse: reuse
+        ).read
         if app.verdict == .editable || app.verdict == .secureField { return app }
         // Shape D trail: the two reads disagreeing is the one thing that
         // explains a divert when the system-wide read looked innocent. Log
@@ -621,13 +670,27 @@ struct LiveFocusCheck: FocusChecking {
     nonisolated static func readFocusedElement(
         _ root: AXUIElement, source: FocusSource, pid: pid_t, bundleID: String?
     ) -> FocusRead {
+        readFocusedElementDetailed(
+            root, source: source, pid: pid, bundleID: bundleID,
+            allowWake: true, reuse: nil
+        ).read
+    }
+
+    private nonisolated static func readFocusedElementDetailed(
+        _ root: AXUIElement,
+        source: FocusSource,
+        pid: pid_t,
+        bundleID: String?,
+        allowWake: Bool,
+        reuse: (element: AXUIElement, read: FocusRead)?
+    ) -> (read: FocusRead, element: AXUIElement?) {
         AXUIElementSetMessagingTimeout(root, EditableFocus.axTimeoutSeconds)
         var focused: CFTypeRef?
         var focusError = AXUIElementCopyAttributeValue(
             root, kAXFocusedUIElementAttribute as CFString, &focused
         )
         var justWokeTree = false
-        if focusError == .noValue, pid > 0, !VoidShells.isVoidShell(bundleID: bundleID) {
+        if allowWake, focusError == .noValue, pid > 0, !VoidShells.isVoidShell(bundleID: bundleID) {
             let appEl = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(appEl, EditableFocus.axTimeoutSeconds)
             let manualErr = AXUIElementSetAttributeValue(
@@ -638,7 +701,12 @@ struct LiveFocusCheck: FocusChecking {
             )
             if manualErr == .success || enhancedErr == .success {
                 justWokeTree = true
-                Thread.sleep(forTimeInterval: 0.05)
+                // Never block @MainActor with a synchronous settle sleep;
+                // off-main the single 50 ms settle is still allowed once per
+                // liveRead (the app-level read passes allowWake: false).
+                if !Thread.isMainThread {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
             }
             focusError = AXUIElementCopyAttributeValue(
                 root, kAXFocusedUIElementAttribute as CFString, &focused
@@ -648,18 +716,21 @@ struct LiveFocusCheck: FocusChecking {
             let liveWithoutFocus = (focusError == .noValue && !VoidShells.isVoidShell(bundleID: bundleID))
                 ? EditableFocus.appHasLiveAXWithoutFocus(pid: pid, onlyWhenWindowless: justWokeTree)
                 : false
-            return FocusRead(
-                verdict: EditableFocus.verdictForFocusError(
-                    focusError,
-                    bundleID: bundleID,
-                    appHasLiveAXWithoutFocus: liveWithoutFocus
+            return (
+                FocusRead(
+                    verdict: EditableFocus.verdictForFocusError(
+                        focusError,
+                        bundleID: bundleID,
+                        appHasLiveAXWithoutFocus: liveWithoutFocus
+                    ),
+                    axError: focusError,
+                    source: source
                 ),
-                axError: focusError,
-                source: source
+                nil
             )
         }
         guard let raw = focused, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
-            return FocusRead(verdict: .unknown, source: source)
+            return (FocusRead(verdict: .unknown, source: source), nil)
         }
         // Safe: type ID verified above (conditional casts are trivially true
         // for CF types; unconditional `as` is unexpressible).
@@ -670,19 +741,35 @@ struct LiveFocusCheck: FocusChecking {
             guard AXUIElementGetPid(element, &owner) == .success, owner == pid else {
                 // Focus lives in another app: ambiguity, not a void — the
                 // frontmostPID race guard owns that failure mode.
-                return FocusRead(verdict: .unknown, source: source)
+                return (FocusRead(verdict: .unknown, source: source), nil)
             }
+        }
+        if let reuse, CFEqual(reuse.element, element) {
+            // Same AX element again (system-wide read already described it):
+            // reuse the role/editable result instead of re-querying it.
+            let known = reuse.read
+            let read = FocusRead(
+                verdict: known.verdict,
+                axError: known.axError,
+                hasSelectedText: known.hasSelectedText,
+                role: known.role,
+                source: source
+            )
+            return (read, element)
         }
         var roleRaw: CFTypeRef?
         let roleError = AXUIElementCopyAttributeValue(
             element, kAXRoleAttribute as CFString, &roleRaw
         )
         guard roleError == .success else {
-            return FocusRead(
-                verdict: .unknown,
-                axError: roleError,
-                hasSelectedText: selectedTextPresent(element: element),
-                source: source
+            return (
+                FocusRead(
+                    verdict: .unknown,
+                    axError: roleError,
+                    hasSelectedText: selectedTextPresent(element: element),
+                    source: source
+                ),
+                element
             )
         }
         let role = roleRaw as? String
@@ -694,11 +781,14 @@ struct LiveFocusCheck: FocusChecking {
                 publishesCaret: true,
                 hasEditableSignal: true
             )
-            return FocusRead(
-                verdict: verdict,
-                hasSelectedText: true,
-                role: role,
-                source: source
+            return (
+                FocusRead(
+                    verdict: verdict,
+                    hasSelectedText: true,
+                    role: role,
+                    source: source
+                ),
+                element
             )
         }
         let editableSignal = EditableFocus.hasPositiveEditableSignal(element: element, role: role)
@@ -716,11 +806,14 @@ struct LiveFocusCheck: FocusChecking {
         if verdict == .unknown, VoidShells.isVoidShell(bundleID: bundleID) {
             verdict = .noField
         }
-        return FocusRead(
-            verdict: verdict,
-            hasSelectedText: publishesCaret,
-            role: role,
-            source: source
+        return (
+            FocusRead(
+                verdict: verdict,
+                hasSelectedText: publishesCaret,
+                role: role,
+                source: source
+            ),
+            element
         )
     }
 

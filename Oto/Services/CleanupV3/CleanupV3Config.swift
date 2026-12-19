@@ -292,6 +292,14 @@ nonisolated struct CleanupV3Logits: Equatable, Sendable {
     }
 
     static func fromHeads(_ heads: [[Float]], count: Int) throws -> [CleanupV3Logits] {
+        try fromHeads(heads, count: count, at: Array(0..<count))
+    }
+
+    /// Decode only the requested token positions (e.g. word-first tokens) while
+    /// still validating the full head buffers exactly as `fromHeads` does.
+    static func fromHeads(
+        _ heads: [[Float]], count: Int, at positions: [Int]
+    ) throws -> [CleanupV3Logits] {
         guard heads.count == 5 else {
             throw CleanupV3Config.ConfigError.invalid("cleanup v3 head dimensions or values are invalid")
         }
@@ -300,10 +308,13 @@ nonisolated struct CleanupV3Logits: Equatable, Sendable {
                 throw CleanupV3Config.ConfigError.invalid("cleanup v3 head dimensions or values are invalid")
             }
         }
+        guard positions.allSatisfy({ $0 >= 0 && $0 < count }) else {
+            throw CleanupV3Config.ConfigError.invalid("cleanup v3 head token position out of bounds")
+        }
         func row(_ head: [Float], _ i: Int, _ width: Int) -> [Float] {
             Array(head[(i * width)..<((i + 1) * width)])
         }
-        return (0..<count).map { i in
+        return positions.map { i in
             CleanupV3Logits(
                 action: row(heads[0], i, 15),
                 left: row(heads[1], i, 64),

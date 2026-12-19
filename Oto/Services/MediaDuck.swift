@@ -347,9 +347,9 @@ final class MediaDuck: MediaDucking {
         defaults: UserDefaults = .standard,
         containerPreferences: [String: Any]? = nil
     ) {
+        guard defaults.object(forKey: MediaDuckSettings.crashedKey) == nil else { return }
         let source = containerPreferences ?? Self.sandboxContainerPreferences()
-        guard defaults.object(forKey: MediaDuckSettings.crashedKey) == nil,
-              let source,
+        guard let source,
               (source[MediaDuckSettings.crashedKey] as? Bool) == true
         else { return }
         for key in [

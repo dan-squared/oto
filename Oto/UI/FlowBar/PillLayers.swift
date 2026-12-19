@@ -226,16 +226,6 @@ final class PillContentView: NSView {
     /// the glass's own outer edge exactly where the capsule touches the
     /// bounds (the "it is clipped" report, 2026-11-01).
     private let inkMask = CAShapeLayer()
-    /// Border eraser: NSGlassEffectView draws its own edge/border at the
-    /// cornerRadius silhouette. This mask clips the glass's layer output to
-    /// a capsule inset by `glassBorderClip`, cutting the system border off
-    /// on every side so the pill reads as pure frosted glass with no drawn
-    /// outline. Consistent on all four sides by construction (one mask,
-    /// one inset).
-    private let glassMask = CAShapeLayer()
-    /// How far the glass mask is inset from the glass frame. 0.5 pt clips
-    /// the system border (~1 pt) while losing almost no frost at the edge.
-    nonisolated static let glassBorderClip: CGFloat = 0.5
     /// Whether the ramp is currently carrying the colour alone (Reduce
     /// Transparency). Nil until the first applyChrome; drives a one-shot
     /// colour swap, never a per-render set (which would re-animate).
@@ -265,15 +255,17 @@ final class PillContentView: NSView {
     private var displayedHeight: CGFloat = VisualizerMath.pillHeight
     private var targetWidth: CGFloat = 0
     private var targetHeight: CGFloat = VisualizerMath.pillHeight
-    private var morphStartWidth: CGFloat = 0
-    private var morphStartHeight: CGFloat = VisualizerMath.pillHeight
-    private var morphStartTime: CFTimeInterval = 0
+    private var widthVelocity: CGFloat = 0
+    private var heightVelocity: CGFloat = 0
+    private var lastMorphTimestamp: CFTimeInterval = 0
     private var morphLink: CADisplayLink?
     /// Screen slot anchor used inside the fixed-height panel canvas: `.top`
     /// pins the glass capsule to the top edge of `bounds` so streaming expands
     /// downward; `.bottom` pins to `y = 0` so streaming expands upward.
     var anchorPosition: FlowBarPosition = .top
-    nonisolated static let widthMorphDuration: CFTimeInterval = 0.20
+    /// Critically damped spring response (seconds, ζ = 1.0 — zero overshoot,
+    /// C¹ velocity continuity across rapid streaming width/height retargets).
+    nonisolated static let morphSpringResponse: CFTimeInterval = 0.22
     private var currentVisual: PillVisual?
     /// Render-server motion state (v5): the chase glide and the work shine
     /// are CAAnimations interpolating on the render server — zero per-frame
@@ -508,15 +500,19 @@ final class PillContentView: NSView {
         CATransaction.commit()
     }
 
+    private var lastChromeSize: CGSize = .zero
+
     /// Capsule silhouettes, one path source: the scrim (inset, so its dark
-    /// edge can never land on the rim), the body ramp's mask, the ink's
-    /// cage mask, and the glass border-eraser mask. All four are built from
-    /// `glass.bounds` on the same frame so they can never disagree.
+    /// edge can never land on the rim), the body ramp's mask, and the ink's
+    /// cage mask. All three are built from `glass.bounds` on the same frame
+    /// so they can never disagree.
     private func syncChromePaths() {
         let w = glass.bounds.width
         let h = glass.bounds.height
         guard w > 0, h > 0 else { return }
         let size = CGSize(width: w, height: h)
+        guard size != lastChromeSize else { return }
+        lastChromeSize = size
         let radius = VisualizerMath.pillCornerRadius(forHeight: h)
         let capsule = CGPath(
             roundedRect: CGRect(origin: .zero, size: size),
@@ -526,27 +522,12 @@ final class PillContentView: NSView {
         capsuleMask.path = capsule
         inkMask.frame = CGRect(origin: .zero, size: size)
         inkMask.path = capsule
-        syncGlassMask()
         let inset = PillChrome.scrimInset
         let inner = CGSize(width: max(0, w - inset * 2), height: max(0, h - inset * 2))
         let innerRadius = max(0, min(inner.height / 2, radius - inset))
         bg.path = CGPath(
             roundedRect: CGRect(x: inset, y: inset, width: inner.width, height: inner.height),
             cornerWidth: innerRadius, cornerHeight: innerRadius, transform: nil
-        )
-    }
-
-    private func syncGlassMask() {
-        let w = glass.bounds.width
-        let h = glass.bounds.height
-        let size = CGSize(width: w, height: h)
-        let clip = Self.glassBorderClip
-        let clipped = CGSize(width: max(0, w - clip * 2), height: max(0, h - clip * 2))
-        let radius = max(0, min(clipped.height / 2, VisualizerMath.pillCornerRadius(forHeight: h) - clip))
-        glassMask.frame = CGRect(origin: .zero, size: size)
-        glassMask.path = CGPath(
-            roundedRect: CGRect(x: clip, y: clip, width: clipped.width, height: clipped.height),
-            cornerWidth: radius, cornerHeight: radius, transform: nil
         )
     }
 
@@ -602,11 +583,19 @@ final class PillContentView: NSView {
         } else if currentVisual == .streaming {
             let padX = StreamingCaptionLayout.horizontalPadding
             let padY = StreamingCaptionLayout.verticalPadding
+            // Size the caption view to the target capsule dimensions so text
+            // never re-wraps mid-morph; pin its TOP edge to `h - padY` in
+            // non-flipped `ink` coordinates so line 1 stays anchored 12 pt
+            // below the top rim and never clips during 1->2->3 line expansion.
+            let layoutW = targetWidth > 0 ? targetWidth : width
+            let layoutH = targetHeight > 0 ? targetHeight : h
+            let captionW = max(0, layoutW - padX * 2)
+            let captionH = max(0, layoutH - padY * 2)
             let captionRect = CGRect(
                 x: padX,
-                y: padY,
-                width: max(0, width - padX * 2),
-                height: max(0, h - padY * 2)
+                y: h - padY - captionH,
+                width: captionW,
+                height: captionH
             )
             if streamingCaption.frame != captionRect {
                 streamingCaption.frame = captionRect
@@ -663,12 +652,11 @@ final class PillContentView: NSView {
             return
         }
         guard abs(width - targetWidth) >= 0.5 || abs(height - targetHeight) >= 0.5 else { return }
-        morphStartWidth = displayedWidth
-        morphStartHeight = displayedHeight
         targetWidth = width
         targetHeight = height
-        morphStartTime = CACurrentMediaTime()
+        layoutChrome()
         if morphLink == nil {
+            lastMorphTimestamp = CACurrentMediaTime()
             let linkTarget = WeakMorphLinkTarget(owner: self)
             let link = displayLink(target: linkTarget, selector: #selector(WeakMorphLinkTarget.tick(_:)))
             link.add(to: .main, forMode: .common)
@@ -677,24 +665,45 @@ final class PillContentView: NSView {
     }
 
     fileprivate func stepWidthMorph(_ link: CADisplayLink) {
-        let elapsed = max(0, link.timestamp - morphStartTime)
-        let t = min(1, elapsed / Self.widthMorphDuration)
-        // Cubic ease-out: snappy launch, silky settle, zero overshoot clipping.
-        let eased = 1 - pow(1 - t, 3)
-        displayedWidth = morphStartWidth + (targetWidth - morphStartWidth) * eased
-        displayedHeight = morphStartHeight + (targetHeight - morphStartHeight) * eased
-        layoutChrome()
-        if t >= 1 {
+        let now = link.timestamp
+        let dt = lastMorphTimestamp > 0
+            ? min(1.0 / 30.0, max(1.0 / 240.0, now - lastMorphTimestamp))
+            : (1.0 / 60.0)
+        lastMorphTimestamp = now
+
+        // Exact analytical critically damped spring (ζ = 1.0, zero overshoot):
+        // preserves continuous velocity when targets retarget mid-flight as
+        // streaming words arrive.
+        let omega = CGFloat(2.0 * Double.pi / Self.morphSpringResponse)
+        let dtCG = CGFloat(dt)
+        let decay = exp(-omega * dtCG)
+
+        let dx = displayedWidth - targetWidth
+        let nextDx = (dx + (widthVelocity + omega * dx) * dtCG) * decay
+        widthVelocity = (widthVelocity - (widthVelocity + omega * dx) * omega * dtCG) * decay
+        displayedWidth = targetWidth + nextDx
+
+        let dy = displayedHeight - targetHeight
+        let nextDy = (dy + (heightVelocity + omega * dy) * dtCG) * decay
+        heightVelocity = (heightVelocity - (heightVelocity + omega * dy) * omega * dtCG) * decay
+        displayedHeight = targetHeight + nextDy
+
+        let widthSettled = abs(displayedWidth - targetWidth) < 0.25 && abs(widthVelocity) < 0.5
+        let heightSettled = abs(displayedHeight - targetHeight) < 0.25 && abs(heightVelocity) < 0.5
+        if widthSettled && heightSettled {
             displayedWidth = targetWidth
             displayedHeight = targetHeight
             stopWidthMorph()
-            layoutChrome()
         }
+        layoutChrome()
     }
 
     private func stopWidthMorph() {
         morphLink?.invalidate()
         morphLink = nil
+        widthVelocity = 0
+        heightVelocity = 0
+        lastMorphTimestamp = 0
     }
 
     // MARK: - Render (cheap property sets; fades ride the render server)
@@ -1249,7 +1258,8 @@ final class PillContentView: NSView {
             && bg.superlayer === ink.layer
     }
     func streamingCaptionVisible() -> Bool { !streamingCaption.isHidden }
-    func streamingBlurEnabled() -> Bool { streamingCaption.volatileBlurEnabled }
+    func streamingRevealAnimating() -> Bool { streamingCaption.revealAnimating }
+    func streamingCaptionFrame() -> CGRect { streamingCaption.frame }
     func streamingCommittedText() -> String { streamingCaption.visibleCommittedText }
     func streamingVolatileText() -> String { streamingCaption.visibleVolatileText }
     func streamingCaretVisible() -> Bool { streamingCaption.caretVisible }

@@ -260,9 +260,11 @@ final class HIDEventMonitor {
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let flags = event.flags
 
-        let outcome = state.withLock { s in
-            s.process(type: type, keyCode: keyCode, isRepeat: isRepeat, flags: flags)
+        let (outcome, hasHeld) = state.withLock { s in
+            let res = s.process(type: type, keyCode: keyCode, isRepeat: isRepeat, flags: flags)
+            return (res, s.hasAnyHeldModifier)
         }
+        syncWatchdog(active: hasHeld)
 
         switch outcome {
         case .routed(let decision, let triggerEscape):
@@ -311,9 +313,10 @@ final class HIDEventMonitor {
     /// on the background `CFRunLoop` thread. Deduplicates cleanly against
     /// `CGEventTap` via `ModifierHoldState`'s idempotent `isDown` guard.
     fileprivate nonisolated func handleHIDFn(isDown: Bool) {
-        let outcome = state.withLock { s in
-            s.processHIDFn(isDown: isDown)
+        let (outcome, hasHeld) = state.withLock { s in
+            (s.processHIDFn(isDown: isDown), s.hasAnyHeldModifier)
         }
+        syncWatchdog(active: hasHeld)
         switch outcome {
         case .none:
             break
@@ -332,6 +335,12 @@ final class HIDEventMonitor {
         }
     }
 
+    /// Arms the 150 ms watchdog timer only while a modifier hold is active;
+    /// removes it from the run loop once no hold is down (zero idle wakeups).
+    fileprivate nonisolated func syncWatchdog(active: Bool) {
+        lifetime.setWatchdogActive(active)
+    }
+
     /// Stale-hold watchdog (borrowed from Hex): periodically checks live
     /// WindowServer + HID modifier flags ONLY when a modifier hold is
     /// currently marked `isDown`. If BOTH `.combinedSessionState` and
@@ -340,13 +349,15 @@ final class HIDEventMonitor {
     /// when macOS swallows a release event.
     fileprivate nonisolated func reconcilePhysicalModifierState() {
         let hasHeld = state.withLock { $0.hasAnyHeldModifier }
+        syncWatchdog(active: hasHeld)
         guard hasHeld else { return }
 
         let combined = CGEventSource.flagsState(.combinedSessionState)
         let hid = CGEventSource.flagsState(.hidSystemState)
-        let releases = state.withLock { s in
-            s.reconcileStaleHolds(combinedFlags: combined, hidFlags: hid)
+        let (releases, stillHeld) = state.withLock { s in
+            (s.reconcileStaleHolds(combinedFlags: combined, hidFlags: hid), s.hasAnyHeldModifier)
         }
+        syncWatchdog(active: stillHeld)
         guard !releases.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
@@ -814,6 +825,7 @@ private nonisolated struct MonitorState: Sendable {
     /// as combination use, returning ALL slots that transitioned on this input
     /// in deterministic `ShortcutSlot.allCases` order.
     private mutating func markAllHoldsCombinationUse(flags: CGEventFlags) -> [ShortcutSlot] {
+        guard slotHolds.values.contains(where: { $0.isDown }) else { return [] }
         var transitioned: [ShortcutSlot] = []
         for slot in ShortcutSlot.allCases {
             guard let entry = holdSlots.first(where: { $0.value == slot }) else { continue }
@@ -1054,6 +1066,28 @@ nonisolated final class TapLifetime: Sendable {
         var thread: Thread?
         var stoppedSemaphore: DispatchSemaphore?
         var callbackBox: TapCallbackBox?
+        var watchdog: CFRunLoopTimer?
+        var watchdogArmed = false
+    }
+
+    /// Adds or removes the stale-hold watchdog timer from the tap run loop.
+    /// Called only on the tap's background run loop thread.
+    fileprivate func setWatchdogActive(_ active: Bool) {
+        let work: ((CFRunLoop, CFRunLoopTimer))? = handles.withLock { h in
+            guard h.watchdogArmed != active,
+                  let runLoop = h.runLoop,
+                  let watchdog = h.watchdog
+            else { return nil }
+            h.watchdogArmed = active
+            return (runLoop, watchdog)
+        }
+        guard let (runLoop, watchdog) = work else { return }
+        if active {
+            CFRunLoopTimerSetNextFireDate(watchdog, CFAbsoluteTimeGetCurrent() + 0.15)
+            CFRunLoopAddTimer(runLoop, watchdog, .commonModes)
+        } else {
+            CFRunLoopRemoveTimer(runLoop, watchdog, .commonModes)
+        }
     }
 
     private let handles = Mutex(Handles())
@@ -1088,6 +1122,8 @@ nonisolated final class TapLifetime: Sendable {
                     h.thread = nil
                     h.stoppedSemaphore = nil
                     h.callbackBox = nil
+                    h.watchdog = nil
+                    h.watchdogArmed = false
                 }
                 stopped.signal()
             }
@@ -1167,15 +1203,13 @@ nonisolated final class TapLifetime: Sendable {
                 },
                 &timerCtx
             )
-            if let watchdog {
-                CFRunLoopAddTimer(runLoop, watchdog, .commonModes)
-            }
-
             self?.handles.withLock { h in
                 h.tap = tap
                 h.runLoop = runLoop
                 h.stoppedSemaphore = stopped
                 h.callbackBox = box
+                h.watchdog = watchdog
+                h.watchdogArmed = false
             }
             // Signal readiness from INSIDE the running CFRunLoop so uninstall()
             // can never call CFRunLoopStop(runLoop) before CFRunLoopRun() begins
@@ -1192,6 +1226,10 @@ nonisolated final class TapLifetime: Sendable {
             if let watchdog {
                 CFRunLoopRemoveTimer(runLoop, watchdog, .commonModes)
                 CFRunLoopTimerInvalidate(watchdog)
+            }
+            self?.handles.withLock { h in
+                h.watchdog = nil
+                h.watchdogArmed = false
             }
             CFRunLoopRemoveSource(runLoop, source, .commonModes)
             CFRunLoopSourceInvalidate(source)

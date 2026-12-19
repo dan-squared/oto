@@ -88,6 +88,7 @@ nonisolated enum CleanupV3Clock {
     }
 
     private static func clockTime(beforeLead: String, lead: String, word: String, next: String) -> String? {
+        guard word.utf8.contains(0x2E) else { return nil }
         let nsWord = word as NSString
         guard let found = clockDotRegex.firstMatch(
             in: word,
@@ -127,8 +128,17 @@ nonisolated enum CleanupV3Clock {
     }
 
     static func clockTimes(_ words: inout [String]) {
+        // Fast skip: if no word contains an ASCII digit, neither militaryTime
+        // nor clockTime can ever match.
+        let hasAnyDigit = words.contains { word in
+            word.utf8.contains { $0 >= 0x30 && $0 <= 0x39 }
+        }
+        guard hasAnyDigit else { return }
+
         let read = words
         for at in words.indices {
+            let word = read[at]
+            guard word.utf8.contains(where: { $0 >= 0x30 && $0 <= 0x39 }) else { continue }
             var lead = at >= 1 ? read[at - 1] : ""
             var beforeLead = at >= 2 ? read[at - 2] : ""
             if !lead.isEmpty && endsSentence(lead) {
@@ -142,8 +152,8 @@ nonisolated enum CleanupV3Clock {
                 lead: lead,
                 next: next,
                 following: following
-            ) ? militaryTime(read[at], anchored: isTimeAnchor(next: next, following: following)) : nil
-            if let written = military ?? clockTime(beforeLead: beforeLead, lead: lead, word: read[at], next: next) {
+            ) ? militaryTime(word, anchored: isTimeAnchor(next: next, following: following)) : nil
+            if let written = military ?? clockTime(beforeLead: beforeLead, lead: lead, word: word, next: next) {
                 words[at] = written
             }
         }

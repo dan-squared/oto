@@ -66,71 +66,222 @@ nonisolated struct CleanupV3CRF: Equatable, Sendable, Decodable {
         }
     }
 
+    static let sharedSpanCRF: CleanupV3CRF = CleanupV3CRF.spanCRF()
+
+    /// Precomputed sparse finite-edge table built once per CRF decode call
+    /// (flat contiguous arrays, zero inner-loop heap allocations).
+    private struct SparseEdges {
+        let n: Int
+        let flatTrans: [Double]
+        /// For each target state `j`, the list of predecessor states `i` with finite `trans[i][j]`.
+        let preds: [[Int]]
+        /// For each source state `i`, the list of successor states `j` with finite `trans[i][j]`.
+        let succs: [[Int]]
+
+        init(trans: [[Double]], n: Int) {
+            self.n = n
+            var flat = [Double](repeating: -.infinity, count: n * n)
+            var preds = [[Int]](repeating: [], count: n)
+            var succs = [[Int]](repeating: [], count: n)
+            for i in 0..<n {
+                let row = trans[i]
+                let rowBase = i * n
+                for j in 0..<n {
+                    let w = row[j]
+                    flat[rowBase + j] = w
+                    if w != -.infinity {
+                        preds[j].append(i)
+                        succs[i].append(j)
+                    }
+                }
+            }
+            self.flatTrans = flat
+            self.preds = preds
+            self.succs = succs
+        }
+    }
+
     func viterbi(_ emissions: [[Float]]) -> [Int] {
         guard !emissions.isEmpty else { return [] }
         let n = start.count
-        var prev = (0..<n).map { j in start[j] + Double(emissions[0][j]) }
-        var back = [[Int]](repeating: [Int](repeating: 0, count: n), count: emissions.count)
+        let edges = SparseEdges(trans: trans, n: n)
+        return viterbi(emissions, edges: edges)
+    }
 
-        for t in 1..<emissions.count {
+    private func viterbi(_ emissions: [[Float]], edges: SparseEdges) -> [Int] {
+        let count = emissions.count
+        let n = edges.n
+        var prev = [Double](repeating: -.infinity, count: n)
+        var next = [Double](repeating: -.infinity, count: n)
+        let row0 = emissions[0]
+        for j in 0..<n {
+            prev[j] = start[j] + Double(row0[j])
+        }
+        var back = [Int](repeating: 0, count: count * n)
+
+        let flatTrans = edges.flatTrans
+        let preds = edges.preds
+        for t in 1..<count {
             let row = emissions[t]
-            var next = [Double](repeating: -.infinity, count: n)
+            let backBase = t * n
             for j in 0..<n {
-                let from = Self.argmax((0..<n).map { i in prev[i] + trans[i][j] })
-                back[t][j] = from
-                next[j] = prev[from] + trans[from][j] + Double(row[j])
+                var bestIndex = 0
+                var bestValue = -Double.infinity
+                for i in preds[j] {
+                    let candidate = prev[i] + flatTrans[i * n + j]
+                    if candidate > bestValue {
+                        bestValue = candidate
+                        bestIndex = i
+                    }
+                }
+                back[backBase + j] = bestIndex
+                next[j] = bestValue + Double(row[j])
             }
-            prev = next
+            swap(&prev, &next)
         }
 
-        var path = [Int](repeating: 0, count: emissions.count)
-        let last = path.count - 1
-        path[last] = Self.argmax((0..<n).map { i in prev[i] + end[i] })
+        var path = [Int](repeating: 0, count: count)
+        let last = count - 1
+        var bestLast = 0
+        var bestLastValue = -Double.infinity
+        for i in 0..<n {
+            let candidate = prev[i] + end[i]
+            if candidate > bestLastValue {
+                bestLastValue = candidate
+                bestLast = i
+            }
+        }
+        path[last] = bestLast
         for t in stride(from: last, through: 1, by: -1) {
-            path[t - 1] = back[t][path[t]]
+            path[t - 1] = back[t * n + path[t]]
         }
         return path
     }
 
-    private func forward(_ row: [Float], prev: [Double], deleted: Bool) -> [Double] {
-        let n = start.count
-        return (0..<n).map { j in
+    @inline(__always)
+    private func forwardStep(
+        _ row: [Float],
+        prev: [Double],
+        prevOffset: Int,
+        out: inout [Double],
+        outOffset: Int,
+        edges: SparseEdges,
+        deleted: Bool
+    ) {
+        let n = edges.n
+        let flatTrans = edges.flatTrans
+        let preds = edges.preds
+        for j in 0..<n {
             if deleted && j == 0 {
-                return -.infinity
+                out[outOffset + j] = -.infinity
+                continue
             }
-            return Double(row[j]) + Self.lse((0..<n).map { i in prev[i] + trans[i][j] })
+            let predList = preds[j]
+            var m = -Double.infinity
+            for i in predList {
+                let v = prev[prevOffset + i] + flatTrans[i * n + j]
+                if v > m { m = v }
+            }
+            if m == -.infinity {
+                out[outOffset + j] = -.infinity
+            } else {
+                var sum = 0.0
+                for i in predList {
+                    let v = prev[prevOffset + i] + flatTrans[i * n + j]
+                    if v != -.infinity {
+                        sum += exp(v - m)
+                    }
+                }
+                out[outOffset + j] = Double(row[j]) + m + log(sum)
+            }
         }
     }
 
     func gated(_ emissions: [[Float]], floor: Double) -> [Int] {
-        var path = viterbi(emissions)
-        guard !path.isEmpty else { return path }
-        let count = path.count
+        guard !emissions.isEmpty else { return [] }
+        let count = emissions.count
         let n = start.count
+        let edges = SparseEdges(trans: trans, n: n)
+        var path = viterbi(emissions, edges: edges)
+        guard !path.isEmpty else { return path }
 
-        var alpha = [[Double]](repeating: [Double](repeating: -.infinity, count: n), count: count)
-        alpha[0] = (0..<n).map { j in start[j] + Double(emissions[0][j]) }
+        var alpha = [Double](repeating: -.infinity, count: count * n)
+        let row0 = emissions[0]
+        for j in 0..<n {
+            alpha[j] = start[j] + Double(row0[j])
+        }
         for t in 1..<count {
-            alpha[t] = forward(emissions[t], prev: alpha[t - 1], deleted: false)
+            forwardStep(
+                emissions[t],
+                prev: alpha,
+                prevOffset: (t - 1) * n,
+                out: &alpha,
+                outOffset: t * n,
+                edges: edges,
+                deleted: false
+            )
         }
 
-        var beta = [[Double]](repeating: [Double](repeating: -.infinity, count: n), count: count)
-        beta[count - 1] = end
+        var beta = [Double](repeating: -.infinity, count: count * n)
+        let lastBase = (count - 1) * n
+        for i in 0..<n {
+            beta[lastBase + i] = end[i]
+        }
+        let flatTrans = edges.flatTrans
+        let succs = edges.succs
         if count >= 2 {
+            var nextTerm = [Double](repeating: -.infinity, count: n)
             for t in stride(from: count - 2, through: 0, by: -1) {
-                beta[t] = (0..<n).map { i in
-                    Self.lse((0..<n).map { j in
-                        trans[i][j] + Double(emissions[t + 1][j]) + beta[t + 1][j]
-                    })
+                let nextRow = emissions[t + 1]
+                let nextBetaBase = (t + 1) * n
+                for j in 0..<n {
+                    nextTerm[j] = Double(nextRow[j]) + beta[nextBetaBase + j]
+                }
+                let currBase = t * n
+                for i in 0..<n {
+                    let succList = succs[i]
+                    let rowBase = i * n
+                    var m = -Double.infinity
+                    for j in succList {
+                        let v = flatTrans[rowBase + j] + nextTerm[j]
+                        if v > m { m = v }
+                    }
+                    if m == -.infinity {
+                        beta[currBase + i] = -.infinity
+                    } else {
+                        var sum = 0.0
+                        for j in succList {
+                            let v = flatTrans[rowBase + j] + nextTerm[j]
+                            if v != -.infinity {
+                                sum += exp(v - m)
+                            }
+                        }
+                        beta[currBase + i] = m + log(sum)
+                    }
                 }
             }
         }
 
-        let z = Self.lse((0..<n).map { i in alpha[count - 1][i] + end[i] })
+        var zMax = -Double.infinity
+        for i in 0..<n {
+            let v = alpha[lastBase + i] + end[i]
+            if v > zMax { zMax = v }
+        }
+        guard zMax.isFinite else {
+            return [Int](repeating: 0, count: count)
+        }
+        var zSum = 0.0
+        for i in 0..<n {
+            let v = alpha[lastBase + i] + end[i]
+            if v != -.infinity { zSum += exp(v - zMax) }
+        }
+        let z = zMax + log(zSum)
         guard z.isFinite else {
             return [Int](repeating: 0, count: count)
         }
 
+        var restricted = [Double](repeating: -.infinity, count: n)
+        var restrictedNext = [Double](repeating: -.infinity, count: n)
         var a = 0
         while a < count {
             if path[a] == 0 {
@@ -141,14 +292,40 @@ nonisolated struct CleanupV3CRF: Equatable, Sendable, Decodable {
             while b < count && path[b] != 0 {
                 b += 1
             }
-            var restricted = alpha[a]
+            let aBase = a * n
+            for j in 0..<n { restricted[j] = alpha[aBase + j] }
             restricted[0] = -.infinity
             if a + 1 < b {
-                for row in emissions[(a + 1)..<b] {
-                    restricted = forward(row, prev: restricted, deleted: true)
+                for t in (a + 1)..<b {
+                    forwardStep(
+                        emissions[t],
+                        prev: restricted,
+                        prevOffset: 0,
+                        out: &restrictedNext,
+                        outOffset: 0,
+                        edges: edges,
+                        deleted: true
+                    )
+                    swap(&restricted, &restrictedNext)
                 }
             }
-            let mass = Self.lse((1..<n).map { j in restricted[j] + beta[b - 1][j] })
+            let bBase = (b - 1) * n
+            var mMax = -Double.infinity
+            for j in 1..<n {
+                let v = restricted[j] + beta[bBase + j]
+                if v > mMax { mMax = v }
+            }
+            let mass: Double
+            if mMax == -.infinity {
+                mass = -.infinity
+            } else {
+                var mSum = 0.0
+                for j in 1..<n {
+                    let v = restricted[j] + beta[bBase + j]
+                    if v != -.infinity { mSum += exp(v - mMax) }
+                }
+                mass = mMax + log(mSum)
+            }
             if exp(mass - z) < floor {
                 for index in a..<b {
                     path[index] = 0
@@ -157,28 +334,6 @@ nonisolated struct CleanupV3CRF: Equatable, Sendable, Decodable {
             a = b
         }
         return path
-    }
-
-    private static func argmax(_ values: [Double]) -> Int {
-        var bestIndex = 0
-        var bestValue = -Double.infinity
-        for (index, value) in values.enumerated() where value > bestValue {
-            bestIndex = index
-            bestValue = value
-        }
-        return bestIndex
-    }
-
-    private static func lse(_ values: [Double]) -> Double {
-        var acc = -Double.infinity
-        for value in values {
-            if acc == -.infinity {
-                acc = value
-            } else if value != -.infinity {
-                acc = max(acc, value) + log1p(exp(-abs(acc - value)))
-            }
-        }
-        return acc
     }
 
     private static func begins(_ j: Int) -> Bool {

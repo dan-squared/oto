@@ -40,7 +40,12 @@ nonisolated final class CohereAudioCollector: Sendable {
 
     private struct State {
         var active = false
-        var samples: [Float] = []
+        /// Immutable chunk list: each converted buffer appends as a small chunk
+        /// so `snapshotUncommitted` can copy only the chunk-reference array
+        /// under the lock without bumping refcount on a single giant mutable
+        /// buffer (which would force a multi-MB CoW copy on the audio tap thread).
+        var chunks: [[Float]] = []
+        var totalSamples = 0
         var conversionFailures = 0
         let converter = BufferConverter()
     }
@@ -56,8 +61,9 @@ nonisolated final class CohereAudioCollector: Sendable {
     func begin() {
         state.withLock { s in
             s.converter.reset()
-            s.samples.removeAll(keepingCapacity: false)
-            s.samples.reserveCapacity(16_000 * 10) // 10 s initial reservation
+            s.chunks.removeAll(keepingCapacity: false)
+            s.chunks.reserveCapacity(128)
+            s.totalSamples = 0
             s.conversionFailures = 0
             s.active = true
         }
@@ -74,65 +80,95 @@ nonisolated final class CohereAudioCollector: Sendable {
                 s.conversionFailures += 1
                 return
             }
-            Self.append(converted, to: &s.samples)
+            Self.append(converted, to: &s)
         }
     }
 
     /// Non-blocking snapshot of samples captured from `offset` onward, along
     /// with total captured sample count and RMS energy of the latest ~300 ms
-    /// (for speech-gated real-time streaming). Never blocks the audio tap.
+    /// (for speech-gated real-time streaming). Never triggers CoW on the audio tap.
     func snapshotUncommitted(from offset: Int) -> (samples: [Float], totalCount: Int, recentRMS: Float) {
-        state.withLock { s in
-            let total = s.samples.count
+        let (chunks, total, clamped): ([[Float]], Int, Int) = state.withLock { s in
+            let total = s.totalSamples
             let clamped = max(0, min(offset, total))
-            guard clamped < total else {
-                return ([], total, 0)
-            }
-            let slice = Array(s.samples[clamped..<total])
-            let rmsWindow = min(4_800, slice.count)
-            var rms: Float = 0
-            if rmsWindow > 0 {
-                slice.withUnsafeBufferPointer { buf in
-                    if let base = buf.baseAddress {
-                        vDSP_rmsqv(base.advanced(by: slice.count - rmsWindow), 1, &rms, vDSP_Length(rmsWindow))
-                    }
+            guard clamped < total else { return ([], total, total) }
+            return (s.chunks, total, clamped)
+        }
+        guard clamped < total else {
+            return ([], total, 0)
+        }
+
+        let needed = total - clamped
+        var slice: [Float] = []
+        slice.reserveCapacity(needed)
+        var cursor = 0
+        for chunk in chunks {
+            let chunkEnd = cursor + chunk.count
+            if chunkEnd > clamped {
+                let startInChunk = max(0, clamped - cursor)
+                if startInChunk == 0 {
+                    slice.append(contentsOf: chunk)
+                } else {
+                    slice.append(contentsOf: chunk[startInChunk...])
                 }
             }
-            return (slice, total, rms.isFinite ? rms : 0)
+            cursor = chunkEnd
+            if cursor >= total { break }
         }
+
+        let rmsWindow = min(4_800, slice.count)
+        var rms: Float = 0
+        if rmsWindow > 0 {
+            slice.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    vDSP_rmsqv(base.advanced(by: slice.count - rmsWindow), 1, &rms, vDSP_Length(rmsWindow))
+                }
+            }
+        }
+        return (slice, total, rms.isFinite ? rms : 0)
     }
 
     func finishAndDrain() -> (samples: [Float], conversionFailures: Int) {
-        state.withLock { s in
+        let (chunks, total, failures): ([[Float]], Int, Int) = state.withLock { s in
             if s.active, let trailing = try? s.converter.flush(to: Self.targetFormat) {
-                Self.append(trailing, to: &s.samples)
+                Self.append(trailing, to: &s)
             }
             s.active = false
             s.converter.reset()
-            let out = s.samples
-            s.samples.removeAll(keepingCapacity: false)
+            let chunks = s.chunks
+            let total = s.totalSamples
+            s.chunks.removeAll(keepingCapacity: false)
+            s.totalSamples = 0
             let failures = s.conversionFailures
             s.conversionFailures = 0
-            return (out, failures)
+            return (chunks, total, failures)
         }
+        var out: [Float] = []
+        out.reserveCapacity(total)
+        for chunk in chunks {
+            out.append(contentsOf: chunk)
+        }
+        return (out, failures)
     }
 
     func cancelAndDiscard() {
         state.withLock { s in
             s.active = false
             s.converter.reset()
-            s.samples.removeAll(keepingCapacity: false)
+            s.chunks.removeAll(keepingCapacity: false)
+            s.totalSamples = 0
             s.conversionFailures = 0
         }
     }
 
-    private static func append(_ buffer: AVAudioPCMBuffer, to samples: inout [Float]) {
+    private static func append(_ buffer: AVAudioPCMBuffer, to state: inout State) {
         let count = Int(buffer.frameLength)
         guard count > 0, let channel = buffer.floatChannelData?[0] else { return }
-        let remaining = maximumSamples - samples.count
+        let remaining = maximumSamples - state.totalSamples
         guard remaining > 0 else { return }
         let take = min(count, remaining)
-        samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: take))
+        state.chunks.append(Array(UnsafeBufferPointer(start: channel, count: take)))
+        state.totalSamples += take
     }
 }
 
@@ -471,6 +507,10 @@ actor CohereSpeechService: SpeechServing {
 
         var lastDecodedTotal = 0
         var lastEmitted = SpeechPartialUpdate(committedText: "", volatileText: "")
+        // While the tail is quiet, allow at most one trailing decode after
+        // speech so the last syllable lands, then sleep until speech resumes
+        // instead of decoding silence every poll on the ANE.
+        var pendingTrailingPass = false
 
         while !Task.isCancelled, sessionGeneration == gen, isSessionActive {
             do {
@@ -483,10 +523,12 @@ actor CohereSpeechService: SpeechServing {
             let snap = collector.snapshotUncommitted(from: committedSampleOffset)
             guard snap.samples.count >= Self.streamingMinInitialSamples else { continue }
             guard snap.totalCount - lastDecodedTotal >= Self.streamingMinNewSamples else { continue }
-            // Skip silent stretches unless this is the first pass after recent speech.
-            let hadPriorSpeech = lastDecodedTotal > committedSampleOffset
-            if snap.recentRMS < Self.streamingSpeechRMSThreshold, !hadPriorSpeech {
-                continue
+            // Skip silent stretches unless this is the one trailing pass
+            // after recent speech.
+            let isSpeech = snap.recentRMS >= Self.streamingSpeechRMSThreshold
+            if !isSpeech {
+                guard pendingTrailingPass else { continue }
+                pendingTrailingPass = false
             }
 
             // If uncommitted audio exceeds 24 s, find the quietest pause in the
@@ -513,6 +555,7 @@ actor CohereSpeechService: SpeechServing {
                     stabilizer.commitWindow(text: result.text)
                     committedSampleOffset += cutCount
                     lastDecodedTotal = committedSampleOffset
+                    pendingTrailingPass = false
                     let update = SpeechPartialUpdate(
                         committedText: stabilizer.lockedPrefix,
                         volatileText: ""
@@ -540,6 +583,7 @@ actor CohereSpeechService: SpeechServing {
                 )
                 guard !Task.isCancelled, sessionGeneration == gen, isSessionActive else { break }
                 lastDecodedTotal = snap.totalCount
+                pendingTrailingPass = isSpeech
                 let update = stabilizer.ingest(windowText: result.text)
                 if update != lastEmitted, !update.isEmpty {
                     lastEmitted = update

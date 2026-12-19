@@ -74,7 +74,7 @@ struct FlowBarStreamingTests {
         #expect(tracker.revealingText == "")
     }
 
-    @Test("PillContentView animates incoming words with focus-in blur + blinking caret and respects Reduce Motion")
+    @Test("PillContentView animates incoming words with single-pass opacity glide + blinking caret and respects Reduce Motion")
     func pillStreamingCaptionBlurAndCaretContract() {
         let metrics = StreamingCaptionLayout.measure(
             committed: "Most people spend at least a third of their lives being bored. And the",
@@ -96,21 +96,24 @@ struct FlowBarStreamingTests {
 
         #expect(pill.artworkIsInsideInk())
         #expect(pill.streamingCaptionVisible())
-        #expect(pill.streamingBlurEnabled())
+        #expect(pill.streamingRevealAnimating())
         #expect(pill.streamingCaretVisible())
         #expect(pill.streamingCaretAnimating())
         #expect(pill.streamingCommittedText().contains("Most people"))
         // Long initial sentence caps the entrance reveal to the trailing 3 words.
         #expect(pill.streamingVolatileText() == "part of it")
+        // Top-pinned non-flipped frame: caption top edge sits exactly `verticalPadding` below capsule top.
+        let captionFrame = pill.streamingCaptionFrame()
+        #expect(abs(captionFrame.maxY - (metrics.pillHeight - StreamingCaptionLayout.verticalPadding)) < 0.5)
 
-        // Reduce Motion disables focus-in blur and freezes the blinking caret.
+        // Reduce Motion disables reveal animations and freezes the blinking caret.
         pill.updateStreaming(
             committed: metrics.visibleCommitted,
             volatile: metrics.visibleVolatile,
             didTruncateTop: metrics.didTruncateTop,
             reduceMotion: true
         )
-        #expect(!pill.streamingBlurEnabled())
+        #expect(!pill.streamingRevealAnimating())
         #expect(pill.streamingCaretVisible())
         #expect(!pill.streamingCaretAnimating())
     }
@@ -174,5 +177,176 @@ struct FlowBarStreamingTests {
         await coordinator.finish(sessionID)
         await controller.pollOnce()
         #expect(controller.model.liveTranscript == nil)
+    }
+
+    @Test("LiveTranscriptStabilizer suppresses single-frame ASR hesitation, stays monotonic on early edits, and guards 1-frame dips")
+    func liveTranscriptStabilizerSuppressesHesitation() {
+        var stabilizer = LiveTranscriptStabilizer()
+        let sid = UUID()
+
+        // Word-by-word speaking cadence: frontier word waits 1 beat, so speculative
+        // guesses ("WordPress") never flash on screen.
+        let r1 = stabilizer.ingest(LiveTranscriptSnapshot(
+            sessionID: sid, committedText: "", volatileText: "when", sequence: 1
+        ))
+        #expect(r1.volatile == "")
+        #expect(stabilizer.hasPendingUpdate)
+
+        let r2 = stabilizer.ingest(LiveTranscriptSnapshot(
+            sessionID: sid, committedText: "", volatileText: "when choosing", sequence: 2
+        ))
+        #expect(r2.volatile == "when")
+
+        let r3 = stabilizer.ingest(LiveTranscriptSnapshot(
+            sessionID: sid, committedText: "", volatileText: "when choosing WordPress", sequence: 3
+        ))
+        #expect(r3.volatile == "when choosing")
+
+        // ASR corrects "WordPress" -> "words": "WordPress" NEVER appeared.
+        let r4 = stabilizer.ingest(LiveTranscriptSnapshot(
+            sessionID: sid, committedText: "", volatileText: "when choosing words", sequence: 4
+        ))
+        #expect(r4.volatile == "when choosing")
+
+        // Next word + trailing filler ("um"): "words" agrees and promotes; bare "um" stripped.
+        let r5 = stabilizer.ingest(LiveTranscriptSnapshot(
+            sessionID: sid, committedText: "", volatileText: "when choosing words um", sequence: 5
+        ))
+        #expect(r5.volatile == "when choosing words")
+        #expect(!stabilizer.hasPendingUpdate)
+
+        // Earlier word edited in place ("when" -> "while") while adding "and":
+        // Strict monotonicity keeps ALL shown words visible — ZERO disappearing tail!
+        let r6 = stabilizer.ingest(LiveTranscriptSnapshot(
+            sessionID: sid, committedText: "", volatileText: "while choosing words and", sequence: 6
+        ))
+        #expect(r6.volatile == "while choosing words")
+        #expect(stabilizer.hasPendingUpdate)
+
+        // Quiet pause settles "and".
+        let flushed = stabilizer.flushSettledTail(for: sid)
+        #expect(flushed?.volatile == "while choosing words and")
+        #expect(!stabilizer.hasPendingUpdate)
+
+        // Resuming speech after quiet pause NEVER erases the settled word "and".
+        let r7 = stabilizer.ingest(LiveTranscriptSnapshot(
+            sessionID: sid, committedText: "", volatileText: "while choosing words and more", sequence: 7
+        ))
+        #expect(r7.volatile == "while choosing words and")
+
+        // 1-frame transient dip (shorter partial) holds steady without erasing words.
+        let r8 = stabilizer.ingest(LiveTranscriptSnapshot(
+            sessionID: sid, committedText: "", volatileText: "while choosing", sequence: 8
+        ))
+        #expect(r8.volatile == "while choosing words and")
+        #expect(stabilizer.hasPendingUpdate)
+
+        // 2nd consecutive shorter partial (genuine self-correction) commits cleanly once.
+        let r9 = stabilizer.ingest(LiveTranscriptSnapshot(
+            sessionID: sid, committedText: "", volatileText: "while choosing", sequence: 9
+        ))
+        #expect(r9.volatile == "while choosing")
+        #expect(!stabilizer.hasPendingUpdate)
+    }
+
+    @Test("Per-word reveal tracker keeps earlier words settled on punctuation, casing, and in-place edits")
+    func revealTrackerIgnoresPunctuationAndCasingEdits() {
+        var tracker = StreamingWordRevealTracker()
+
+        _ = tracker.update(text: "it shows the hesitation", now: 1.00, reduceMotion: false)
+        // After reveal settles (t = 1.30), ASR capitalizes, edits word #2 ("shows" -> "showed"),
+        // and appends "today": ALL earlier words stay sharp (1.0 alpha), ONLY "today" glides in.
+        let burst = tracker.update(text: "It showed the hesitation, today", now: 1.30, reduceMotion: false)
+        #expect(burst != nil)
+        #expect(tracker.settledText == "It showed the hesitation,")
+        #expect(tracker.revealingText == "today")
+    }
+
+    @Test("AppleSpeechService preserves unfinalized volatile tail when an earlier segment finalizes")
+    func appleSpeechPreservesVolatileTailAcrossIsFinal() {
+        #expect(
+            AppleSpeechService.remainingVolatileSuffix(
+                previousVolatile: "hello world how are you",
+                finalizedChunk: "Hello, world."
+            ) == "how are you"
+        )
+        #expect(
+            AppleSpeechService.remainingVolatileSuffix(
+                previousVolatile: "hello world",
+                finalizedChunk: "Hello, world."
+            ) == ""
+        )
+        #expect(
+            AppleSpeechService.remainingVolatileSuffix(
+                previousVolatile: "completely unrelated words",
+                finalizedChunk: "hello world"
+            ) == ""
+        )
+    }
+
+    @Test("FlowBarController streaming card dimensions grow monotonically within a session and never jitter smaller")
+    func controllerStreamingDimensionsAreMonotonicWithinSession() async throws {
+        let previousSetting = LiveStreamingSettings.isEnabled()
+        LiveStreamingSettings.setEnabled(true)
+        defer { LiveStreamingSettings.setEnabled(previousSetting) }
+
+        let audio = FakeAudioCapture()
+        let speech = FakeSpeechService(finalText: "Done.")
+        let target = FakeTargetCapture(stubTarget: TargetApplication(bundleIdentifier: "com.apple.Notes", processIdentifier: 78))
+        let inserter = FakeTextInsertion(result: .inserted)
+        let coordinator = DictationCoordinator(
+            audio: audio,
+            speech: speech,
+            targetService: target,
+            inserter: inserter,
+            history: nil,
+            microphoneAccessOverride: { true },
+            speechCleanupProvider: { SpeechCleanupSettings.default }
+        )
+        let controller = FlowBarController(
+            coordinator: coordinator,
+            analyzer: AudioLevelAnalyzer(),
+            box: LevelFeedBox(),
+            modal: NoTargetModalController(),
+            permission: PermissionModalController(),
+            isMicDenied: { false }
+        )
+        defer { Task { await controller.stop() } }
+
+        let sessionID = try #require(await coordinator.beginHold())
+        for _ in 0..<50 {
+            if case .recording = await coordinator.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // Emit a longer committed caption first -> expands to high-water width/height.
+        await speech.emitPartial(SpeechPartialUpdate(
+            committedText: "Most people spend at least a third of their lives being bored in meetings",
+            volatileText: ""
+        ))
+        for _ in 0..<50 {
+            if await coordinator.currentLiveTranscript()?.sequence == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await controller.pollOnce()
+        let expandedWidth = controller.currentPillWidth
+        let expandedHeight = controller.currentPillHeight
+        #expect(expandedWidth > VisualizerMath.dictationWidth)
+
+        // Emit a shorter revision in the same session -> pill must NOT jitter/shrink smaller.
+        await speech.emitPartial(SpeechPartialUpdate(
+            committedText: "Most people",
+            volatileText: ""
+        ))
+        for _ in 0..<50 {
+            if await coordinator.currentLiveTranscript()?.sequence == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await controller.pollOnce()
+        #expect(controller.currentPillWidth == expandedWidth)
+        #expect(controller.currentPillHeight == expandedHeight)
+
+        await coordinator.finish(sessionID)
+        await controller.pollOnce()
     }
 }

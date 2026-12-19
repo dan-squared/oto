@@ -138,7 +138,7 @@ struct OtoAppScopePicker: View {
         }
         .frame(width: 264, height: 300)
         .task {
-            installedApps = await InstalledApps.load(forceRefresh: true)
+            installedApps = await InstalledApps.load()
         }
     }
 

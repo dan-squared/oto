@@ -74,6 +74,10 @@ final class FlowBarController {
     private var needsAnotherRefresh = false
     private var workspaceObserver: NSObjectProtocol?
     private var defaultsObserver: NSObjectProtocol?
+    private var lastDefaultsPosition: FlowBarPosition?
+    private var lastDefaultsStreaming: Bool?
+    private var lastDefaultsNoTarget: Bool?
+    private var lastDefaultsPillColor: PillColor?
     private var lastRouteKey: String?
     private var lastPermissionKey: String?
     private var lastAnnouncedRecordingSession: UUID?
@@ -100,6 +104,19 @@ final class FlowBarController {
     private var failureUntil: ContinuousClock.Instant?
     private var lastFailureKey: String?
     nonisolated static let failureMessageDuration: TimeInterval = 3.0
+
+    /// Display-only LocalAgreement-2 stabilizer + quiet settle timer for live
+    /// streaming previews. Suppresses single-frame ASR hesitation without
+    /// altering coordinator state or final transcription on `finish()`.
+    private var liveStabilizer = LiveTranscriptStabilizer()
+    private var liveStabilizerLastSequence: UInt64?
+    private var liveStabilizedDisplay: (sessionID: UUID, committed: String, volatile: String)?
+    private var liveSettleTask: Task<Void, Never>?
+    /// Monotonic high-water dimensions for the expanded streaming card within a
+    /// single recording session so word revisions never cause width/height jitter.
+    private var streamingHighWaterSessionID: UUID?
+    private var streamingHighWaterWidth: CGFloat = 0
+    private var streamingHighWaterHeight: CGFloat = 0
 
     /// `pasteboard` is injectable so tests never touch the user's clipboard.
     /// `runner` is optional (E2 transforms): nil in tests and pre-E2 hosts.
@@ -202,7 +219,23 @@ final class FlowBarController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.triggerRefresh()
+                guard let self else { return }
+                // Only the four defaults the pill actually reads matter;
+                // unrelated defaults writes must not schedule a refresh.
+                let position = FlowBarPosition.current()
+                let streaming = LiveStreamingSettings.isEnabled()
+                let noTarget = NoTargetModalSettings.isEnabled()
+                let pillColor = PillColor.current()
+                if self.lastDefaultsPosition == position,
+                   self.lastDefaultsStreaming == streaming,
+                   self.lastDefaultsNoTarget == noTarget,
+                   self.lastDefaultsPillColor == pillColor
+                { return }
+                self.lastDefaultsPosition = position
+                self.lastDefaultsStreaming = streaming
+                self.lastDefaultsNoTarget = noTarget
+                self.lastDefaultsPillColor = pillColor
+                self.triggerRefresh()
             }
         }
 
@@ -217,6 +250,7 @@ final class FlowBarController {
         refreshTask?.cancel()
         deadlineTask?.cancel()
         hideTask?.cancel()
+        liveSettleTask?.cancel()
         if let coordinatorTask { _ = await coordinatorTask.value }
         if let liveTranscriptTask { _ = await liveTranscriptTask.value }
         if let runnerTask { _ = await runnerTask.value }
@@ -256,6 +290,18 @@ final class FlowBarController {
         failureText = nil
         failureUntil = nil
         lastFailureKey = nil
+        resetLiveStreamingState()
+    }
+
+    private func resetLiveStreamingState() {
+        liveSettleTask?.cancel()
+        liveSettleTask = nil
+        liveStabilizer.reset()
+        liveStabilizerLastSequence = nil
+        liveStabilizedDisplay = nil
+        streamingHighWaterSessionID = nil
+        streamingHighWaterWidth = 0
+        streamingHighWaterHeight = 0
     }
 
     // MARK: - Event-driven refresh
@@ -313,9 +359,10 @@ final class FlowBarController {
     /// Snapshot refresh. Event-driven in production (`start()`), and callable
     /// directly from headless transition tests (`@testable`).
     func pollOnce() async {
-        let state = await coordinator.state
-        let recovery = await coordinator.recoveryText()
-        let liveSnapshot = await coordinator.currentLiveTranscript()
+        let snapshot = await coordinator.flowBarSnapshot()
+        let state = snapshot.state
+        let recovery = snapshot.recovery
+        let liveSnapshot = snapshot.liveTranscript
         model.updateLiveTranscript(liveSnapshot)
         let baseProjection = FlowBarProjection.project(state, recoveryAvailable: recovery != nil)
         if baseProjection.state != .hidden {
@@ -347,7 +394,7 @@ final class FlowBarController {
             if let runnerWork = await runner?.currentWorkLabel() {
                 workText = workPillText(runnerWork)
             } else {
-                workText = await coordinator.workLabel().map(workPillText)
+                workText = snapshot.work.map(workPillText)
             }
         } else {
             workText = nil
@@ -480,6 +527,11 @@ final class FlowBarController {
         messageText: String?,
         completedWithInsertion: Bool
     ) {
+        if case .recording = state {
+            // Keep per-session live stabilizer and high-water dimensions active.
+        } else {
+            resetLiveStreamingState()
+        }
         // v6 vanish path: no end-state pixels. The first hidden poll after a
         // visible state melts the loader straight out (generation-guarded);
         // later hidden polls are no-ops. Live work with no dictation state
@@ -566,12 +618,41 @@ final class FlowBarController {
            live.sessionID == context.id,
            !live.isEmpty
         {
-            let measured = StreamingCaptionLayout.measure(
-                committed: live.committedText,
-                volatile: live.volatileText
-            )
-            activeStreamingMetrics = measured.lineCount > 0 ? measured : nil
+            if liveStabilizerLastSequence != live.sequence || liveStabilizedDisplay?.sessionID != context.id {
+                liveStabilizerLastSequence = live.sequence
+                let stabilized = liveStabilizer.ingest(live)
+                liveStabilizedDisplay = (context.id, stabilized.committed, stabilized.volatile)
+                liveSettleTask?.cancel()
+                liveSettleTask = nil
+                if liveStabilizer.hasPendingUpdate {
+                    let targetSessionID = context.id
+                    liveSettleTask = Task { [weak self] in
+                        try? await Task.sleep(for: LiveTranscriptStabilizer.settleDelay)
+                        guard !Task.isCancelled, let self else { return }
+                        self.liveSettleTask = nil
+                        if let flushed = self.liveStabilizer.flushSettledTail(for: targetSessionID) {
+                            self.liveStabilizedDisplay = (targetSessionID, flushed.committed, flushed.volatile)
+                            self.triggerRefresh()
+                        }
+                    }
+                }
+            }
+            if let display = liveStabilizedDisplay,
+               display.sessionID == context.id,
+               (!display.committed.isEmpty || !display.volatile.isEmpty)
+            {
+                let measured = StreamingCaptionLayout.measure(
+                    committed: display.committed,
+                    volatile: display.volatile
+                )
+                activeStreamingMetrics = measured.lineCount > 0 ? measured : nil
+            } else {
+                activeStreamingMetrics = nil
+            }
         } else {
+            if liveSettleTask != nil || liveStabilizerLastSequence != nil {
+                resetLiveStreamingState()
+            }
             activeStreamingMetrics = nil
         }
 
@@ -589,8 +670,20 @@ final class FlowBarController {
             width = VisualizerMath.messagePillWidth(textWidth: VisualizerMath.measureWorkText(messageText))
             height = VisualizerMath.pillHeight
         } else if let streaming = activeStreamingMetrics {
-            width = streaming.pillWidth
-            height = streaming.pillHeight
+            if case .recording(let context) = state {
+                if streamingHighWaterSessionID != context.id {
+                    streamingHighWaterSessionID = context.id
+                    streamingHighWaterWidth = 0
+                    streamingHighWaterHeight = 0
+                }
+                width = max(streaming.pillWidth, streamingHighWaterWidth)
+                height = max(streaming.pillHeight, streamingHighWaterHeight)
+                streamingHighWaterWidth = width
+                streamingHighWaterHeight = height
+            } else {
+                width = streaming.pillWidth
+                height = streaming.pillHeight
+            }
         } else {
             width = VisualizerMath.panelWidth(for: projection.state)
             height = VisualizerMath.pillHeight
@@ -633,7 +726,7 @@ final class FlowBarController {
             // Vsync values loop owns bar transforms while bars are live;
             // the controller keeps group switching + geometry only (liveValues).
             let live = visual == .bars && !model.motionFrozen
-            panel.setLiveValues(live ? model : nil)
+            panel.setLiveValues(live ? model : nil, box: live ? box : nil)
             panel.render(
                 visual: visual,
                 level: model.sample.level,

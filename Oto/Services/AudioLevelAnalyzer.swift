@@ -171,42 +171,22 @@ nonisolated final class LevelEngine: Sendable {
     }
 }
 
-/// Owns the analyzer loop. `start` arms the box + spawns the ~60 Hz drain
-/// (16 ms: vsync-grade loudness for the display-link render path);
-/// `stop` cancels, awaits termination, disarms, and publishes silence —
+/// Owns the analyzer lifetime. `start` arms the box; the FlowBar panel's
+/// existing CADisplayLink pulls `LevelFeedBox` directly on its vsync clock
+/// (no separate timer wakeups). `stop` disarms and publishes silence —
 /// post-stop reads are silent, guaranteed (tested).
 actor AudioLevelAnalyzer {
-    private var task: Task<Void, Never>?
     private var box: LevelFeedBox?
     private var model: FlowBarModel?
-    private var tick: UInt64 = 0
 
     func start(box: LevelFeedBox, model: FlowBarModel) {
-        task?.cancel()
         self.box = box
         self.model = model
-        tick = 0
         box.setArmed(true)
-        task = Task { await self.drain() }
     }
 
     func stop() async {
-        task?.cancel()
-        if let task { _ = await task.value }
-        task = nil
         box?.setArmed(false)
         await model?.publishSilence()
-    }
-
-    private func drain() async {
-        while !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(16))
-            guard !Task.isCancelled else { break }
-            guard let box, let model else { continue }
-            guard let rms = box.takeLatest() else { continue }
-            tick += 1
-            let level = VisualizerMath.level(rms: rms)
-            await model.ingestLevel(level, tick: tick)
-        }
     }
 }

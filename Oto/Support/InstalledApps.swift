@@ -26,6 +26,7 @@ nonisolated struct InstalledApp: Sendable, Hashable, Identifiable {
 enum InstalledApps {
     /// Cached scan, populated asynchronously off `@MainActor` by `load()`.
     private(set) static var cached: [InstalledApp] = []
+    private static var cachedByID: [String: InstalledApp] = [:]
     private static var hasScanned = false
     private static var inFlightScan: Task<[InstalledApp], Never>?
     private static var iconCache: [String: NSImage] = [:]
@@ -46,6 +47,7 @@ enum InstalledApps {
         inFlightScan = task
         let result = await task.value
         cached = result
+        cachedByID = Dictionary(uniqueKeysWithValues: result.map { ($0.bundleID, $0) })
         hasScanned = true
         inFlightScan = nil
         return result
@@ -69,7 +71,7 @@ enum InstalledApps {
     /// O(1) via LaunchServices (`AppNames.displayName`) after checking the
     /// in-memory cache — never blocks `@MainActor` with a `/Applications` scan.
     static func name(forBundleID bundleID: String) -> String? {
-        if let hit = cached.first(where: { $0.bundleID == bundleID }) {
+        if let hit = cachedByID[bundleID] {
             return hit.name
         }
         let resolved = AppNames.displayName(forBundleID: bundleID)

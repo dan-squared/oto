@@ -494,6 +494,9 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         let normalized: String
     }
 
+    private static let tokenEdgeTrimChars = CharacterSet(charactersIn: "'’-")
+    private static let terminalPunctSet: Set<Character> = [".", "!", "?", ":", ";", "…", "。", "！", "？"]
+
     private nonisolated static func tokenizeWords(_ text: String) -> [WordToken] {
         var tokens: [WordToken] = []
         var idx = text.startIndex
@@ -507,7 +510,7 @@ nonisolated enum SpeechCleanupEngine: Sendable {
             while idx < text.endIndex, isWordChar(text[idx]) || text[idx] == "'" || text[idx] == "’" || text[idx] == "-" {
                 idx = text.index(after: idx)
             }
-            let raw = String(text[start..<idx]).trimmingCharacters(in: CharacterSet(charactersIn: "'’-"))
+            let raw = String(text[start..<idx]).trimmingCharacters(in: tokenEdgeTrimChars)
             if !raw.isEmpty {
                 let norm = raw.lowercased().replacingOccurrences(of: "’", with: "'")
                 tokens.append(WordToken(range: start..<idx, raw: raw, normalized: norm))
@@ -603,13 +606,24 @@ nonisolated enum SpeechCleanupEngine: Sendable {
 
     private nonisolated static func repairSpacingAndOrphanPunctuation(_ input: String) -> String {
         var out = input
-        out = replace(multiCommaRegex, in: out, with: ",")
-        out = replace(commaBeforeTerminalRegex, in: out, with: "$1")
-        out = replace(spaceBeforePunctRegex, in: out, with: "$1")
-        out = replace(leadingPunctRegex, in: out, with: "")
-        out = replace(punctuationAfterNewlineRegex, in: out, with: "\n")
-        out = replace(missingSpaceAfterPunctRegex, in: out, with: "$1 $2")
-        out = replace(multiSpaceRegex, in: out, with: " ")
+        if out.contains(",") {
+            out = replace(multiCommaRegex, in: out, with: ",")
+            out = replace(commaBeforeTerminalRegex, in: out, with: "$1")
+        }
+        if out.contains(",") || out.contains(".") || out.contains("!") || out.contains("?") || out.contains(";") || out.contains(":") {
+            out = replace(spaceBeforePunctRegex, in: out, with: "$1")
+            out = replace(missingSpaceAfterPunctRegex, in: out, with: "$1 $2")
+        }
+        if let first = out.first,
+           first.isWhitespace || first == "," || first == ";" || first == ":" || first == "-" || first == "—" || first == "–" {
+            out = replace(leadingPunctRegex, in: out, with: "")
+        }
+        if out.contains("\n") {
+            out = replace(punctuationAfterNewlineRegex, in: out, with: "\n")
+        }
+        if out.contains("  ") || out.contains("\t") {
+            out = replace(multiSpaceRegex, in: out, with: " ")
+        }
         return out.trimmingCharacters(in: .whitespaces)
     }
 
@@ -657,15 +671,14 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         guard let last = trimmed.last else { return trimmed }
 
         // Already ends with punctuation or closing quote/bracket after punctuation.
-        let terminalSet: Set<Character> = [".", "!", "?", ":", ";", "…", "。", "！", "？"]
-        if terminalSet.contains(last) {
+        if terminalPunctSet.contains(last) {
             return trimmed
         }
         if (last == "\"" || last == "'" || last == "”" || last == "’" || last == ")"),
            trimmed.count >= 2
         {
             let prev = trimmed[trimmed.index(before: trimmed.index(before: trimmed.endIndex))]
-            if terminalSet.contains(prev) {
+            if terminalPunctSet.contains(prev) {
                 return trimmed
             }
         }
@@ -735,7 +748,17 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     }
 
     private nonisolated static func hasAlphanumeric(_ text: String) -> Bool {
-        text.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if v < 0x80 {
+                if (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+                    return true
+                }
+            } else if scalar.properties.isAlphabetic || scalar.properties.numericType != nil {
+                return true
+            }
+        }
+        return false
     }
 
     private nonisolated static func replace(

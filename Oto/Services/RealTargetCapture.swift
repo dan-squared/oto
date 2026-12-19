@@ -4,7 +4,7 @@
 //
 
 import AppKit
-import ApplicationServices
+import CoreGraphics
 import Foundation
 
 /// Real target capture (Phase 4). Reads the frontmost app synchronously at
@@ -16,9 +16,6 @@ import Foundation
 /// the cursor is often on a display the person isn't looking at. Chain is
 /// focused-window → mouse → nil; every step is nil-tolerant.
 final class RealTargetCapture: TargetCapturing {
-    /// Hard AX IPC timeout so a hung target never stalls session start.
-    nonisolated static let axTimeoutSeconds: Float = 0.25
-
     /// Synchronous snapshot read: reads `NSWorkspace.shared.frontmostApplication`
     /// ONCE so PID and display lookup never split across apps, and resolves
     /// display geometry via thread-safe CoreGraphics (never touching AppKit
@@ -48,26 +45,38 @@ final class RealTargetCapture: TargetCapturing {
         return mouseDisplayID()
     }
 
+    private nonisolated static let excludedWindowLayers: Set<Int> = [
+        Int(CGWindowLevelForKey(.dockWindow)),
+        Int(CGWindowLevelForKey(.mainMenuWindow)),
+        Int(CGWindowLevelForKey(.statusWindow)),
+    ]
+
     nonisolated private static func focusedWindowDisplayID(pid: pid_t) -> CGDirectDisplayID? {
-        // Never query our own PID off-main: macOS short-circuits in-process AX
-        // directly into AppKit/SwiftUI on the calling thread (SIGTRAP). Fall
-        // back to `mouseDisplayID()` instead.
-        guard pid != ProcessInfo.processInfo.processIdentifier else { return nil }
-        // Without AX trust every query below fails closed → nil. That is the
-        // correct outcome: an unknown screen must never block dictation.
-        let axApp = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(axApp, Self.axTimeoutSeconds)
-        guard let window = copyElement(axApp, kAXFocusedWindowAttribute)
-            ?? copyElement(axApp, kAXMainWindowAttribute),
-            let position = copyPoint(window, kAXPositionAttribute),
-            let size = copySize(window, kAXSizeAttribute),
-            size.width > 0, size.height > 0
-        else { return nil }
-        // AX window origin/size are already in CoreGraphics global display
-        // coordinates (top-left origin, y growing down), matching
-        // `CGDisplayBounds` and `CGGetDisplaysWithRect`.
-        let windowRect = CGRect(origin: position, size: size)
-        return displayID(for: windowRect)
+        // Read window geometry from the WindowServer's front-to-back list
+        // instead of AX (no target IPC, no AX-trust dependency, no main-thread
+        // round trip). Covers normal windows plus floating/popup panels so
+        // Spotlight/Raycast-style launchers resolve the same way.
+        guard let infos = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else { return nil }
+        for info in infos {
+            guard let owner = info[kCGWindowOwnerPID as String] as? Int32,
+                  owner == pid,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any]
+            else { continue }
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            guard layer >= 0, !excludedWindowLayers.contains(layer) else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0 else { continue }
+            let x = (boundsDict["X"] as? NSNumber)?.doubleValue ?? 0
+            let y = (boundsDict["Y"] as? NSNumber)?.doubleValue ?? 0
+            let width = (boundsDict["Width"] as? NSNumber)?.doubleValue ?? 0
+            let height = (boundsDict["Height"] as? NSNumber)?.doubleValue ?? 0
+            guard width >= 32, height >= 32 else { continue }
+            let windowRect = CGRect(x: x, y: y, width: width, height: height)
+            if let id = displayID(for: windowRect) { return id }
+        }
+        return nil
     }
 
     /// Picks the display with maximum intersection area against `rect`,
@@ -106,41 +115,5 @@ final class RealTargetCapture: TargetCapturing {
     nonisolated private static func mouseDisplayID() -> CGDirectDisplayID? {
         guard let point = CGEvent(source: nil)?.location else { return nil }
         return displayID(for: point)
-    }
-
-    nonisolated private static func copyElement(_ parent: AXUIElement, _ attribute: String) -> AXUIElement? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(parent, attribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return nil }
-        // Safe: type ID verified above.
-        let element = unsafeDowncast(value, to: AXUIElement.self)
-        AXUIElementSetMessagingTimeout(element, Self.axTimeoutSeconds)
-        return element
-    }
-
-    nonisolated private static func copyAXValue(_ element: AXUIElement, _ attribute: String, expecting: AXValueType) -> AXValue? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXValueGetTypeID()
-        else { return nil }
-        // Safe: type ID verified above.
-        let axValue = unsafeDowncast(value, to: AXValue.self)
-        guard AXValueGetType(axValue) == expecting else { return nil }
-        return axValue
-    }
-
-    nonisolated private static func copyPoint(_ element: AXUIElement, _ attribute: String) -> CGPoint? {
-        guard let axValue = copyAXValue(element, attribute, expecting: .cgPoint) else { return nil }
-        var result = CGPoint.zero
-        guard AXValueGetValue(axValue, .cgPoint, &result) else { return nil }
-        return result
-    }
-
-    nonisolated private static func copySize(_ element: AXUIElement, _ attribute: String) -> CGSize? {
-        guard let axValue = copyAXValue(element, attribute, expecting: .cgSize) else { return nil }
-        var result = CGSize.zero
-        guard AXValueGetValue(axValue, .cgSize, &result) else { return nil }
-        return result
     }
 }

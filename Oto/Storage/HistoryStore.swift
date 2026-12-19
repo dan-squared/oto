@@ -77,6 +77,8 @@ final class HistoryStore {
 
     /// Newest-first, already trimmed. Empty until load() + first record().
     private(set) var entries: [HistoryEntry] = []
+    /// Bumped whenever `entries` changes, so views can memoize derived data.
+    private(set) var entriesVersion: UInt64 = 0
     /// Last write failed; the pane says the entry is in memory only.
     var saveFailed = false
     private let persistence: LocalPersistence
@@ -132,6 +134,7 @@ final class HistoryStore {
                     self.entries = diskEntries
                     let beforeTrim = self.entries.count
                     self.trim()
+                    self.entriesVersion &+= 1
                     needsPersist = self.entries.count != beforeTrim
                 } else if self.clearedBeforeLoad {
                     needsPersist = false
@@ -140,6 +143,7 @@ final class HistoryStore {
                     let merged = self.entries + diskEntries.filter { !localIDs.contains($0.id) }
                     self.entries = merged
                     self.trim()
+                    self.entriesVersion &+= 1
                     needsPersist = !diskEntries.isEmpty
                 }
                 if needsPersist {
@@ -174,15 +178,37 @@ final class HistoryStore {
         guard !clean.isEmpty else { return }
         let raw = rawText?.trimmingCharacters(in: .whitespacesAndNewlines)
         hasLocalMutations = true
-        entries.append(HistoryEntry(
+        let newEntry = HistoryEntry(
             finalText: String(clean.prefix(HistoryEntry.maxTextLength)),
             createdAt: date,
             bundleIdentifier: bundleID,
             rawText: raw.flatMap { String($0.prefix(HistoryEntry.maxTextLength)) },
             wasCleaned: wasCleaned && !(raw?.isEmpty ?? true)
-        ))
-        trim()
-        await persist()
+        )
+        let cutoff = Date().addingTimeInterval(TimeInterval(-Self.maxAgeDays * 24 * 3600))
+        if newEntry.createdAt > cutoff,
+           entries.isEmpty || newEntry.createdAt > entries[0].createdAt
+        {
+            entries.insert(newEntry, at: 0)
+            if entries.count > Self.maxEntries {
+                entries.removeSubrange(Self.maxEntries...)
+            }
+            while let last = entries.last, last.createdAt <= cutoff {
+                entries.removeLast()
+            }
+        } else {
+            entries.append(newEntry)
+            trim()
+        }
+        entriesVersion &+= 1
+        // Persist asynchronously off the paste critical path; serialized via
+        // `pendingSaveTask` and flushed on app termination.
+        await persist(awaitCompletion: false)
+    }
+
+    /// Awaits any in-flight asynchronous history write (used on app quit).
+    func flushPendingSaves() async {
+        await pendingSaveTask?.value
     }
 
     /// Undo AI edit (E1): restores the raw wording on a cleaned entry,
@@ -197,6 +223,7 @@ final class HistoryStore {
         entries[index].finalText = raw
         entries[index].rawText = nil
         entries[index].wasCleaned = false
+        entriesVersion &+= 1
         await persist()
     }
 
@@ -204,6 +231,7 @@ final class HistoryStore {
         await waitForLoadIfNeeded()
         hasLocalMutations = true
         entries.removeAll { $0.id == id }
+        entriesVersion &+= 1
         await persist()
     }
 
@@ -215,6 +243,7 @@ final class HistoryStore {
         clearedBeforeLoad = true
         loadFailed = false
         entries = []
+        entriesVersion &+= 1
         await persist()
         await persistence.purgeBackups(matchingPrefix: "history.v1")
     }
@@ -244,7 +273,7 @@ final class HistoryStore {
             .prefix(Self.maxEntries))
     }
 
-    private func persist() async {
+    private func persist(awaitCompletion: Bool = true) async {
         if loadFailed {
             saveFailed = true
             return
@@ -269,6 +298,8 @@ final class HistoryStore {
             }
         }
         pendingSaveTask = task
-        await task.value
+        if awaitCompletion {
+            await task.value
+        }
     }
 }

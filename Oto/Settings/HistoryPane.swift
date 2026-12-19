@@ -13,6 +13,41 @@
 import AppKit
 import SwiftUI
 
+/// Per-view memo for the filtered list and resolved app names. `version` +
+/// `query` + entry identities gate recomputation so unrelated state tweaks
+/// (copy flash, popover) don't re-filter the whole history or re-query
+/// LaunchServices for app names.
+@MainActor
+private final class HistoryPaneCache {
+    private var lastVersion: UInt64 = .max
+    private var lastQuery = ""
+    private var lastEntries: [HistoryEntry] = []
+    private var lastResult: [HistoryEntry] = []
+    private var appNames: [String: String] = [:]
+
+    func filtered(_ entries: [HistoryEntry], query: String, version: UInt64) -> [HistoryEntry] {
+        if version == lastVersion, query == lastQuery, entries.count == lastEntries.count,
+           entries.first?.id == lastEntries.first?.id,
+           entries.last?.id == lastEntries.last?.id
+        {
+            return lastResult
+        }
+        lastVersion = version
+        lastQuery = query
+        lastEntries = entries
+        lastResult = HistoryFilter.filter(entries, query: query)
+        return lastResult
+    }
+
+    func appName(for bundleID: String?) -> String {
+        let key = bundleID ?? ""
+        if let cached = appNames[key] { return cached }
+        let resolved = AppNames.displayName(forBundleID: bundleID)
+        appNames[key] = resolved
+        return resolved
+    }
+}
+
 struct HistoryPane: View {
     let history: HistoryStore
     let dispatch: ShortcutDispatch
@@ -28,9 +63,14 @@ struct HistoryPane: View {
     @FocusState private var searchFocused: Bool
     @State private var infoEntryID: UUID?
     @State private var copyFlash = OtoCopyFlash()
+    @State private var cache = HistoryPaneCache()
 
     private var filteredEntries: [HistoryEntry] {
-        HistoryFilter.filter(history.entries, query: searchQuery)
+        cache.filtered(
+            history.entries,
+            query: searchQuery,
+            version: history.entriesVersion
+        )
     }
 
     var body: some View {
@@ -318,7 +358,7 @@ struct HistoryPane: View {
                 }
                 .popover(isPresented: self.infoBinding(for: entry.id), arrowEdge: .top) {
                     OtoInfoPopover(
-                        title: AppNames.displayName(forBundleID: entry.bundleIdentifier),
+                        title: cache.appName(for: entry.bundleIdentifier),
                         rows: [
                             .init(
                                 label: "Saved",

@@ -52,10 +52,16 @@ struct TranscriptPipeline: Sendable {
         charactersIn: ".!?,;:…。！？、；："
     )
 
-    let dictionaryRules: [DictionaryRule]
-    let snippets: [Snippet]
+    private let dictionaryRulesStorage: [DictionaryRule]
+    private let snippetsStorage: [Snippet]
     let defaultCleanupSettings: SpeechCleanupSettings
     private let compiledRules: [CompiledRule]
+    private let rulesByFirstToken: [String: [Int]]
+    private let unindexedRuleIndices: [Int]
+    private let voiceSnippetsByTrigger: [String: [Snippet]]
+
+    nonisolated var dictionaryRules: [DictionaryRule] { dictionaryRulesStorage }
+    nonisolated var snippets: [Snippet] { snippetsStorage }
 
     /// Value init: `nonisolated` so the background coordinator can rebuild
     /// the pipeline on rule/snippet updates without a MainActor hop (Swift 6).
@@ -64,28 +70,177 @@ struct TranscriptPipeline: Sendable {
         snippets: [Snippet] = [],
         cleanupSettings: SpeechCleanupSettings = .disabled
     ) {
-        self.dictionaryRules = dictionaryRules
-        self.snippets = snippets
+        self.dictionaryRulesStorage = dictionaryRules
+        self.snippetsStorage = snippets
         self.defaultCleanupSettings = cleanupSettings
-        self.compiledRules = dictionaryRules.compactMap { rule in
-            guard rule.isEnabled else { return nil }
+
+        var compiled: [CompiledRule] = []
+        var byToken: [String: [Int]] = [:]
+        var unindexed: [Int] = []
+        compiled.reserveCapacity(dictionaryRules.count)
+
+        for rule in dictionaryRules where rule.isEnabled {
             let spoken = DictionaryRule.normalizeSpoken(rule.spoken)
-            guard !spoken.isEmpty else { return nil }
+            guard !spoken.isEmpty else { continue }
             let pattern = "(?<![\\p{L}\\p{N}_])"
                 + NSRegularExpression.escapedPattern(for: spoken)
                 + "(?![\\p{L}\\p{N}_])"
             guard let regex = try? NSRegularExpression(
                 pattern: pattern,
                 options: [.caseInsensitive, .useUnicodeWordBoundaries]
-            ) else { return nil }
-            return CompiledRule(
+            ) else { continue }
+            let idx = compiled.count
+            compiled.append(CompiledRule(
                 regex: regex,
                 replacement: rule.replacement,
                 bundleIDs: rule.bundleIDs,
                 appScoped: !rule.bundleIDs.isEmpty,
                 order: rule.id.uuidString
-            )
+            ))
+            if let key = Self.asciiLeadingWordKey(of: spoken) {
+                byToken[key, default: []].append(idx)
+            } else {
+                unindexed.append(idx)
+            }
         }
+        self.compiledRules = compiled
+        self.rulesByFirstToken = byToken
+        self.unindexedRuleIndices = unindexed
+        self.voiceSnippetsByTrigger = Self.buildVoiceSnippetIndex(snippets)
+    }
+
+    private nonisolated init(
+        dictionaryRules: [DictionaryRule],
+        snippets: [Snippet],
+        cleanupSettings: SpeechCleanupSettings,
+        compiledRules: [CompiledRule],
+        rulesByFirstToken: [String: [Int]],
+        unindexedRuleIndices: [Int]
+    ) {
+        self.dictionaryRulesStorage = dictionaryRules
+        self.snippetsStorage = snippets
+        self.defaultCleanupSettings = cleanupSettings
+        self.compiledRules = compiledRules
+        self.rulesByFirstToken = rulesByFirstToken
+        self.unindexedRuleIndices = unindexedRuleIndices
+        self.voiceSnippetsByTrigger = Self.buildVoiceSnippetIndex(snippets)
+    }
+
+    /// Updates snippets without recompiling dictionary regexes.
+    nonisolated func withSnippets(_ snippets: [Snippet]) -> TranscriptPipeline {
+        TranscriptPipeline(
+            dictionaryRules: dictionaryRulesStorage,
+            snippets: snippets,
+            cleanupSettings: defaultCleanupSettings,
+            compiledRules: compiledRules,
+            rulesByFirstToken: rulesByFirstToken,
+            unindexedRuleIndices: unindexedRuleIndices
+        )
+    }
+
+    private nonisolated static func buildVoiceSnippetIndex(_ snippets: [Snippet]) -> [String: [Snippet]] {
+        var index: [String: [Snippet]] = [:]
+        for snippet in snippets where snippet.voiceTriggerEnabled {
+            let key = normalizeTriggerPhrase(snippet.name)
+            guard !key.isEmpty else { continue }
+            index[key, default: []].append(snippet)
+        }
+        for key in index.keys {
+            index[key]?.sort { lhs, rhs in
+                let lhsScoped = !lhs.bundleIDs.isEmpty
+                let rhsScoped = !rhs.bundleIDs.isEmpty
+                if lhsScoped != rhsScoped { return lhsScoped }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+        }
+        return index
+    }
+
+    /// Extracts the leading pure-ASCII `[a-z0-9]+` token of a normalized spoken
+    /// rule if the rule begins with ASCII alphanumeric characters. Any rule
+    /// starting with non-ASCII letters or symbols returns `nil` and goes into
+    /// `unindexedRuleIndices` so Unicode case-folding / punctuation rules stay
+    /// 100% exact.
+    private nonisolated static func asciiLeadingWordKey(of spoken: String) -> String? {
+        let bytes = Array(spoken.utf8)
+        guard let first = bytes.first, isASCIIAlphaNum(first) else { return nil }
+        var out: [UInt8] = []
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            if b >= 0x80 { return nil }
+            if isASCIIAlphaNum(b) {
+                out.append((b >= 0x41 && b <= 0x5A) ? (b + 32) : b)
+                i += 1
+            } else {
+                break
+            }
+        }
+        // Only index if the boundary after the token is non-ASCII-letter/digit
+        // (guaranteed by loop exit, and `b < 0x80`).
+        return out.isEmpty ? nil : String(decoding: out, as: UTF8.self)
+    }
+
+    @inline(__always)
+    private nonisolated static func isASCIIAlphaNum(_ b: UInt8) -> Bool {
+        (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+    }
+
+    private nonisolated static func asciiWordTokens(in text: String) -> Set<String> {
+        var tokens = Set<String>()
+        var current: [UInt8] = []
+        current.reserveCapacity(24)
+        for b in text.utf8 {
+            if isASCIIAlphaNum(b) {
+                current.append((b >= 0x41 && b <= 0x5A) ? (b + 32) : b)
+            } else if !current.isEmpty {
+                tokens.insert(String(decoding: current, as: UTF8.self))
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty {
+            tokens.insert(String(decoding: current, as: UTF8.self))
+        }
+        return tokens
+    }
+
+    /// True when `.` appears between two non-whitespace characters (potential
+    /// domain/URL like `example.com`), avoiding expensive `NSDataDetector` runs
+    /// on ordinary sentence-ending periods.
+    private nonisolated static func hasMidTokenDot(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        guard bytes.count >= 3 else { return false }
+        for i in 1..<(bytes.count - 1) where bytes[i] == 0x2E {
+            let prev = bytes[i - 1]
+            let next = bytes[i + 1]
+            if prev > 0x20 && next > 0x20 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func collapseWhitespace(_ input: String) -> String {
+        var out = ""
+        out.reserveCapacity(input.count)
+        var inSpace = true
+        var pendingSpace = false
+        for ch in input {
+            if ch.isWhitespace {
+                if !inSpace {
+                    pendingSpace = true
+                    inSpace = true
+                }
+            } else {
+                if pendingSpace {
+                    out.append(" ")
+                    pendingSpace = false
+                }
+                out.append(ch)
+                inSpace = false
+            }
+        }
+        return out
     }
 
     /// Normalizes a trigger phrase or spoken utterance for exact-utterance matching:
@@ -94,15 +249,17 @@ struct TranscriptPipeline: Sendable {
     /// whitespace runs, and lowercases.
     nonisolated static func normalizeTriggerPhrase(_ raw: String) -> String {
         var value = raw
-            .replacingOccurrences(of: "\u{2019}", with: "'")
-            .replacingOccurrences(of: "\u{2018}", with: "'")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.contains("\u{2019}") {
+            value = value.replacingOccurrences(of: "\u{2019}", with: "'")
+        }
+        if value.contains("\u{2018}") {
+            value = value.replacingOccurrences(of: "\u{2018}", with: "'")
+        }
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         while let last = value.unicodeScalars.last, trailingSentencePunctuation.contains(last) {
             value.unicodeScalars.removeLast()
         }
-        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        value = value.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        return value.localizedLowercase
+        return collapseWhitespace(value).localizedLowercase
     }
 
     /// Checks whether `raw` matches an opt-in voice-triggered snippet (exact
@@ -113,6 +270,7 @@ struct TranscriptPipeline: Sendable {
         locale: Locale? = nil,
         cleanupSettings: SpeechCleanupSettings? = nil
     ) -> String? {
+        guard !voiceSnippetsByTrigger.isEmpty else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let effectiveCleanup = cleanupSettings ?? defaultCleanupSettings
@@ -133,22 +291,14 @@ struct TranscriptPipeline: Sendable {
         }
 
         for candidate in snippetCandidates {
-            let matchingSnippets = snippets.filter { snippet in
-                guard snippet.voiceTriggerEnabled else { return false }
+            guard let bucket = voiceSnippetsByTrigger[candidate] else { continue }
+            for snippet in bucket {
                 if !snippet.bundleIDs.isEmpty {
                     guard let targetID = target.bundleIdentifier,
                           DictionaryRule.scopeMatches(snippet.bundleIDs, target: targetID)
-                    else { return false }
+                    else { continue }
                 }
-                return Self.normalizeTriggerPhrase(snippet.name) == candidate
-            }
-            if let matched = matchingSnippets.min(by: { lhs, rhs in
-                let lhsScoped = !lhs.bundleIDs.isEmpty
-                let rhsScoped = !rhs.bundleIDs.isEmpty
-                if lhsScoped != rhsScoped { return lhsScoped }
-                return lhs.id.uuidString < rhs.id.uuidString
-            }) {
-                return matched.expansion
+                return snippet.expansion
             }
         }
         return nil
@@ -233,10 +383,31 @@ struct TranscriptPipeline: Sendable {
     private nonisolated func applyDictionary(to trimmed: String, for target: TargetApplication) -> String {
         guard !compiledRules.isEmpty else { return trimmed }
 
-        let active = compiledRules.filter { rule in
-            guard !rule.bundleIDs.isEmpty else { return true }
-            guard let targetID = target.bundleIdentifier else { return false }
-            return DictionaryRule.scopeMatches(rule.bundleIDs, target: targetID)
+        var candidateRuleIndices: [Int] = []
+        if !rulesByFirstToken.isEmpty {
+            let tokens = Self.asciiWordTokens(in: trimmed)
+            for token in tokens {
+                if let indices = rulesByFirstToken[token] {
+                    candidateRuleIndices.append(contentsOf: indices)
+                }
+            }
+        }
+        if !unindexedRuleIndices.isEmpty {
+            candidateRuleIndices.append(contentsOf: unindexedRuleIndices)
+        }
+        guard !candidateRuleIndices.isEmpty else { return trimmed }
+
+        let targetID = target.bundleIdentifier
+        var active: [CompiledRule] = []
+        active.reserveCapacity(candidateRuleIndices.count)
+        for idx in candidateRuleIndices {
+            let rule = compiledRules[idx]
+            if !rule.bundleIDs.isEmpty {
+                guard let targetID, DictionaryRule.scopeMatches(rule.bundleIDs, target: targetID) else {
+                    continue
+                }
+            }
+            active.append(rule)
         }
         guard !active.isEmpty else { return trimmed }
 
@@ -244,7 +415,7 @@ struct TranscriptPipeline: Sendable {
         let fullRange = NSRange(location: 0, length: nsText.length)
 
         var protected: [NSRange] = []
-        if trimmed.contains(":") || trimmed.contains("@") || trimmed.contains(".") {
+        if trimmed.contains(":") || trimmed.contains("@") || Self.hasMidTokenDot(trimmed) {
             protected += Self.linkDetector.ranges(in: trimmed, fullRange: fullRange)
         }
         if trimmed.contains("/"), let pathRegex = Self.pathRegex {
@@ -289,7 +460,7 @@ struct TranscriptPipeline: Sendable {
         }
 
         let result = NSMutableString(string: trimmed)
-        for candidate in accepted.sorted(by: { $0.range.location > $1.range.location }) {
+        for candidate in accepted.reversed() {
             result.replaceCharacters(in: candidate.range, with: candidate.replacement)
         }
         return result as String

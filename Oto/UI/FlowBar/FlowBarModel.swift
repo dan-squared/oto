@@ -20,8 +20,9 @@ final class FlowBarModel {
         state: .hidden, sessionID: nil, handsFreeCaption: false,
         recoveryAvailable: false
     )
-    /// Latest analyzer publish (target level + tick). Poll-path reads only.
-    private(set) var sample = BarSample.silence
+    /// Latest analyzer publish (target level + tick). Poll-path reads only;
+    /// ignored by observation so per-buffer updates never notify SwiftUI.
+    @ObservationIgnored private(set) var sample = BarSample.silence
     /// Set by the controller from the Reduce Motion indicator each poll.
     /// Frozen: levels ignored (bars hold statically), animations off.
     var motionFrozen = false

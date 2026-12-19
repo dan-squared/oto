@@ -88,13 +88,15 @@ struct LocaleSnapshotCacheTests {
         #expect(cache.resolve(current: Locale(identifier: "en_US")) == .requery)
     }
 
-    @Test func flagDefaultsFalse() {
+    @Test func flagDefaultsTrue() {
         let defaults = UserDefaults(suiteName: "test.oto.\(UUID().uuidString)")!
-        #expect(LocaleCacheExperiment.current(defaults: defaults).enabled == false)
+        #expect(LocaleCacheExperiment.current(defaults: defaults).enabled == true)
     }
 
     @Test func flagReadsDefaults() {
         let defaults = UserDefaults(suiteName: "test.oto.\(UUID().uuidString)")!
+        defaults.set(false, forKey: LocaleCacheExperiment.enabledKey)
+        #expect(LocaleCacheExperiment.current(defaults: defaults).enabled == false)
         defaults.set(true, forKey: LocaleCacheExperiment.enabledKey)
         #expect(LocaleCacheExperiment.current(defaults: defaults).enabled == true)
     }

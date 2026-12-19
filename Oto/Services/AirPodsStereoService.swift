@@ -294,7 +294,7 @@ nonisolated final class CoreAudioBluetoothStereoHAL: BluetoothStereoHAL, @unchec
 nonisolated final class AirPodsStereoService: @unchecked Sendable {
     static let idleTimeoutSeconds: TimeInterval = 600 // 10 minutes
 
-    private let queue = DispatchQueue(label: "app.Oto.airpods-stereo", qos: .utility)
+    private let queue = DispatchQueue(label: "app.Oto.airpods-stereo", qos: .userInitiated)
     private let log = Logger(subsystem: "app.Oto", category: "airpods-stereo")
     private let hal: any BluetoothStereoHAL
     private let enabledProvider: @Sendable () -> Bool
@@ -351,13 +351,21 @@ nonisolated final class AirPodsStereoService: @unchecked Sendable {
     /// Marks dictation active: engages Stereo HFP (if enabled & supported) and
     /// prevents idle/toggle release until dictation finishes.
     func noteDictationStarted() {
+        // Fast path when opted out (default): never block press-to-ready on
+        // the serial HAL queue.
+        guard enabledProvider() else {
+            queue.async {
+                self.isDictating = true
+                self.pendingReleaseAfterDictation = false
+                self.cancelIdleTimerOnQueue()
+            }
+            return
+        }
         queue.sync {
             self.isDictating = true
             self.pendingReleaseAfterDictation = false
             self.cancelIdleTimerOnQueue()
-            if self.enabledProvider() {
-                self.engageIfCapableOnQueue()
-            }
+            self.engageIfCapableOnQueue()
         }
     }
 

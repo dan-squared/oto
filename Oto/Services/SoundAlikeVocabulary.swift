@@ -25,11 +25,24 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
     private static let minLowercaseCompoundLetters = 6
     private static let maxSpan = 3
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let leadChars: Set<Character> = ["(", "[", "{", "\"", "'", "“", "‘"]
+    private static let trailChars: Set<Character> = [",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "'", "”", "’"]
+    private static let sentenceEnders: Set<Character> = [".", "?", "!", ":"]
+    private static let vowelBytes: [Bool] = {
+        var table = [Bool](repeating: false, count: 128)
+        for byte in [UInt8(ascii: "a"), UInt8(ascii: "e"), UInt8(ascii: "i"), UInt8(ascii: "o"), UInt8(ascii: "u"), UInt8(ascii: "y")] {
+            table[Int(byte)] = true
+        }
+        return table
+    }()
+
     private struct Term: Sendable {
         let written: String
         let letters: String
         let folded: String
         let soundKey: String
+        let soundFirstByte: UInt8
 
         static func name(_ raw: String) -> Term? {
             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,12 +68,74 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
         private static func make(_ text: String, minLetters: Int) -> Term? {
             let clean = asciiLetters(text)
             guard clean.count >= minLetters else { return nil }
+            let key = SoundAlikeVocabulary.soundKeyFromASCII(clean)
             return Term(
                 written: text,
                 letters: clean,
                 folded: spellingFold(clean),
-                soundKey: SoundAlikeVocabulary.soundKey(clean)
+                soundKey: key,
+                soundFirstByte: key.utf8.first ?? 0
             )
+        }
+    }
+
+    private struct VocabIndex: Sendable {
+        let listed: Set<String>
+        let hasNames: Bool
+        let hasCompounds: Bool
+        let namesByFolded: [String: [Term]]
+        let namesBySoundKey: [String: [Term]]
+        let compoundsByLetters: [String: [Term]]
+        let compoundsBySoundKey: [String: [Term]]
+        let compoundsBySoundFirst: [UInt8: [Term]]
+
+        init(terms: [String]) {
+            var listed = Set<String>()
+            listed.reserveCapacity(terms.count)
+            var seenNames = Set<String>()
+            var seenCompounds = Set<String>()
+            var namesByFolded: [String: [Term]] = [:]
+            var namesBySoundKey: [String: [Term]] = [:]
+            var compoundsByLetters: [String: [Term]] = [:]
+            var compoundsBySoundKey: [String: [Term]] = [:]
+            var compoundsBySoundFirst: [UInt8: [Term]] = [:]
+            var hasNames = false
+            var hasCompounds = false
+
+            for raw in terms {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                listed.insert(trimmed.lowercased())
+
+                if let term = Term.name(trimmed), seenNames.insert(term.written).inserted {
+                    hasNames = true
+                    namesByFolded[term.folded, default: []].append(term)
+                    if term.soundKey.count >= 2 {
+                        namesBySoundKey[term.soundKey, default: []].append(term)
+                    }
+                }
+                if let term = Term.compound(trimmed), seenCompounds.insert(term.written).inserted {
+                    hasCompounds = true
+                    compoundsByLetters[term.letters, default: []].append(term)
+                    if term.letters.utf8.count >= SoundAlikeVocabulary.minSoundCompoundLetters {
+                        if term.soundKey.count >= 3 {
+                            compoundsBySoundKey[term.soundKey, default: []].append(term)
+                        }
+                        if term.soundFirstByte != 0 {
+                            compoundsBySoundFirst[term.soundFirstByte, default: []].append(term)
+                        }
+                    }
+                }
+            }
+
+            self.listed = listed
+            self.hasNames = hasNames
+            self.hasCompounds = hasCompounds
+            self.namesByFolded = namesByFolded
+            self.namesBySoundKey = namesBySoundKey
+            self.compoundsByLetters = compoundsByLetters
+            self.compoundsBySoundKey = compoundsBySoundKey
+            self.compoundsBySoundFirst = compoundsBySoundFirst
         }
     }
 
@@ -84,10 +159,8 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
         let lang = locale?.language.languageCode?.identifier.lowercased() ?? "en"
         let isEnglish = lang.isEmpty || lang == "en"
 
-        let listed = Set(terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
-        let names = deduplicate(terms.compactMap(Term.name))
-        let compounds = deduplicate(terms.compactMap(Term.compound))
-        guard !names.isEmpty || !compounds.isEmpty else { return text }
+        let vocab = VocabIndex(terms: terms)
+        guard vocab.hasNames || vocab.hasCompounds else { return text }
 
         let words = tokenize(text)
         guard !words.isEmpty else { return text }
@@ -101,14 +174,12 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
             let match = matchCompound(
                 words: words,
                 at: index,
-                compounds: compounds,
-                listed: listed,
+                vocab: vocab,
                 isEnglish: isEnglish
             ) ?? matchName(
                 words: words,
                 at: index,
-                names: names,
-                listed: listed,
+                vocab: vocab,
                 isEnglish: isEnglish
             ).map { ($0, 1) }
 
@@ -141,16 +212,16 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
     private static func matchName(
         words: [WordToken],
         at index: Int,
-        names: [Term],
-        listed: Set<String>,
+        vocab: VocabIndex,
         isEnglish: Bool
     ) -> String? {
+        guard vocab.hasNames else { return nil }
         let word = words[index]
         guard !word.isProtected,
               word.isCapitalized,
               !word.startsSentence,
               word.letters.count >= 3,
-              !listed.contains(word.core.lowercased())
+              !vocab.listed.contains(word.core.lowercased())
         else { return nil }
 
         // Avoid rewriting titles like "A Study in Scarlet" where adjacent words are capitalized.
@@ -159,24 +230,24 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
         }
 
         let wordFolded = spellingFold(word.letters)
-        let exactFoldMatches = names.filter { $0.folded == wordFolded }
-        if exactFoldMatches.count == 1 {
-            return exactFoldMatches[0].written
-        }
-        if exactFoldMatches.count > 1 {
-            return nil
+        if let exactFoldMatches = vocab.namesByFolded[wordFolded] {
+            if exactFoldMatches.count == 1 {
+                return exactFoldMatches[0].written
+            }
+            if exactFoldMatches.count > 1 {
+                return nil
+            }
         }
 
         guard isEnglish else { return nil }
-        let key = soundKey(word.letters)
-        guard key.count >= 2 else { return nil }
+        let key = soundKeyFromASCII(word.letters)
+        guard key.count >= 2, let candidates = vocab.namesBySoundKey[key] else { return nil }
 
         var bestTerm: String?
         var bestDist = Int.max
         var tie = false
 
-        for term in names {
-            guard term.soundKey == key else { continue }
+        for term in candidates {
             let dist = damerauLevenshtein(word.letters, term.letters)
             guard dist > 0, dist <= maxEdits else { continue }
             if dist < bestDist {
@@ -193,11 +264,10 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
     private static func matchCompound(
         words: [WordToken],
         at index: Int,
-        compounds: [Term],
-        listed: Set<String>,
+        vocab: VocabIndex,
         isEnglish: Bool
     ) -> (String, Int)? {
-        guard !compounds.isEmpty else { return nil }
+        guard vocab.hasCompounds else { return nil }
         let maxTry = min(maxSpan, words.count - index)
         guard maxTry >= 2 else { return nil }
 
@@ -209,43 +279,64 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
             // Don't join if an interior word already has possessive "'s".
             if slice.dropLast().contains(where: { !$0.possessive.isEmpty }) { continue }
 
-            let joined = slice.map(\.letters).joined()
-            guard joined.count >= 4 else { continue }
+            var joined = ""
+            for token in slice { joined.append(token.letters) }
+            guard joined.utf8.count >= 4 else { continue }
 
-            let exact = compounds.filter { $0.letters == joined }
-            if exact.count == 1 {
-                return (exact[0].written, span)
-            }
-            if exact.count > 1 {
-                continue
+            if let exact = vocab.compoundsByLetters[joined] {
+                if exact.count == 1 {
+                    return (exact[0].written, span)
+                }
+                if exact.count > 1 {
+                    continue
+                }
             }
 
-            guard isEnglish, joined.count >= minSoundCompoundLetters else { continue }
-            let joinedKey = soundKey(joined)
-            guard joinedKey.count >= 3 else { continue }
+            guard isEnglish, joined.utf8.count >= minSoundCompoundLetters else { continue }
+            let joinedKey = soundKeyFromASCII(joined)
+            guard joinedKey.utf8.count >= 3, let firstByte = joinedKey.utf8.first else { continue }
+            let allowedEdits = joinedKey.utf8.count >= 4 ? (maxEdits + 1) : maxEdits
+
+            let soundCandidates = vocab.compoundsBySoundKey[joinedKey]
+            let firstCandidates = joined.utf8.count >= 7 ? vocab.compoundsBySoundFirst[firstByte] : nil
+            guard soundCandidates != nil || firstCandidates != nil else { continue }
+
             let foldedJoined = spellingFold(joined)
-            let allowedEdits = joinedKey.count >= 4 ? (maxEdits + 1) : maxEdits
-
             var bestTerm: String?
             var bestDist = Int.max
             var tie = false
-            for term in compounds where term.letters.count >= minSoundCompoundLetters {
+
+            @inline(__always)
+            func consider(_ term: Term, soundMatches: Bool) {
+                let cap = soundMatches ? allowedEdits : maxEdits
+                // Fast length-difference bound before DP (triangle inequality).
+                let rawLenDiff = abs(joined.utf8.count - term.letters.utf8.count)
+                let foldedLenDiff = abs(foldedJoined.utf8.count - term.folded.utf8.count)
+                if !soundMatches && rawLenDiff > maxEdits { return }
+                if min(rawLenDiff, foldedLenDiff) > cap { return }
+
                 let rawDist = damerauLevenshtein(joined, term.letters)
+                if !soundMatches && rawDist > maxEdits { return }
                 let foldedDist = damerauLevenshtein(foldedJoined, term.folded)
                 let dist = min(rawDist, foldedDist)
-                let soundMatches = term.soundKey == joinedKey
-                let tightEditMatch = term.soundKey.first == joinedKey.first
-                    && joined.count >= 7
-                    && rawDist <= maxEdits
-                guard soundMatches || tightEditMatch else { continue }
-                let cap = soundMatches ? allowedEdits : maxEdits
-                guard dist > 0, dist <= cap else { continue }
+                guard dist > 0, dist <= cap else { return }
                 if dist < bestDist {
                     bestDist = dist
                     bestTerm = term.written
                     tie = false
                 } else if dist == bestDist, bestTerm != term.written {
                     tie = true
+                }
+            }
+
+            if let soundCandidates {
+                for term in soundCandidates {
+                    consider(term, soundMatches: true)
+                }
+            }
+            if let firstCandidates {
+                for term in firstCandidates where term.soundKey != joinedKey {
+                    consider(term, soundMatches: false)
                 }
             }
             if !tie, let bestTerm {
@@ -261,83 +352,244 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
     /// folds common English homophone spellings while keeping consonant skeleton
     /// sharp enough to avoid false positives.
     static func soundKey(_ raw: String) -> String {
-        var s = asciiLetters(raw)
-        guard !s.isEmpty else { return "" }
+        soundKeyFromASCII(asciiLetters(raw))
+    }
 
-        // Leading silent consonant clusters.
-        for (prefix, replacement) in [
-            ("kn", "n"), ("gn", "n"), ("pn", "n"), ("wr", "r"), ("ps", "s"), ("wh", "w"),
-        ] where s.hasPrefix(prefix) {
-            s = replacement + s.dropFirst(prefix.count)
-            break
+    private static let leadingClusterReplacements: [(String, String)] = [
+        ("kn", "n"), ("gn", "n"), ("pn", "n"), ("wr", "r"), ("ps", "s"), ("wh", "w"),
+    ]
+
+    private static let phoneticReplacements: [(String, String)] = [
+        ("tch", "ch"), ("dge", "j"), ("ph", "f"), ("ck", "k"),
+        ("qu", "kw"), ("sch", "sk"), ("sh", "x"), ("ch", "x"),
+        ("gh", ""), ("ce", "se"), ("ci", "si"), ("cy", "sy"),
+        ("ge", "je"), ("gi", "ji"), ("gy", "jy"),
+        ("c", "k"), ("q", "k"), ("z", "s"), ("v", "f"),
+    ]
+
+    private static func soundKeyFromASCII(_ clean: String) -> String {
+        var bytes = Array(clean.utf8)
+        guard !bytes.isEmpty else { return "" }
+
+        // 1. Leading silent consonant clusters (pure byte check, zero String allocs).
+        if bytes.count >= 2 {
+            let b0 = bytes[0], b1 = bytes[1]
+            if (b0 == 0x6B && b1 == 0x6E) || (b0 == 0x67 && b1 == 0x6E) || (b0 == 0x70 && b1 == 0x6E) { // kn, gn, pn -> n
+                bytes.removeFirst()
+            } else if (b0 == 0x77 && b1 == 0x72) || (b0 == 0x70 && b1 == 0x73) { // wr -> r, ps -> s
+                bytes.removeFirst()
+            } else if b0 == 0x77 && b1 == 0x68 { // wh -> w
+                bytes.remove(at: 1)
+            }
         }
 
-        // Common English phonetic equivalents.
-        let replacements: [(String, String)] = [
-            ("tch", "ch"), ("dge", "j"), ("ph", "f"), ("ck", "k"),
-            ("qu", "kw"), ("sch", "sk"), ("sh", "x"), ("ch", "x"),
-            ("gh", ""), ("ce", "se"), ("ci", "si"), ("cy", "sy"),
-            ("ge", "je"), ("gi", "ji"), ("gy", "jy"),
-            ("c", "k"), ("q", "k"), ("z", "s"), ("v", "f"),
-        ]
-        for (from, to) in replacements {
-            s = s.replacingOccurrences(of: from, with: to)
+        // Helper: exact in-place byte-sequence replacement preserving the
+        // exact ordering of `phoneticReplacements` without String/Foundation overhead.
+        @inline(__always)
+        func replace2(_ a: UInt8, _ b: UInt8, with r0: UInt8, _ r1: UInt8 = 0) {
+            var i = 0
+            let n = bytes.count
+            guard n >= 2 else { return }
+            var found = false
+            while i + 1 < n {
+                if bytes[i] == a && bytes[i + 1] == b { found = true; break }
+                i += 1
+            }
+            guard found else { return }
+            var dst: [UInt8] = []
+            dst.reserveCapacity(n)
+            var j = 0
+            while j < n {
+                if j + 1 < n && bytes[j] == a && bytes[j + 1] == b {
+                    if r0 != 0 { dst.append(r0) }
+                    if r1 != 0 { dst.append(r1) }
+                    j += 2
+                } else {
+                    dst.append(bytes[j])
+                    j += 1
+                }
+            }
+            bytes = dst
         }
 
-        // Keep initial vowel marker, drop interior vowels, collapse doubled consonants.
-        let chars = Array(s)
-        let vowels: Set<Character> = ["a", "e", "i", "o", "u", "y"]
-        var out = ""
-        var prev: Character?
-        for (idx, ch) in chars.enumerated() {
-            let mapped: Character
-            if vowels.contains(ch) {
+        @inline(__always)
+        func replace3(_ a: UInt8, _ b: UInt8, _ c: UInt8, with r0: UInt8, _ r1: UInt8 = 0) {
+            var i = 0
+            let n = bytes.count
+            guard n >= 3 else { return }
+            var found = false
+            while i + 2 < n {
+                if bytes[i] == a && bytes[i + 1] == b && bytes[i + 2] == c { found = true; break }
+                i += 1
+            }
+            guard found else { return }
+            var dst: [UInt8] = []
+            dst.reserveCapacity(n)
+            var j = 0
+            while j < n {
+                if j + 2 < n && bytes[j] == a && bytes[j + 1] == b && bytes[j + 2] == c {
+                    if r0 != 0 { dst.append(r0) }
+                    if r1 != 0 { dst.append(r1) }
+                    j += 3
+                } else {
+                    dst.append(bytes[j])
+                    j += 1
+                }
+            }
+            bytes = dst
+        }
+
+        // Exact same sequence as the original `phoneticReplacements`:
+        // ("tch","ch"), ("dge","j"), ("ph","f"), ("ck","k"), ("qu","kw"), ("sch","sk"),
+        // ("sh","x"), ("ch","x"), ("gh",""), ("ce","se"), ("ci","si"), ("cy","sy"),
+        // ("ge","je"), ("gi","ji"), ("gy","jy"), ("c","k"), ("q","k"), ("z","s"), ("v","f")
+        replace3(0x74, 0x63, 0x68, with: 0x63, 0x68) // tch -> ch
+        replace3(0x64, 0x67, 0x65, with: 0x6A)       // dge -> j
+        replace2(0x70, 0x68, with: 0x66)             // ph -> f
+        replace2(0x63, 0x6B, with: 0x6B)             // ck -> k
+        replace2(0x71, 0x75, with: 0x6B, 0x77)       // qu -> kw
+        replace3(0x73, 0x63, 0x68, with: 0x73, 0x6B) // sch -> sk
+        replace2(0x73, 0x68, with: 0x78)             // sh -> x
+        replace2(0x63, 0x68, with: 0x78)             // ch -> x
+        replace2(0x67, 0x68, with: 0)                // gh -> ""
+        // ce/ci/cy -> se/si/sy and ge/gi/gy -> je/ji/jy (same length, in-place!)
+        for idx in 0..<bytes.count where idx + 1 < bytes.count {
+            let next = bytes[idx + 1]
+            if next == 0x65 || next == 0x69 || next == 0x79 {
+                if bytes[idx] == 0x63 { bytes[idx] = 0x73 }      // c -> s
+                else if bytes[idx] == 0x67 { bytes[idx] = 0x6A } // g -> j
+            }
+        }
+        // Single-byte folds + vowel drop + dedupe in ONE final pass!
+        var outBytes: [UInt8] = []
+        outBytes.reserveCapacity(bytes.count)
+        var prev: UInt8 = 0
+        for (idx, rawByte) in bytes.enumerated() {
+            var byte = rawByte
+            if byte == 0x63 || byte == 0x71 { byte = 0x6B }      // c, q -> k
+            else if byte == 0x7A { byte = 0x73 }                 // z -> s
+            else if byte == 0x76 { byte = 0x66 }                 // v -> f
+
+            let mapped: UInt8
+            if byte < 128 && vowelBytes[Int(byte)] {
                 if idx == 0 {
-                    mapped = "a"
+                    mapped = 0x61 // 'a'
                 } else {
                     continue
                 }
             } else {
-                mapped = ch
+                mapped = byte
             }
             if mapped != prev {
-                out.append(mapped)
+                outBytes.append(mapped)
                 prev = mapped
             }
         }
-        return out
+        return String(decoding: outBytes, as: UTF8.self)
     }
 
     /// Accent-folded + interchangeable English spelling normalization
     /// ("Stacy"/"Stacey", "Katherine"/"Catherine", "Geoff"/"Jeff", "Zofie"/"Žofie").
     private static func spellingFold(_ letters: String) -> String {
-        var s = letters
-        if s.hasSuffix("ey") && s.count > 3 {
-            s = String(s.dropLast(2)) + "y"
-        } else if s.hasSuffix("ie") && s.count > 3 {
-            s = String(s.dropLast(2)) + "y"
-        }
-        s = s.replacingOccurrences(of: "ph", with: "f")
-        s = s.replacingOccurrences(of: "ck", with: "k")
-        if s.hasPrefix("k") { s = "c" + s.dropFirst() }
-        // Collapse doubled letters ("stacey" / "jeff" / "matt").
-        var collapsed = ""
-        var prev: Character?
-        for ch in s {
-            if ch != prev {
-                collapsed.append(ch)
-                prev = ch
+        var bytes = Array(letters.utf8)
+        let n = bytes.count
+        if n > 3 {
+            let last = bytes[n - 1], prev = bytes[n - 2]
+            if (prev == 0x65 && last == 0x79) || (prev == 0x69 && last == 0x65) { // ey, ie -> y
+                bytes.removeLast()
+                bytes[n - 2] = 0x79
             }
         }
-        return collapsed
+        // Fold ph -> f, ck -> k, leading k -> c, and collapse doubled letters in one pass.
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var prevOut: UInt8 = 0
+        var i = 0
+        let count = bytes.count
+        while i < count {
+            var b: UInt8
+            if i + 1 < count && bytes[i] == 0x70 && bytes[i + 1] == 0x68 {
+                b = 0x66; i += 2
+            } else if i + 1 < count && bytes[i] == 0x63 && bytes[i + 1] == 0x6B {
+                b = 0x6B; i += 2
+            } else {
+                b = bytes[i]; i += 1
+            }
+            if out.isEmpty && b == 0x6B { b = 0x63 }
+            if b != prevOut {
+                out.append(b)
+                prevOut = b
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     static func asciiLetters(_ text: String) -> String {
-        let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        // Fast pure-ASCII path (avoids ICU folding + Locale overhead on 99%+ of words).
+        var allASCII = true
+        for b in text.utf8 where b >= 0x80 {
+            allASCII = false
+            break
+        }
+        if allASCII {
+            var out: [UInt8] = []
+            out.reserveCapacity(text.utf8.count)
+            for b in text.utf8 {
+                if b >= 0x41 && b <= 0x5A {
+                    out.append(b + 32)
+                } else if (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) {
+                    out.append(b)
+                }
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+        let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: posixLocale)
         return folded.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.lowercased()
     }
 
     static func damerauLevenshtein(_ a: String, _ b: String) -> Int {
+        // Fast pure-ASCII UTF-8 byte path (3 flat rows, zero nested [[Int]] allocations).
+        let aUTF8 = a.utf8
+        let bUTF8 = b.utf8
+        var asciiOnly = true
+        for byte in aUTF8 where byte >= 0x80 { asciiOnly = false; break }
+        if asciiOnly {
+            for byte in bUTF8 where byte >= 0x80 { asciiOnly = false; break }
+        }
+        if asciiOnly {
+            let m = aUTF8.count
+            let n = bUTF8.count
+            if m == 0 { return n }
+            if n == 0 { return m }
+            if abs(m - n) > maxEdits + 1 { return abs(m - n) }
+
+            let s = Array(aUTF8)
+            let t = Array(bUTF8)
+            var prev2 = [Int](repeating: 0, count: n + 1)
+            var prev1 = [Int](repeating: 0, count: n + 1)
+            var curr = [Int](repeating: 0, count: n + 1)
+            for j in 0...n { prev1[j] = j }
+
+            for i in 1...m {
+                curr[0] = i
+                let si = s[i - 1]
+                let siPrev: UInt8 = i > 1 ? s[i - 2] : 0
+                for j in 1...n {
+                    let tj = t[j - 1]
+                    let cost = si == tj ? 0 : 1
+                    var best = min(prev1[j] + 1, curr[j - 1] + 1, prev1[j - 1] + cost)
+                    if i > 1 && j > 1 && si == t[j - 2] && siPrev == tj {
+                        let trans = prev2[j - 2] + 1
+                        if trans < best { best = trans }
+                    }
+                    curr[j] = best
+                }
+                swap(&prev2, &prev1)
+                swap(&prev1, &curr)
+            }
+            return prev1[n]
+        }
+
         let s = Array(a)
         let t = Array(b)
         let m = s.count
@@ -346,21 +598,26 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
         if n == 0 { return m }
         if abs(m - n) > maxEdits + 1 { return abs(m - n) }
 
-        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
-        for i in 0...m { dp[i][0] = i }
-        for j in 0...n { dp[0][j] = j }
+        var prev2 = [Int](repeating: 0, count: n + 1)
+        var prev1 = [Int](repeating: 0, count: n + 1)
+        var curr = [Int](repeating: 0, count: n + 1)
+        for j in 0...n { prev1[j] = j }
 
         for i in 1...m {
+            curr[0] = i
             for j in 1...n {
                 let cost = s[i - 1] == t[j - 1] ? 0 : 1
-                var best = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+                var best = min(prev1[j] + 1, curr[j - 1] + 1, prev1[j - 1] + cost)
                 if i > 1 && j > 1 && s[i - 1] == t[j - 2] && s[i - 2] == t[j - 1] {
-                    best = min(best, dp[i - 2][j - 2] + 1)
+                    let trans = prev2[j - 2] + 1
+                    if trans < best { best = trans }
                 }
-                dp[i][j] = best
+                curr[j] = best
             }
+            swap(&prev2, &prev1)
+            swap(&prev1, &curr)
         }
-        return dp[m][n]
+        return prev1[n]
     }
 
     // MARK: - Tokenization
@@ -434,10 +691,6 @@ nonisolated enum SoundAlikeVocabulary: Sendable {
         in text: String,
         rawRange: Range<String.Index>
     ) -> (Range<String.Index>, String, String, Bool) {
-        let leadChars = Set<Character>(["(", "[", "{", "\"", "'", "“", "‘"])
-        let trailChars = Set<Character>([",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "'", "”", "’"])
-        let sentenceEnders = Set<Character>([".", "?", "!", ":"])
-
         var start = rawRange.lowerBound
         var end = rawRange.upperBound
         while start < end, leadChars.contains(text[start]) {

@@ -260,50 +260,28 @@ struct LiveDeliveryCheck: DeliveryChecking {
     ///   every browser and Electron app without hardcoding bundle IDs.
     nonisolated static func isVerifiableTextElement(_ element: AXUIElement) -> Bool {
         AXUIElementSetMessagingTimeout(element, Self.axTimeoutSeconds)
-        var roleRaw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element, kAXRoleAttribute as CFString, &roleRaw
-        ) == .success,
-            let role = roleRaw as? String,
-            EditableFocus.textCapableRoles.contains(role)
+        // One batched IPC for role, DOM markers and document length.
+        let batch = AXBatchRead.values(element, [
+            kAXRoleAttribute,
+            "AXDOMClassList",
+            "AXDOMIdentifier",
+            kAXEditableAncestorAttribute as String,
+            kAXNumberOfCharactersAttribute,
+        ])
+        guard let role = batch[0] as? String,
+              EditableFocus.textCapableRoles.contains(role)
         else { return false }
 
         // Reject web/Chromium/Electron DOM editors (async/virtualized AX caches).
-        for webAttr in ["AXDOMClassList", "AXDOMIdentifier", kAXEditableAncestorAttribute as String] {
-            var value: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, webAttr as CFString, &value) == .success,
-               value != nil
-            {
-                return false
-            }
+        for index in 1...3 where !(batch[index] is NSNull) {
+            return false
         }
-        // Also reject any element nested inside a web content container
-        // (`AXWebArea` / `AXRootWebArea` / `AXBrowser`), catching plain HTML
-        // inputs and Monaco textareas that omit DOM class/id attributes.
-        var ancestor: AXUIElement? = element
-        var hops = 0
-        while let current = ancestor, hops < 16 {
-            var parentRaw: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRaw) == .success,
-                  let raw = parentRaw,
-                  CFGetTypeID(raw) == AXUIElementGetTypeID()
-            else { break }
-            let parentEl = unsafeDowncast(raw, to: AXUIElement.self)
-            AXUIElementSetMessagingTimeout(parentEl, Self.axTimeoutSeconds)
-            var pRoleRaw: CFTypeRef?
-            if AXUIElementCopyAttributeValue(parentEl, kAXRoleAttribute as CFString, &pRoleRaw) == .success,
-               let pRole = pRoleRaw as? String,
-               EditableFocus.isWebContentRole(pRole)
-            {
-                return false
-            }
-            ancestor = parentEl
-            hops += 1
-        }
+        guard let characters = (batch[4] as? NSNumber)?.intValue else { return false }
 
-        // Require BOTH AXValue and AXSelectedText settable AND a live character count:
-        // native AppKit/SwiftUI text inputs satisfy all three; terminals and custom
-        // editors do not.
+        // Require BOTH AXValue and AXSelectedText settable AND a live character
+        // count: native AppKit/SwiftUI text inputs satisfy all three; terminals
+        // and custom editors do not. Checked BEFORE the parent walk so those
+        // elements skip the walk entirely.
         var valueSettable: DarwinBoolean = false
         guard AXUIElementIsAttributeSettable(
             element, kAXValueAttribute as CFString, &valueSettable
@@ -316,7 +294,33 @@ struct LiveDeliveryCheck: DeliveryChecking {
         ) == .success, selectedSettable.boolValue else {
             return false
         }
-        return characterCount(element) != nil
+        _ = characters
+
+        // Also reject any element nested inside a web content container
+        // (`AXWebArea` / `AXRootWebArea` / `AXBrowser`), catching plain HTML
+        // inputs and Monaco textareas that omit DOM class/id attributes.
+        // One batched IPC per hop; stop at the window/application boundary.
+        let firstParent = AXBatchRead.values(element, [kAXParentAttribute])
+        var ancestor = AXBatchRead.element(firstParent[0])
+        var hops = 0
+        while let current = ancestor, hops < 16 {
+            AXUIElementSetMessagingTimeout(current, Self.axTimeoutSeconds)
+            let values = AXBatchRead.values(current, [
+                kAXParentAttribute,
+                kAXRoleAttribute,
+            ])
+            if let parentRole = values[1] as? String {
+                if EditableFocus.isWebContentRole(parentRole) {
+                    return false
+                }
+                if parentRole == kAXWindowRole as String || parentRole == kAXApplicationRole as String {
+                    break
+                }
+            }
+            ancestor = AXBatchRead.element(values[0])
+            hops += 1
+        }
+        return true
     }
 
     /// Focused element, only when this pid owns it. Any error → nil (no
@@ -351,21 +355,20 @@ struct LiveDeliveryCheck: DeliveryChecking {
     /// unsupported roles, errors). Content is never read.
     nonisolated static func sample(_ element: AXUIElement) -> CaretSample? {
         AXUIElementSetMessagingTimeout(element, Self.axTimeoutSeconds)
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element, kAXSelectedTextRangeAttribute as CFString, &raw
-        ) == .success,
-            let value = raw,
-            CFGetTypeID(value) == AXValueGetTypeID()
-        else { return nil }
+        let batch = AXBatchRead.values(element, [
+            kAXSelectedTextRangeAttribute,
+            kAXNumberOfCharactersAttribute,
+        ])
+        let rangeObj = batch[0] as AnyObject
+        guard CFGetTypeID(rangeObj) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
-        guard AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cfRange, &range) else {
+        guard AXValueGetValue(unsafeDowncast(rangeObj, to: AXValue.self), .cfRange, &range) else {
             return nil
         }
         return CaretSample(
             location: range.location,
             length: range.length,
-            characters: characterCount(element)
+            characters: (batch[1] as? NSNumber)?.intValue
         )
     }
 

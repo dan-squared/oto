@@ -58,6 +58,8 @@ final class FlowBarPanel {
     /// Vsync values-link state (fluid waves). Nil unless bars are live.
     private var valuesLink: CADisplayLink?
     private var liveSource: FlowBarModel?
+    private var levelBox: LevelFeedBox?
+    private var liveTick: UInt64 = 0
     /// Test hook: display link active (bars rendering at vsync).
     var isLiveValues: Bool { valuesLink != nil }
     /// Drag-and-snap state (Phase 8). While true the controller renders
@@ -333,14 +335,16 @@ final class FlowBarPanel {
     /// liveValues:true to render while the link owns transforms, so the two
     /// clocks never fight. Nil source stops the link. Link: `NSView.displayLink`
     /// (macOS spelling — `+displayLinkWithTarget:selector:` is iOS-only).
-    func setLiveValues(_ source: FlowBarModel?) {
+    func setLiveValues(_ source: FlowBarModel?, box: LevelFeedBox? = nil) {
         guard source != nil else {
             valuesLink?.invalidate()
             valuesLink = nil
             liveSource = nil
+            levelBox = nil
             return
         }
         liveSource = source
+        levelBox = box
         guard valuesLink == nil else { return }
         let target = WeakDisplayLinkTarget(owner: self)
         let link = content.displayLink(target: target, selector: #selector(WeakDisplayLinkTarget.tick(_:)))
@@ -350,6 +354,13 @@ final class FlowBarPanel {
 
     fileprivate func pushLiveValues(_ link: CADisplayLink) {
         guard let source = liveSource else { return }
+        // Pull the latest RMS directly on the display-link clock instead of
+        // running a separate 16 ms analyzer timer. Consume-once: stale values
+        // are dropped by definition.
+        if let box = levelBox, let rms = box.takeLatest() {
+            liveTick &+= 1
+            source.ingestLevel(VisualizerMath.level(rms: rms), tick: liveTick)
+        }
         // Frame clock: the model smooths toward the analyzer's target with
         // this timestamp's delta, then the bars draw the smoothed level with
         // the same timestamp's ripple phase (60 and 120 Hz both 1:1).
@@ -659,7 +670,10 @@ extension FlowBarPanel: PillDragDelegate {
 /// colors keep the ghost legible over both light and dark surfaces.
 final class SnapIndicatorView: NSView {
     var highlighted = false {
-        didSet { needsDisplay = true }
+        didSet {
+            guard highlighted != oldValue else { return }
+            needsDisplay = true
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {

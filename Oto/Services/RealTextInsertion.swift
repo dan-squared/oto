@@ -378,11 +378,18 @@ final class RealTextInsertion: TextInserting {
             if caretOpaque {
                 formatted = text
             } else if let contextProvider = events.caretContext {
-                formatted = SmartSpacing.apply(to: text, context: contextProvider(pid))
+                let context = await Task.detached(priority: .userInitiated) {
+                    contextProvider(pid)
+                }.value
+                formatted = SmartSpacing.apply(to: text, context: context)
             } else {
+                let provider = events.charBeforeCaret
+                let previous = await Task.detached(priority: .userInitiated) {
+                    provider(pid)
+                }.value
                 formatted = SmartSpacing.apply(
                     to: text,
-                    characterBeforeCaret: events.charBeforeCaret(pid)
+                    characterBeforeCaret: previous
                 )
             }
             if let direct = await postDirectIfPreferred(formatted, pid: pid, context: .insert) {
@@ -1478,48 +1485,66 @@ enum SmartSpacing: Sendable {
         let focused = unsafeDowncast(raw, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(focused, axTimeoutSeconds)
 
+        // One batched IPC for role/subrole/selection/document length.
+        let batch = AXBatchRead.values(focused, [
+            kAXRoleAttribute,
+            kAXSubroleAttribute,
+            kAXSelectedTextRangeAttribute,
+            kAXNumberOfCharactersAttribute,
+        ])
+
         // Never inspect secure password fields.
-        for attr in [kAXRoleAttribute as CFString, kAXSubroleAttribute as CFString] {
-            var val: CFTypeRef?
-            if AXUIElementCopyAttributeValue(focused, attr, &val) == .success,
-               (val as? String) == (kAXSecureTextFieldSubrole as String)
-            {
-                return nil
-            }
+        if (batch[0] as? String) == (kAXSecureTextFieldSubrole as String)
+            || (batch[1] as? String) == (kAXSecureTextFieldSubrole as String)
+        {
+            return nil
         }
 
-        var rangeRaw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            focused, kAXSelectedTextRangeAttribute as CFString, &rangeRaw
-        ) == .success,
-            let rangeVal = rangeRaw,
-            CFGetTypeID(rangeVal) == AXValueGetTypeID()
-        else { return nil }
-
+        let rangeObj = batch[2] as AnyObject
+        guard CFGetTypeID(rangeObj) == AXValueGetTypeID() else { return nil }
         var selection = CFRange()
-        guard AXValueGetValue(unsafeDowncast(rangeVal, to: AXValue.self), .cfRange, &selection),
+        guard AXValueGetValue(unsafeDowncast(rangeObj, to: AXValue.self), .cfRange, &selection),
               selection.length == 0
         else { return nil }
+        let documentLength = (batch[3] as? NSNumber)?.intValue
 
         var prefix = ""
+        var stringRangeUnsupported = false
         if selection.location > 0 {
             let candidates = [min(32, selection.location), min(8, selection.location), min(2, selection.location), 1]
             var tried = Set<Int>()
-            for units in candidates where units > 0 && tried.insert(units).inserted {
-                if let str = axString(for: focused, location: selection.location - units, length: units),
-                   !str.isEmpty
-                {
-                    prefix = str
-                    break
+            prefixLoop: for units in candidates where units > 0 && tried.insert(units).inserted {
+                switch axStringResult(for: focused, location: selection.location - units, length: units) {
+                case .success(let str):
+                    if !str.isEmpty {
+                        prefix = str
+                        break prefixLoop
+                    }
+                case .unsupported:
+                    stringRangeUnsupported = true
+                    break prefixLoop
+                case .failure:
+                    continue
                 }
             }
         }
 
         var suffix = ""
-        for units in [8, 2, 1] {
-            if let str = axString(for: focused, location: selection.location, length: units) {
-                suffix = str
-                break
+        if !stringRangeUnsupported, documentLength.map({ selection.location < $0 }) ?? true {
+            let remaining = documentLength.map { max(0, $0 - selection.location) }
+            let candidates = [8, 2, 1].map { units in remaining.map { min(units, $0) } ?? units }
+            var tried = Set<Int>()
+            suffixLoop: for units in candidates where units > 0 && tried.insert(units).inserted {
+                switch axStringResult(for: focused, location: selection.location, length: units) {
+                case .success(let str):
+                    suffix = str
+                    break suffixLoop
+                case .unsupported:
+                    stringRangeUnsupported = true
+                    break suffixLoop
+                case .failure:
+                    continue
+                }
             }
         }
 
@@ -1529,14 +1554,20 @@ enum SmartSpacing: Sendable {
         return CaretContext(prefix: prefix, suffix: suffix)
     }
 
-    private nonisolated static func axString(
+    private nonisolated enum AXStringResult {
+        case success(String)
+        case unsupported
+        case failure
+    }
+
+    private nonisolated static func axStringResult(
         for element: AXUIElement,
         location: Int,
         length: Int
-    ) -> String? {
-        guard location >= 0, length > 0 else { return nil }
+    ) -> AXStringResult {
+        guard location >= 0, length > 0 else { return .failure }
         var queryRange = CFRange(location: location, length: length)
-        guard let param = AXValueCreate(.cfRange, &queryRange) else { return nil }
+        guard let param = AXValueCreate(.cfRange, &queryRange) else { return .failure }
         var strRaw: CFTypeRef?
         let status = AXUIElementCopyParameterizedAttributeValue(
             element,
@@ -1544,7 +1575,15 @@ enum SmartSpacing: Sendable {
             param,
             &strRaw
         )
-        guard status == .success, let str = strRaw as? String else { return nil }
-        return str
+        guard status == .success else {
+            switch status {
+            case .parameterizedAttributeUnsupported, .attributeUnsupported, .notImplemented:
+                return .unsupported
+            default:
+                return .failure
+            }
+        }
+        guard let str = strRaw as? String else { return .failure }
+        return .success(str)
     }
 }

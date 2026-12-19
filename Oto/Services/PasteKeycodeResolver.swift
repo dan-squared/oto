@@ -33,6 +33,10 @@ enum PasteKeycodeResolver {
         var snapshot: LayoutSnapshot?
         var dirty = true
         var observerInstalled = false
+        /// Bumped whenever `snapshot` is replaced; `resolved` is only valid
+        /// for the current generation as the layout changed underneath it.
+        var generation: UInt64 = 0
+        var resolved: [Character: CGKeyCode] = [:]
     }
 
     private nonisolated static let cache = Mutex(CacheState())
@@ -75,9 +79,27 @@ enum PasteKeycodeResolver {
     /// layer, then the ASCII-capable layout (for non-Latin layouts like Russian,
     /// Hebrew, Arabic, Greek), falling back to ANSI constants on any failure.
     nonisolated static func keyCode(for letter: Character) -> CGKeyCode {
-        guard let snapshot = readSnapshot() else {
+        guard let (snapshot, generation) = readSnapshotState() else {
             return CGKeyCode(fallback(for: letter))
         }
+        let cachedHit: CGKeyCode? = cache.withLock { state in
+            state.generation == generation ? state.resolved[letter] : nil
+        }
+        if let cachedHit { return cachedHit }
+
+        let resolvedResult: CGKeyCode? = resolveKeyCode(for: letter, snapshot: snapshot)
+        let result = resolvedResult ?? CGKeyCode(fallback(for: letter))
+        cache.withLock { state in
+            if state.generation == generation {
+                state.resolved[letter] = result
+            }
+        }
+        return result
+    }
+
+    private nonisolated static func resolveKeyCode(
+        for letter: Character, snapshot: LayoutSnapshot
+    ) -> CGKeyCode? {
         if let current = snapshot.currentData {
             if let found = keyCode(for: letter, translate: { code in
                 translate(
@@ -122,7 +144,7 @@ enum PasteKeycodeResolver {
                 return CGKeyCode(found)
             }
         }
-        return CGKeyCode(fallback(for: letter))
+        return nil
     }
 
     /// Live translator: UCKeyTranslate over the cached layout (Command layer
@@ -200,17 +222,24 @@ enum PasteKeycodeResolver {
     /// schedule an async main-thread refresh rather than calling TIS off-main
     /// or blocking with `DispatchQueue.main.sync`.
     private nonisolated static func readSnapshot() -> LayoutSnapshot? {
+        readSnapshotState()?.0
+    }
+
+    private nonisolated static func readSnapshotState() -> (LayoutSnapshot, UInt64)? {
         installObserverIfNeeded()
-        let (cached, isDirty) = cache.withLock { ($0.snapshot, $0.dirty) }
-        if !isDirty, let cached { return cached }
+        let (cached, isDirty, cachedGeneration) = cache.withLock { ($0.snapshot, $0.dirty, $0.generation) }
+        if !isDirty, let cached { return (cached, cachedGeneration) }
 
         if Thread.isMainThread {
             let fresh = fetchLayoutOnMainThread()
-            cache.withLock { state in
+            return cache.withLock { state in
                 state.snapshot = fresh
                 state.dirty = false
+                state.generation &+= 1
+                state.resolved.removeAll(keepingCapacity: true)
+                guard let fresh else { return nil }
+                return (fresh, state.generation)
             }
-            return fresh
         }
 
         // Off-main thread: schedule an async main-thread refresh and return
@@ -220,9 +249,11 @@ enum PasteKeycodeResolver {
             cache.withLock { state in
                 state.snapshot = fresh
                 state.dirty = false
+                state.generation &+= 1
+                state.resolved.removeAll(keepingCapacity: true)
             }
         }
-        return cached
+        return cached.map { ($0, cachedGeneration) }
     }
 
     private nonisolated static func fetchLayoutOnMainThread() -> LayoutSnapshot? {

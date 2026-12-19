@@ -309,12 +309,25 @@ nonisolated enum TechTermsCorrector: Sendable {
 
     // MARK: - Private matching
 
+    private static let leadChars: Set<Character> = ["(", "[", "{", "\"", "'", "“", "‘"]
+    private static let trailChars: Set<Character> = [",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "'", "”", "’"]
+    private static let multiWordByFirst: [String: [(tokens: [String], written: String, lettersKey: String)]] = {
+        var map: [String: [(tokens: [String], written: String, lettersKey: String)]] = [:]
+        for phrase in multiWordPhrases {
+            guard let first = phrase.tokens.first else { continue }
+            let key = phrase.written.lowercased().filter(\.isLetter)
+            map[first, default: []].append((phrase.tokens, phrase.written, key))
+        }
+        return map
+    }()
+
     private static func matchMultiWord(
         tokens: [Token],
         at start: Int,
         userByLetters: [String: String]
     ) -> (span: Int, replacement: String)? {
-        for phrase in multiWordPhrases {
+        guard let candidates = multiWordByFirst[tokens[start].lowerCore] else { return nil }
+        for phrase in candidates {
             let count = phrase.tokens.count
             guard start + count <= tokens.count else { continue }
             var matched = true
@@ -332,8 +345,7 @@ nonisolated enum TechTermsCorrector: Sendable {
                 }
             }
             if matched {
-                let key = phrase.written.lowercased().filter(\.isLetter)
-                return (count, userByLetters[key] ?? phrase.written)
+                return (count, userByLetters[phrase.lettersKey] ?? phrase.written)
             }
         }
         return nil
@@ -427,6 +439,11 @@ nonisolated enum TechTermsCorrector: Sendable {
     // MARK: - Tokenization & span protection
 
     private static func findProtectedRanges(in text: String) -> [Range<String.Index>] {
+        // Fast skip: protected spans require at least one of `, :, @, / or mid-token .
+        let hasMarker = text.utf8.contains { b in
+            b == 0x60 || b == 0x3A || b == 0x40 || b == 0x2F || b == 0x2E
+        }
+        guard hasMarker else { return [] }
         let nsText = text as NSString
         let full = NSRange(location: 0, length: nsText.length)
         return protectedSpanRegex.matches(in: text, options: [], range: full).compactMap {
@@ -478,8 +495,6 @@ nonisolated enum TechTermsCorrector: Sendable {
     }
 
     private static func peelPunctuation(_ raw: String) -> (lead: String, core: String, trail: String) {
-        let leadChars = Set<Character>(["(", "[", "{", "\"", "'", "“", "‘"])
-        let trailChars = Set<Character>([",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "'", "”", "’"])
         var start = raw.startIndex
         var end = raw.endIndex
         while start < end, leadChars.contains(raw[start]) {

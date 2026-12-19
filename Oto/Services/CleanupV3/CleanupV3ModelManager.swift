@@ -18,6 +18,7 @@ import CoreML
 import CryptoKit
 import Foundation
 import os
+import Synchronization
 
 nonisolated enum CleanupV3ModelState: Equatable, Sendable {
     case notInstalled
@@ -93,8 +94,15 @@ actor CleanupV3ModelManager {
     private let sessionConfiguration: URLSessionConfiguration
     private let log = Logger(subsystem: "app.Oto", category: "cleanup-v3-model")
 
+    private let cachedReadyDir = Mutex<URL?>(nil)
+
     private(set) var state: CleanupV3ModelState = .notInstalled {
         didSet {
+            if case .installed = state {
+                cachedReadyDir.withLock { $0 = finalModelDirectory }
+            } else {
+                cachedReadyDir.withLock { $0 = nil }
+            }
             guard state != oldValue else { return }
             for continuation in observers.values {
                 continuation.yield(state)
@@ -131,10 +139,15 @@ actor CleanupV3ModelManager {
         config.waitsForConnectivity = false
         self.sessionConfiguration = config
 
-        self.state = Self.inspectDiskState(
+        let initial = Self.inspectDiskState(
             modelsRoot: self.modelsRoot,
             expectedSHA256: expectedSHA256
         )
+        self.state = initial
+        if case .installed = initial {
+            let dir = self.modelsRoot.appendingPathComponent(CleanupV3ModelArtifact.rootDirectoryName, isDirectory: true)
+            self.cachedReadyDir.withLock { $0 = dir }
+        }
     }
 
     func setWillDeleteHandler(_ handler: (@Sendable () async -> Void)?) {
@@ -154,10 +167,7 @@ actor CleanupV3ModelManager {
     }
 
     nonisolated func installedModelDirectoryIfReady() -> URL? {
-        if case .installed = Self.inspectDiskState(modelsRoot: modelsRoot, expectedSHA256: expectedSHA256) {
-            return finalModelDirectory
-        }
-        return nil
+        cachedReadyDir.withLock { $0 }
     }
 
     func stateUpdates() -> AsyncStream<CleanupV3ModelState> {

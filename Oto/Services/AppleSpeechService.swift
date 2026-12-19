@@ -139,7 +139,6 @@ actor AppleSpeechService: SpeechServing {
     private let streamingEnabledProvider: @Sendable () -> Bool
 
     private let relay: AudioBufferRelay
-    private let permissions: PermissionsManager
     private let feedBox = AudioFeedBox()
     private let log = Logger(subsystem: "app.Oto", category: "speech")
 
@@ -152,11 +151,9 @@ actor AppleSpeechService: SpeechServing {
 
     init(
         relay: AudioBufferRelay,
-        permissions: PermissionsManager = PermissionsManager(),
         streamingEnabledProvider: @escaping @Sendable () -> Bool = { LiveStreamingSettings.isEnabled() }
     ) {
         self.relay = relay
-        self.permissions = permissions
         self.streamingEnabledProvider = streamingEnabledProvider
     }
 
@@ -187,12 +184,8 @@ actor AppleSpeechService: SpeechServing {
             }
         }
 
-        // 1. Microphone first (most actionable recovery).
-        guard await permissions.ensureMicrophone() else {
-            throw SpeechReadiness.microphoneDenied
-        }
-        guard sessionGeneration == gen else { throw CancellationError() }
-
+        // Microphone access is gated by DictationCoordinator before prepare()
+        // runs, so no duplicate TCC check is needed here.
         guard SpeechTranscriber.isAvailable else {
             throw SpeechReadiness.unsupportedLocale
         }
@@ -223,8 +216,9 @@ actor AppleSpeechService: SpeechServing {
         PerfTrace.end(.localeResolve, tLocale)
 
         // 3. Readiness inspection — probe module for the status call.
-        // Enable volatile + fast results whenever live streaming is active so
-        // words appear immediately with crisp committed vs blurred upcoming spans.
+        // Enable volatile + fast results (Apple's `progressiveTranscription`
+        // preset) whenever live streaming is active so words stream at speaking
+        // cadence (~100 ms) and give the display stabilizer rapid consensus.
         let streamingActive = (partialUpdateHandler != nil && streamingEnabledProvider()) || onPartial != nil
         let reportingOptions: Set<SpeechTranscriber.ReportingOption> = streamingActive
             ? [.volatileResults, .fastResults]
@@ -236,8 +230,9 @@ actor AppleSpeechService: SpeechServing {
             attributeOptions: []
         )
         let tProbe = PerfTrace.begin(.assetProbe)
-        let installed = await SpeechTranscriber.installedLocales
-        let status = await AssetInventory.status(forModules: [transcriber])
+        async let installedProbe = SpeechTranscriber.installedLocales
+        async let statusProbe = AssetInventory.status(forModules: [transcriber])
+        let (installed, status) = await (installedProbe, statusProbe)
         let readiness = SpeechReadinessMapper.map(
             microphoneGranted: true,
             resolvedLocale: resolved,
@@ -261,19 +256,25 @@ actor AppleSpeechService: SpeechServing {
         let tWarm = PerfTrace.begin(.engineWarm)
         let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
-        if !contextualTerms.isEmpty {
+        let terms = contextualTerms
+        let logRef = log
+        async let contextSetup: Void = {
+            guard !terms.isEmpty else { return }
             let context = AnalysisContext()
-            context.contextualStrings[.general] = contextualTerms
+            context.contextualStrings[.general] = terms
             do {
                 try await analyzer.setContext(context)
             } catch {
-                log.notice("failed to set contextual strings: \(error.localizedDescription, privacy: .public)")
+                logRef.notice("failed to set contextual strings: \(error.localizedDescription, privacy: .public)")
             }
-        }
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+        }()
+        async let formatProbe = SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+        guard let format = await formatProbe else {
+            await contextSetup
             PerfTrace.end(.engineWarm, tWarm)
             throw SpeechSessionError.engineFailure("no compatible audio format")
         }
+        await contextSetup
         do {
             try await analyzer.prepareToAnalyze(in: format)
         } catch {
@@ -392,18 +393,25 @@ actor AppleSpeechService: SpeechServing {
     // MARK: - Private
 
     private func consumeResults(for transcriber: SpeechTranscriber) async {
+        var lastVolatileText = ""
         do {
             for try await result in transcriber.results {
                 guard !Task.isCancelled, self.transcriber === transcriber else { break }
                 let text = String(result.text.characters)
                 if result.isFinal {
                     finalizedText += text
-                    onPartial?(finalizedText)
+                    let remainingVolatile = Self.remainingVolatileSuffix(
+                        previousVolatile: lastVolatileText,
+                        finalizedChunk: text
+                    )
+                    lastVolatileText = remainingVolatile
+                    onPartial?(remainingVolatile.isEmpty ? finalizedText : finalizedText + remainingVolatile)
                     partialUpdateHandler?(SpeechPartialUpdate(
                         committedText: finalizedText,
-                        volatileText: ""
+                        volatileText: remainingVolatile
                     ))
                 } else {
+                    lastVolatileText = text
                     onPartial?(finalizedText + text)
                     partialUpdateHandler?(SpeechPartialUpdate(
                         committedText: finalizedText,
@@ -414,6 +422,51 @@ actor AppleSpeechService: SpeechServing {
         } catch {
             // Stream ended or task cancelled — teardown owns the outcome.
         }
+    }
+
+    /// When `SpeechTranscriber` finalizes an earlier time range while the user
+    /// is mid-sentence, preserves any trailing unfinalized words from the prior
+    /// volatile hypothesis instead of emitting `volatileText: ""` (which would
+    /// briefly blink those words off screen until the next volatile result).
+    nonisolated static func remainingVolatileSuffix(
+        previousVolatile: String,
+        finalizedChunk: String
+    ) -> String {
+        let prevTrimmed = previousVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prevTrimmed.isEmpty else { return "" }
+        let finTrimmed = finalizedChunk.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !finTrimmed.isEmpty else { return prevTrimmed }
+
+        let prevWords = prevTrimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        let finWords = finTrimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard prevWords.count > finWords.count else { return "" }
+
+        // Exact normalized word-prefix match (handles punctuation/casing edits on finalization).
+        var allMatch = true
+        for i in 0..<finWords.count {
+            if !LiveTranscriptStabilizer.wordsMatch(prevWords[i], finWords[i]) {
+                allMatch = false
+                break
+            }
+        }
+        if allMatch {
+            return prevWords.dropFirst(finWords.count).joined(separator: " ")
+        }
+
+        // Tolerance for a single mid-prefix word revision when the final word
+        // of the finalized chunk aligns near the expected boundary.
+        if finWords.count >= 2, let finLast = finWords.last {
+            let searchStart = max(0, finWords.count - 2)
+            let searchEnd = min(prevWords.count - 1, finWords.count)
+            for idx in searchStart...searchEnd where LiveTranscriptStabilizer.wordsMatch(prevWords[idx], finLast) {
+                let tailStart = idx + 1
+                if tailStart < prevWords.count {
+                    return prevWords.dropFirst(tailStart).joined(separator: " ")
+                }
+                return ""
+            }
+        }
+        return ""
     }
 
     private func teardown() {

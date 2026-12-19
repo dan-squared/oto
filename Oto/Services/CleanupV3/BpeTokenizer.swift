@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Hugging Face byte-level BPE tokenizer (`src/dictation/cleanup/v2/bpe.rs`).
 ///
@@ -112,6 +113,9 @@ nonisolated final class BpeTokenizer: Sendable {
     private let merges: [UInt64: MergeResult]
     private let byteTokenIDs: [UInt32?]
     private let addedTokens: [(content: String, id: UInt32)]
+    private let addedTokenFirstBytes: [Bool]
+    private let pieceCache = Mutex<[String: [UInt32]]>([:])
+    private static let pieceCacheLimit = 4096
     let clsID: UInt32
     let sepID: UInt32
 
@@ -127,6 +131,13 @@ nonisolated final class BpeTokenizer: Sendable {
         self.merges = merges
         self.byteTokenIDs = byteTokenIDs
         self.addedTokens = addedTokens
+        var firstBytes = [Bool](repeating: false, count: 256)
+        for (content, _) in addedTokens {
+            if let b = content.utf8.first {
+                firstBytes[Int(b)] = true
+            }
+        }
+        self.addedTokenFirstBytes = firstBytes
         self.clsID = clsID
         self.sepID = sepID
     }
@@ -228,8 +239,33 @@ nonisolated final class BpeTokenizer: Sendable {
     }
 
     func encodeWord(_ word: String) -> [UInt32] {
-        let normalized = word.precomposedStringWithCanonicalMapping
+        // Pure-ASCII strings are already in NFC canonical form.
+        var isASCII = true
+        var mayContainAdded = false
+        for byte in word.utf8 {
+            if byte >= 0x80 { isASCII = false }
+            if addedTokenFirstBytes[Int(byte)] { mayContainAdded = true }
+        }
+
+        if isASCII && !mayContainAdded {
+            var ids: [UInt32] = []
+            encodeText(word, isASCII: true, into: &ids)
+            return ids
+        }
+
+        let normalized = isASCII ? word : word.precomposedStringWithCanonicalMapping
+        if !isASCII && !mayContainAdded {
+            for byte in normalized.utf8 where addedTokenFirstBytes[Int(byte)] {
+                mayContainAdded = true
+                break
+            }
+        }
         var ids: [UInt32] = []
+        if !mayContainAdded {
+            encodeText(normalized, isASCII: isASCII, into: &ids)
+            return ids
+        }
+
         var rest = normalized[...]
 
         while !rest.isEmpty {
@@ -255,11 +291,11 @@ nonisolated final class BpeTokenizer: Sendable {
             }
 
             guard let match = bestRange else {
-                encodeText(String(rest), into: &ids)
+                encodeText(String(rest), isASCII: isASCII, into: &ids)
                 break
             }
             if match.lowerBound > rest.startIndex {
-                encodeText(String(rest[..<match.lowerBound]), into: &ids)
+                encodeText(String(rest[..<match.lowerBound]), isASCII: isASCII, into: &ids)
             }
             ids.append(bestTokenID)
             rest = rest[match.upperBound...]
@@ -314,8 +350,24 @@ nonisolated final class BpeTokenizer: Sendable {
         return windows
     }
 
-    private func encodeText(_ text: String, into ids: inout [UInt32]) {
+    private func encodeText(_ text: String, isASCII: Bool, into ids: inout [UInt32]) {
         guard !text.isEmpty else { return }
+        // Fast path for single-piece pure-ASCII letter or digit words (90%+ of English tokens),
+        // skipping NSString bridging and ICU piecesRegex entirely.
+        if isASCII {
+            let bytes = text.utf8
+            var allLetters = true
+            var allDigits = true
+            for b in bytes {
+                if !((b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)) { allLetters = false }
+                if !(b >= 0x30 && b <= 0x39) { allDigits = false }
+                if !allLetters && !allDigits { break }
+            }
+            if allLetters || allDigits {
+                encodePiece(text[...], into: &ids)
+                return
+            }
+        }
         let nsText = text as NSString
         let matches = Self.piecesRegex.matches(
             in: text,
@@ -329,6 +381,11 @@ nonisolated final class BpeTokenizer: Sendable {
     }
 
     private func encodePiece(_ piece: Substring, into ids: inout [UInt32]) {
+        let key = String(piece)
+        if let cached = pieceCache.withLock({ $0[key] }) {
+            ids.append(contentsOf: cached)
+            return
+        }
         var symbols: [UInt32] = []
         symbols.reserveCapacity(piece.utf8.count)
         for byte in piece.utf8 {
@@ -351,6 +408,12 @@ nonisolated final class BpeTokenizer: Sendable {
             guard bestIndex >= 0 else { break }
             symbols[bestIndex] = bestMerged
             symbols.remove(at: bestIndex + 1)
+        }
+        pieceCache.withLock { cache in
+            if cache.count >= Self.pieceCacheLimit {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = symbols
         }
         ids.append(contentsOf: symbols)
     }
