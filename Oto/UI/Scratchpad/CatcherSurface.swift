@@ -65,8 +65,11 @@ final class CatcherSurfaceView: NSView {
         layer?.masksToBounds = false
         reveal.fillColor = NSColor.black.cgColor
         fill.backgroundColor = CatcherPalette.current(effectiveAppearance).cardColor
+        fill.cornerRadius = cardRadius
+        fill.cornerCurve = .circular
+        fill.masksToBounds = true
         layer?.addSublayer(fill)
-        layer?.mask = reveal
+        layer?.mask = nil
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -123,14 +126,17 @@ final class CatcherSurfaceView: NSView {
 
     // MARK: - Settled (non-morph) state
 
-    /// Mask = the whole card, content visible. Used by the plain `show`
-    /// path (centred fade, no morph) and as the morph's destination.
+    /// Mask cleared at rest; fill uses native circular cornerRadius. Used by
+    /// the plain `show` path (centred fade, no morph) and as the morph's destination.
     func showStatic(cardRadius: CGFloat) {
         self.cardRadius = cardRadius
         isMorphing = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         reveal.removeAnimation(forKey: Self.morphKey)
+        layer?.mask = nil
+        fill.cornerRadius = cardRadius
+        fill.cornerCurve = .circular
         reveal.path = MorphGeometry.path(bounds, radius: cardRadius)
         CATransaction.commit()
         setContentAlpha(1)
@@ -153,7 +159,9 @@ final class CatcherSurfaceView: NSView {
         reveal.removeAnimation(forKey: Self.morphKey)
         // Model value first: a dropped frame can only ever show the
         // START silhouette, never an unmasked card.
+        reveal.frame = bounds
         reveal.path = MorphGeometry.path(pillRect, radius: pillRect.height / 2)
+        layer?.mask = reveal
         CATransaction.commit()
     }
 
@@ -196,6 +204,9 @@ final class CatcherSurfaceView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         reveal.removeAnimation(forKey: Self.morphKey)
+        layer?.mask = nil
+        fill.cornerRadius = cardRadius
+        fill.cornerCurve = .circular
         reveal.path = MorphGeometry.path(bounds, radius: cardRadius)
         CATransaction.commit()
     }

@@ -111,7 +111,10 @@ actor CleanupV3ModelManager {
     }
 
     private var observers: [UUID: AsyncStream<CleanupV3ModelState>.Continuation] = [:]
+    private let initialInspectionTask: Task<CleanupV3ModelState, Never>
+    private var initialInspectionApplied = false
     private var activeTask: Task<Void, Never>?
+    private var hasExplicitStateUpdate = false
     private var cancelledByUser = false
     private var onWillDeleteModel: (@Sendable () async -> Void)?
     private var onInstalledModel: (@Sendable (URL) async -> Void)?
@@ -122,13 +125,15 @@ actor CleanupV3ModelManager {
         expectedBytes: Int64 = CleanupV3ModelArtifact.expectedBytes,
         expectedSHA256: String = CleanupV3ModelArtifact.expectedSHA256
     ) {
+        let resolvedRoot: URL
         if let modelsRoot {
-            self.modelsRoot = modelsRoot
+            resolvedRoot = modelsRoot
         } else if let appSupport = try? LocalPersistence.defaultDirectory() {
-            self.modelsRoot = appSupport.appendingPathComponent("Models", isDirectory: true)
+            resolvedRoot = appSupport.appendingPathComponent("Models", isDirectory: true)
         } else {
-            self.modelsRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OtoModels", isDirectory: true)
+            resolvedRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OtoModels", isDirectory: true)
         }
+        self.modelsRoot = resolvedRoot
         self.downloadURL = downloadURL
         self.expectedBytes = expectedBytes
         self.expectedSHA256 = expectedSHA256
@@ -139,15 +144,30 @@ actor CleanupV3ModelManager {
         config.waitsForConnectivity = false
         self.sessionConfiguration = config
 
-        let initial = Self.inspectDiskState(
-            modelsRoot: self.modelsRoot,
-            expectedSHA256: expectedSHA256
-        )
-        self.state = initial
-        if case .installed = initial {
-            let dir = self.modelsRoot.appendingPathComponent(CleanupV3ModelArtifact.rootDirectoryName, isDirectory: true)
-            self.cachedReadyDir.withLock { $0 = dir }
+        // Keep init free of blocking disk I/O and runtime.json parsing.
+        // Inspect asynchronously off the actor/MainActor and publish once ready.
+        let diskTask = Task.detached(priority: .userInitiated) {
+            Self.inspectDiskState(modelsRoot: resolvedRoot, expectedSHA256: expectedSHA256)
         }
+        self.initialInspectionTask = diskTask
+        Task { [weak self] in
+            let inspected = await diskTask.value
+            await self?.applyInitialInspection(inspected)
+        }
+    }
+
+    /// Awaits completion of the asynchronous launch disk inspection so launch
+    /// prewarmers never race an empty `cachedReadyDir`.
+    func waitForInitialInspection() async {
+        let inspected = await initialInspectionTask.value
+        applyInitialInspection(inspected)
+    }
+
+    private func applyInitialInspection(_ inspected: CleanupV3ModelState) {
+        guard !initialInspectionApplied else { return }
+        initialInspectionApplied = true
+        guard activeTask == nil, !hasExplicitStateUpdate else { return }
+        state = inspected
     }
 
     func setWillDeleteHandler(_ handler: (@Sendable () async -> Void)?) {
@@ -186,15 +206,22 @@ actor CleanupV3ModelManager {
         observers.removeValue(forKey: id)
     }
 
-    func refreshStateFromDisk() -> CleanupV3ModelState {
+    func refreshStateFromDisk() async -> CleanupV3ModelState {
         guard activeTask == nil else { return state }
-        let inspected = Self.inspectDiskState(modelsRoot: modelsRoot, expectedSHA256: expectedSHA256)
+        hasExplicitStateUpdate = true
+        let root = modelsRoot
+        let expected = expectedSHA256
+        let inspected = await Task.detached(priority: .utility) {
+            Self.inspectDiskState(modelsRoot: root, expectedSHA256: expected)
+        }.value
+        guard activeTask == nil else { return state }
         state = inspected
         return inspected
     }
 
     func startDownload() {
         guard activeTask == nil else { return }
+        hasExplicitStateUpdate = true
         let current = Self.inspectDiskState(modelsRoot: modelsRoot, expectedSHA256: expectedSHA256)
         if case .installed = current {
             state = current
@@ -209,6 +236,7 @@ actor CleanupV3ModelManager {
     }
 
     func cancelDownload() async {
+        hasExplicitStateUpdate = true
         cancelledByUser = true
         if let task = activeTask {
             task.cancel()
@@ -217,10 +245,15 @@ actor CleanupV3ModelManager {
         activeTask = nil
         try? FileManager.default.removeItem(at: partialArchiveURL)
         try? FileManager.default.removeItem(at: stagingDirectory)
-        state = Self.inspectDiskState(modelsRoot: modelsRoot, expectedSHA256: expectedSHA256)
+        let root = modelsRoot
+        let expected = expectedSHA256
+        state = await Task.detached(priority: .utility) {
+            Self.inspectDiskState(modelsRoot: root, expectedSHA256: expected)
+        }.value
     }
 
     func deleteModel() async {
+        hasExplicitStateUpdate = true
         cancelledByUser = true
         if let task = activeTask {
             task.cancel()
@@ -306,77 +339,104 @@ actor CleanupV3ModelManager {
         }
 
         state = .verifying
+        let staging = stagingDirectory
+        let finalDir = finalModelDirectory
+        let expectedSize = expectedBytes
+        let expectedHash = expectedSHA256
         do {
-            let actualSize = Self.fileSize(at: partial) ?? 0
-            guard actualSize == expectedBytes else {
-                try? fm.removeItem(at: partial)
-                throw CleanupV3StoreError.sizeMismatch(got: actualSize, expected: expectedBytes)
-            }
-            let digest = try Self.sha256(of: partial)
-            guard digest == expectedSHA256 else {
-                try? fm.removeItem(at: partial)
-                throw CleanupV3StoreError.checksumMismatch
-            }
+            // Run heavy SHA-256 hashing, archive unpacking, bundle validation,
+            // and staging preparation off the actor executor so cancelDownload()
+            // stays responsive.
+            let extracted = try await Task.detached(priority: .utility) { () -> URL in
+                try Task.checkCancellation()
+                let fm = FileManager.default
+                let actualSize = Self.fileSize(at: partial) ?? 0
+                guard actualSize == expectedSize else {
+                    try? fm.removeItem(at: partial)
+                    throw CleanupV3StoreError.sizeMismatch(got: actualSize, expected: expectedSize)
+                }
+                let digest = try Self.sha256(of: partial)
+                try Task.checkCancellation()
+                guard digest == expectedHash else {
+                    try? fm.removeItem(at: partial)
+                    throw CleanupV3StoreError.checksumMismatch
+                }
 
-            try? fm.removeItem(at: stagingDirectory)
-            try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-            try CleanupV3Archive.unpack(
-                archive: partial,
-                destination: stagingDirectory,
-                root: CleanupV3ModelArtifact.rootDirectoryName,
-                limits: CleanupV3ModelArtifact.archiveLimits
-            )
-            let extracted = stagingDirectory.appendingPathComponent(
-                CleanupV3ModelArtifact.rootDirectoryName,
-                isDirectory: true
-            )
-            try Data(expectedSHA256.utf8).write(
-                to: extracted.appendingPathComponent(CleanupV3ModelArtifact.pinName),
-                options: .atomic
-            )
-            guard Self.isBundleValid(in: extracted, expectedSHA256: expectedSHA256) else {
-                throw CleanupV3StoreError.invalidBundle
+                try? fm.removeItem(at: staging)
+                try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                try CleanupV3Archive.unpack(
+                    archive: partial,
+                    destination: staging,
+                    root: CleanupV3ModelArtifact.rootDirectoryName,
+                    limits: CleanupV3ModelArtifact.archiveLimits
+                )
+                try Task.checkCancellation()
+                let extracted = staging.appendingPathComponent(
+                    CleanupV3ModelArtifact.rootDirectoryName,
+                    isDirectory: true
+                )
+                try Data(expectedHash.utf8).write(
+                    to: extracted.appendingPathComponent(CleanupV3ModelArtifact.pinName),
+                    options: .atomic
+                )
+                guard Self.isBundleValid(in: extracted, expectedSHA256: expectedHash) else {
+                    throw CleanupV3StoreError.invalidBundle
+                }
+                return extracted
+            }.value
+
+            guard !Task.isCancelled, !cancelledByUser else {
+                try? fm.removeItem(at: staging)
+                state = .notInstalled
+                return
             }
 
             // Compile BEFORE promotion: a compile failure must leave any
-            // previously installed model untouched (the old flow deleted
-            // the working model, moved the new one in, and only then
-            // compiled — a failure stranded the user with no model).
+            // previously installed model untouched.
             state = .compiling
-            _ = try await Self.resolveCompiledModelURL(in: extracted)
-            guard !Task.isCancelled, !cancelledByUser else { return }
+            _ = try await Self.resolveCompiledModelURL(in: extracted, expectedSHA256: expectedHash)
+            guard !Task.isCancelled, !cancelledByUser else {
+                try? fm.removeItem(at: staging)
+                state = .notInstalled
+                return
+            }
 
             // Swap: move the old model aside, move the new one in, and
-            // restore the old on failure. The backup lives inside staging,
-            // so the cleanup below removes it after a successful swap.
-            let backupURL = stagingDirectory.appendingPathComponent(
+            // restore the old on failure.
+            let backupURL = staging.appendingPathComponent(
                 "previous-\(UUID().uuidString)", isDirectory: true)
             var movedAside = false
-            if fm.fileExists(atPath: finalModelDirectory.path) {
-                try fm.moveItem(at: finalModelDirectory, to: backupURL)
+            if fm.fileExists(atPath: finalDir.path) {
+                try fm.moveItem(at: finalDir, to: backupURL)
                 movedAside = true
             }
             do {
-                try fm.moveItem(at: extracted, to: finalModelDirectory)
+                try fm.moveItem(at: extracted, to: finalDir)
             } catch {
                 if movedAside {
-                    try? fm.moveItem(at: backupURL, to: finalModelDirectory)
+                    try? fm.moveItem(at: backupURL, to: finalDir)
                 }
                 throw error
             }
-            try? fm.removeItem(at: stagingDirectory)
+            try? fm.removeItem(at: staging)
             try? fm.removeItem(at: partial)
+        } catch is CancellationError {
+            try? fm.removeItem(at: staging)
+            state = .notInstalled
+            return
         } catch {
-            try? fm.removeItem(at: stagingDirectory)
+            try? fm.removeItem(at: staging)
             state = .failed(reason: error.localizedDescription)
             log.error("cleanup v3 verification/unpack failed: \(error.localizedDescription, privacy: .public)")
             return
         }
 
         if let onInstalledModel {
-            await onInstalledModel(finalModelDirectory)
+            await onInstalledModel(finalDir)
         }
-        let bytes = Self.directorySize(at: finalModelDirectory)
+        let bytes = await Task.detached(priority: .utility) {
+            Self.directorySize(at: finalDir)
+        }.value
         state = .installed(diskBytes: bytes)
         log.info("cleanup v3 model installed & compiled (\(bytes, privacy: .public) bytes)")
     }
@@ -428,7 +488,10 @@ actor CleanupV3ModelManager {
             || isDirectory(folder.appendingPathComponent(CleanupV3ModelArtifact.precompiledName), fm: fm)
     }
 
-    nonisolated static func resolveCompiledModelURL(in folder: URL) async throws -> URL {
+    nonisolated static func resolveCompiledModelURL(
+        in folder: URL,
+        expectedSHA256: String = CleanupV3ModelArtifact.expectedSHA256
+    ) async throws -> URL {
         let fm = FileManager.default
         let precompiled = folder.appendingPathComponent(CleanupV3ModelArtifact.precompiledName, isDirectory: true)
         if isDirectory(precompiled, fm: fm) {
@@ -438,14 +501,14 @@ actor CleanupV3ModelManager {
         guard isDirectory(package, fm: fm) else {
             throw CleanupV3StoreError.notInstalled
         }
-        let hashedName = try compiledModelName(in: folder)
+        let hashedName = try compiledModelName(in: folder, expectedSHA256: expectedSHA256)
         let target = folder.appendingPathComponent(hashedName, isDirectory: true)
         if isDirectory(target, fm: fm) {
             return target
         }
 
         let compiledTemp = try await MLModel.compileModel(at: package)
-        let staging = folder.appendingPathComponent(".CleanupTaggerV3.compiling", isDirectory: true)
+        let staging = folder.appendingPathComponent(".CleanupTaggerV3.\(UUID().uuidString).compiling", isDirectory: true)
         try? fm.removeItem(at: staging)
         do {
             try fm.moveItem(at: compiledTemp, to: staging)
@@ -471,7 +534,10 @@ actor CleanupV3ModelManager {
         return target
     }
 
-    nonisolated static func compiledModelName(in folder: URL) throws -> String {
+    nonisolated static func compiledModelName(
+        in folder: URL,
+        expectedSHA256: String = CleanupV3ModelArtifact.expectedSHA256
+    ) throws -> String {
         // Fast path: with a valid pin (install-time validated bundle) and
         // exactly one compiled candidate on disk, that candidate IS the
         // compiled name for this package — skip hashing the whole 30–45 MB
@@ -481,7 +547,7 @@ actor CleanupV3ModelManager {
         if let pin = try? String(
             contentsOf: folder.appendingPathComponent(CleanupV3ModelArtifact.pinName),
             encoding: .utf8
-        ), pin == CleanupV3ModelArtifact.expectedSHA256,
+        ), pin == expectedSHA256,
            let entries = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey])
         {
             let candidates = entries.filter {
@@ -697,20 +763,34 @@ nonisolated private final class CleanupV3ResumableStream: NSObject, URLSessionDa
         do {
             let fm = FileManager.default
             let initialWritten: Int64
+            let handle: FileHandle
             if !append {
                 try? fm.removeItem(at: fileURL)
                 fm.createFile(atPath: fileURL.path, contents: nil)
+                handle = try FileHandle(forWritingTo: fileURL)
                 initialWritten = 0
             } else {
-                if !fm.fileExists(atPath: fileURL.path) {
-                    fm.createFile(atPath: fileURL.path, contents: nil)
-                    initialWritten = 0
-                } else {
-                    initialWritten = existingBytes
+                let expectedPrefix = "bytes \(existingBytes)-"
+                let contentRange = http.value(forHTTPHeaderField: "Content-Range") ?? ""
+                guard contentRange.lowercased().hasPrefix(expectedPrefix),
+                      fm.fileExists(atPath: fileURL.path) else {
+                    try? fm.removeItem(at: fileURL)
+                    completionHandler(.cancel)
+                    complete(with: .failure(CleanupV3StoreError.badStatus(http.statusCode)))
+                    return
                 }
+                let h = try FileHandle(forWritingTo: fileURL)
+                let endOffset = try h.seekToEnd()
+                guard endOffset == UInt64(existingBytes) else {
+                    try? h.close()
+                    try? fm.removeItem(at: fileURL)
+                    completionHandler(.cancel)
+                    complete(with: .failure(CleanupV3StoreError.sizeMismatch(got: Int64(endOffset), expected: existingBytes)))
+                    return
+                }
+                handle = h
+                initialWritten = existingBytes
             }
-            let handle = try FileHandle(forWritingTo: fileURL)
-            if append { try handle.seekToEnd() }
             lock.lock()
             if finished {
                 lock.unlock()

@@ -230,12 +230,17 @@ final class PillContentView: NSView {
     /// `label.fittingSize` on every 120 Hz morph tick.
     private var lastBarsLayoutSize: CGSize = .zero
     private var lastDotsLayoutKey: (width: CGFloat, height: CGFloat, withSpinner: Bool)?
-    private var cachedMessageMeasure: (text: String, maxWidth: CGFloat, width: CGFloat, height: CGFloat)?
+    /// Raw text measurements keyed ONLY on `text` so morphing `maxWidth` ticks
+    /// never re-measure glyphs or invoke `NSTextField.fittingSize` / `sizeToFit()`.
+    private var cachedRawMessageText: (text: String, measuredWidth: CGFloat, fitSize: NSSize)?
+    private var cachedRawWorkText: (text: String, measuredWidth: CGFloat, height: CGFloat)?
+    private var lastLayoutKey: (width: CGFloat, height: CGFloat, visual: PillVisual?, anchor: FlowBarPosition)?
+    private var deferCaptionPaint = false
     /// Whether the ramp is currently carrying the colour alone (Reduce
     /// Transparency). Nil until the first applyChrome; drives a one-shot
     /// colour swap, never a per-render set (which would re-animate).
     private var rampOpaque: Bool?
-    private var barLayers: [CAShapeLayer] = []
+    private var barLayers: [CALayer] = []
     private var chaseLayers: [CALayer] = []
     /// Native Apple spinner. Forced dark appearance so it always draws
     /// its light variant — the pill is near-black in both schemes, and
@@ -386,15 +391,10 @@ final class PillContentView: NSView {
 
         ink.layer?.addSublayer(tintGradient)
 
-        let barPath = CGPath(
-            roundedRect: CGRect(x: 0, y: 0, width: VisualizerMath.barWidth, height: VisualizerMath.barFullHeight),
-            cornerWidth: VisualizerMath.barWidth / 2,
-            cornerHeight: VisualizerMath.barWidth / 2, transform: nil
-        )
         for _ in 0..<VisualizerMath.barCount {
-            let bar = CAShapeLayer()
-            bar.path = barPath
-            bar.fillColor = NSColor.white.cgColor
+            let bar = CALayer()
+            bar.backgroundColor = NSColor.white.cgColor
+            bar.cornerRadius = VisualizerMath.barWidth / 2
             bar.bounds = CGRect(x: 0, y: 0, width: VisualizerMath.barWidth, height: VisualizerMath.barFullHeight)
             bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)
             barLayers.append(bar)
@@ -499,8 +499,9 @@ final class PillContentView: NSView {
         let inkH = inkBounds.height
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // Cancel any lingering implicit animations on geometry/paths.
-        bg.removeAllAnimations()
+        // Cancel only geometry path animations so `bg.fillColor` crossfades
+        // survive layout ticks.
+        bg.removeAnimation(forKey: "path")
         inkMask.removeAllAnimations()
 
         for layer in [tintGradient, sheen] {
@@ -581,19 +582,9 @@ final class PillContentView: NSView {
         if currentVisual == .message {
             let maxLabelW = max(0, width - VisualizerMath.messagePadding * 2)
             let text = label.stringValue
-            let labelW: CGFloat
-            let labelH: CGFloat
-            if let cached = cachedMessageMeasure, cached.text == text, abs(cached.maxWidth - maxLabelW) < 0.01 {
-                labelW = cached.width
-                labelH = min(cached.height, h)
-            } else {
-                let measured = ceil(VisualizerMath.measureWorkText(text))
-                    + VisualizerMath.messageTextSlack
-                let fit = label.fittingSize
-                labelW = min(max(ceil(fit.width) + 2, measured), maxLabelW)
-                labelH = min(label.frame.size.height > 0 ? label.frame.size.height : ceil(fit.height), h)
-                cachedMessageMeasure = (text, maxLabelW, labelW, labelH)
-            }
+            let raw = measuredMessageText(for: text)
+            let labelW = min(max(ceil(raw.fitSize.width) + 2, raw.measuredWidth), maxLabelW)
+            let labelH = min(label.frame.size.height > 0 ? label.frame.size.height : ceil(raw.fitSize.height), h)
             var f = label.frame
             f.size.width = labelW
             f.size.height = labelH
@@ -603,14 +594,13 @@ final class PillContentView: NSView {
             f.origin.y = max(0, (h - f.size.height) / 2)
             label.frame = f
         } else if currentVisual == .work {
-            let measured = ceil(VisualizerMath.measureWorkText(label.stringValue))
-                + VisualizerMath.workTextSlack
+            let raw = measuredWorkText(for: label.stringValue)
             let chromeTail = VisualizerMath.workPadding
                 + VisualizerMath.workSpinnerGap
                 + VisualizerMath.spinnerSize
                 + VisualizerMath.workPadding
-            let labelW = min(measured, max(0, width - chromeTail))
-            let labelH = min(label.frame.size.height, h)
+            let labelW = min(raw.measuredWidth, max(0, width - chromeTail))
+            let labelH = min(raw.height > 0 ? raw.height : label.frame.size.height, h)
             let labelFrame = CGRect(
                 x: VisualizerMath.workPadding, y: max(0, (h - labelH) / 2),
                 width: labelW, height: labelH
@@ -641,6 +631,9 @@ final class PillContentView: NSView {
                 height: captionH
             )
             if streamingCaption.frame != captionRect {
+                if deferCaptionPaint {
+                    streamingCaption.suppressLayoutPaint = true
+                }
                 streamingCaption.frame = captionRect
             }
         } else if isDots {
@@ -668,10 +661,25 @@ final class PillContentView: NSView {
     func layout(
         width: CGFloat,
         height: CGFloat = VisualizerMath.pillHeight,
-        animated: Bool = false
+        animated: Bool = false,
+        deferCaptionPaint: Bool = false
     ) {
+        let key = (width: width, height: height, visual: currentVisual, anchor: anchorPosition)
+        if let last = lastLayoutKey,
+           last.width == key.width,
+           last.height == key.height,
+           last.visual == key.visual,
+           last.anchor == key.anchor,
+           abs(displayedWidth - width) < 0.001,
+           abs(displayedHeight - height) < 0.001,
+           morphLink == nil
+        {
+            return
+        }
         currentWidth = width
         currentHeight = height
+        self.deferCaptionPaint = deferCaptionPaint
+        defer { self.deferCaptionPaint = false }
         if window == nil {
             // Headless unit tests construct PillContentView without an NSPanel:
             // size the view directly so test assertions inspect the target size.
@@ -686,6 +694,7 @@ final class PillContentView: NSView {
                 setFrameSize(targetSize)
             }
             layoutChrome()
+            lastLayoutKey = key
             return
         }
         let widthDelta = abs(width - displayedWidth)
@@ -697,11 +706,13 @@ final class PillContentView: NSView {
             targetWidth = width
             targetHeight = height
             layoutChrome()
+            lastLayoutKey = key
             return
         }
         guard abs(width - targetWidth) >= 0.5 || abs(height - targetHeight) >= 0.5 else { return }
         targetWidth = width
         targetHeight = height
+        lastLayoutKey = nil
         layoutChrome()
         if morphLink == nil {
             lastMorphTimestamp = CACurrentMediaTime()
@@ -710,6 +721,26 @@ final class PillContentView: NSView {
             link.add(to: .main, forMode: .common)
             morphLink = link
         }
+    }
+
+    private func measuredMessageText(for text: String) -> (measuredWidth: CGFloat, fitSize: NSSize) {
+        if let cached = cachedRawMessageText, cached.text == text {
+            return (cached.measuredWidth, cached.fitSize)
+        }
+        let measured = ceil(VisualizerMath.measureWorkText(text)) + VisualizerMath.messageTextSlack
+        let fit = label.fittingSize
+        cachedRawMessageText = (text, measured, fit)
+        return (measured, fit)
+    }
+
+    private func measuredWorkText(for text: String) -> (measuredWidth: CGFloat, height: CGFloat) {
+        if let cached = cachedRawWorkText, cached.text == text {
+            return (cached.measuredWidth, cached.height)
+        }
+        let measured = ceil(VisualizerMath.measureWorkText(text)) + VisualizerMath.workTextSlack
+        let height = label.fittingSize.height
+        cachedRawWorkText = (text, measured, height)
+        return (measured, height)
     }
 
     fileprivate func stepWidthMorph(_ link: CADisplayLink) {
@@ -813,7 +844,9 @@ final class PillContentView: NSView {
         currentVisual = nil
         lastBarsLayoutSize = .zero
         lastDotsLayoutKey = nil
-        cachedMessageMeasure = nil
+        cachedRawMessageText = nil
+        cachedRawWorkText = nil
+        lastLayoutKey = nil
         displayedWidth = 0
         displayedHeight = VisualizerMath.pillHeight
         targetWidth = 0
@@ -858,7 +891,7 @@ final class PillContentView: NSView {
         let samples = 12
         let values: [NSNumber] = (0..<samples).map { j in
             NSNumber(value: VisualizerMath.dotOpacityContinuous(
-                index: 0, head: Double(j) * Double(VisualizerMath.dotCount) / Double(samples)
+                index: 0, head: Double(j) * Double(VisualizerMath.dotCount) / Double(samples - 1)
             ))
         }
         let keyTimes: [NSNumber] = (0..<samples).map { j in
@@ -1007,9 +1040,12 @@ final class PillContentView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if currentVisual == .message {
-            if let text, text != label.stringValue {
+            let textChanged = (text != nil && text != label.stringValue)
+            if let text, textChanged {
                 label.stringValue = text
-                cachedMessageMeasure = nil
+                cachedRawMessageText = nil
+                lastLayoutKey = nil
+                label.sizeToFit()
             }
             label.alignment = centerText ? .center : .left
             // Vertically center: an NSTextField draws from the top of a
@@ -1018,20 +1054,9 @@ final class PillContentView: NSView {
             // so AppKit never ellipsizes centered text on exact fit.
             let h = VisualizerMath.pillHeight
             let maxLabelW = max(0, currentWidth - VisualizerMath.messagePadding * 2)
-            let labelW: CGFloat
-            let labelH: CGFloat
-            if let cached = cachedMessageMeasure, cached.text == label.stringValue, abs(cached.maxWidth - maxLabelW) < 0.01 {
-                labelW = cached.width
-                labelH = min(cached.height, h)
-            } else {
-                label.sizeToFit()
-                let measured = ceil(VisualizerMath.measureWorkText(label.stringValue))
-                    + VisualizerMath.messageTextSlack
-                let fit = label.fittingSize
-                labelW = min(max(ceil(fit.width) + 2, measured), maxLabelW)
-                labelH = min(label.frame.size.height, h)
-                cachedMessageMeasure = (label.stringValue, maxLabelW, labelW, labelH)
-            }
+            let raw = measuredMessageText(for: label.stringValue)
+            let labelW = min(max(ceil(raw.fitSize.width) + 2, raw.measuredWidth), maxLabelW)
+            let labelH = min(label.frame.size.height > 0 ? label.frame.size.height : ceil(raw.fitSize.height), h)
             var f = label.frame
             f.size.width = labelW
             f.size.height = labelH
@@ -1042,18 +1067,21 @@ final class PillContentView: NSView {
             // Joint layout: [padding][text][gap][spinner][padding], matching
             // VisualizerMath.workPillWidth chrome (same slack — single
             // source, exact-fit truncation can never recur).
-            if let text { label.stringValue = text }
+            if let text, text != label.stringValue {
+                label.stringValue = text
+                cachedRawWorkText = nil
+                lastLayoutKey = nil
+                label.sizeToFit()
+            }
             label.alignment = .left
-            label.sizeToFit()
             let h = VisualizerMath.pillHeight
-            let measured = ceil(VisualizerMath.measureWorkText(label.stringValue))
-                + VisualizerMath.workTextSlack
+            let raw = measuredWorkText(for: label.stringValue)
             let chromeTail = VisualizerMath.workPadding
                 + VisualizerMath.workSpinnerGap
                 + VisualizerMath.spinnerSize
                 + VisualizerMath.workPadding
-            let labelW = min(measured, max(0, currentWidth - chromeTail))
-            let labelH = min(label.frame.size.height, h)
+            let labelW = min(raw.measuredWidth, max(0, currentWidth - chromeTail))
+            let labelH = min(raw.height > 0 ? raw.height : label.frame.size.height, h)
             label.frame = CGRect(
                 x: VisualizerMath.workPadding, y: max(0, (h - labelH) / 2),
                 width: labelW, height: labelH

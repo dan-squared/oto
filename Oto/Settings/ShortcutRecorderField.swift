@@ -254,6 +254,9 @@ struct ShortcutRecorderModifier: ViewModifier {
             .onDisappear {
                 stop()
             }
+            .onReceive(NotificationCenter.default.publisher(for: .otoSettingsWindowWillHide)) { _ in
+                stop()
+            }
     }
 
     private func syncCallbacks() {
@@ -359,6 +362,12 @@ struct ShortcutRecorderModifier: ViewModifier {
                 self.flagsToken = nil
             }
             flags.reset()
+            onCapture = { _, _, _ in }
+            onCaptureModifier = { _ in }
+            onClear = {}
+            onCancel = {}
+            onInvalid = { _ in }
+            onInvalidInput = nil
         }
     }
 }
@@ -592,6 +601,14 @@ struct ShortcutCapturePopover: View {
             closeTask = nil
             modifierMonitorBox.remove()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .otoSettingsWindowWillHide)) { _ in
+            closeTask?.cancel()
+            closeTask = nil
+            modifierMonitorBox.remove()
+            isListening = false
+            dispatch.setSuspended(false)
+            onClose()
+        }
 #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: .otoProbeClearRecorder)) { _ in
             // Probe-only (never posted in normal use): exercises the same
@@ -651,25 +668,7 @@ struct ShortcutCapturePopover: View {
     }
 
     private static func chips(for kind: ShortcutTrigger.Kind) -> [String] {
-        switch kind {
-        case .modifierHold(let code):
-            return [KeyNames.holdChip(for: code)]
-        case .functionKey(let codes):
-            if let code = codes.first {
-                return [KeyNames.keyName(for: UInt32(code))]
-            }
-            return []
-        case .combo(let modifiers, let keyCode):
-            var chips: [String] = []
-            if (modifiers & UInt32(controlKey)) != 0 { chips.append("⌃") }
-            if (modifiers & UInt32(optionKey)) != 0 { chips.append("⌥") }
-            if (modifiers & UInt32(shiftKey)) != 0 { chips.append("⇧") }
-            if (modifiers & UInt32(cmdKey)) != 0 { chips.append("⌘") }
-            chips.append(KeyNames.keyName(for: keyCode))
-            return chips
-        case .unassigned:
-            return []
-        }
+        KeyNames.chips(for: kind)
     }
 
     private func refuse(_ text: String) {
@@ -786,7 +785,7 @@ struct TransformShortcutCapturePopover: View {
                 onCapture: { modifiers, keyCode, conflicts in
                     if let message = onCapture(modifiers, keyCode, conflicts) {
                         refuse(message)
-                        attemptedChips = Self.chips(for: UInt16(keyCode), flags: NSEvent.modifierFlags)
+                        attemptedChips = KeyNames.chips(for: .combo(modifiers: modifiers, keyCode: keyCode))
                     } else {
                         accept()
                     }
@@ -812,7 +811,7 @@ struct TransformShortcutCapturePopover: View {
             HStack {
                 Spacer()
                 Button {
-                    isListening = false
+                    capturing = false
                     onCancel()
                 } label: {
                     HStack(spacing: 6) {
@@ -861,6 +860,15 @@ struct TransformShortcutCapturePopover: View {
             closeTask?.cancel()
             closeTask = nil
             monitorBox.remove()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .otoSettingsWindowWillHide)) { _ in
+            closeTask?.cancel()
+            closeTask = nil
+            monitorBox.remove()
+            capturing = false
+            if isListening {
+                isListening = false
+            }
         }
     }
 

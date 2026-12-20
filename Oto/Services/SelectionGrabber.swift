@@ -120,7 +120,7 @@ final class LiveSelectionGrabber: SelectionGrabbing {
         PasteKeycodeResolver.warmLayoutCacheOnMainThread()
         // Adopt any pending original clipboard from an in-flight dictation
         // restore so we never snapshot Oto's transient marker as the original.
-        let saved = clipboardOwner.adoptOrCapture(from: pasteboard)
+        let (saved, adoptedReceipt) = clipboardOwner.adoptOrCaptureDetailed(from: pasteboard)
         // If the clipboard cannot be losslessly restored (>20 MB or promised
         // files), refuse the Cmd+C fallback rather than wiping it.
         guard !saved.wasTruncatedOrSkipped else {
@@ -129,6 +129,9 @@ final class LiveSelectionGrabber: SelectionGrabbing {
         }
         let before = pasteboard.changeCount
         guard await events.postCopy() else {
+            if let adoptedReceipt, adoptedReceipt.stillOwned(by: pasteboard) {
+                PasteboardSnapshot.restore(saved, to: pasteboard)
+            }
             log.info("grab failed: no copy keystroke created")
             return nil
         }
@@ -136,12 +139,16 @@ final class LiveSelectionGrabber: SelectionGrabbing {
             pasteboard: pasteboard, after: before,
             budget: timings.verifyBudget, poll: timings.verifyPoll, sleep: events.sleep
         ) else {
-            // If Cmd+C changed the clipboard asynchronously (e.g. non-text
-            // object or empty string) without yielding usable text, restore
-            // the user's prior clipboard (only if not superseded by another
-            // Oto paste marker).
+            // Restore when either:
+            // 1. We adopted an in-flight Oto pending restore and Oto's marker
+            //    is still on the clipboard (prevents stranding transient text), OR
+            // 2. Cmd+C changed the clipboard asynchronously (e.g. non-text
+            //    object or empty string) without yielding usable text, and no
+            //    newer Oto paste marker superseded it.
             let currentMarker = pasteboard.string(forType: PasteboardReceipt.markerType)
-            if pasteboard.changeCount != before && currentMarker == nil {
+            let safeToRestoreAdopted = adoptedReceipt?.stillOwned(by: pasteboard) ?? false
+            let safeToRestoreCopied = pasteboard.changeCount != before && currentMarker == nil
+            if safeToRestoreAdopted || safeToRestoreCopied {
                 PasteboardSnapshot.restore(saved, to: pasteboard)
             }
             log.info("grab empty: clipboard unchanged or non-text (no selection)")

@@ -245,7 +245,8 @@ struct GeneralPane: View {
         guard let targetWindow else { return }
         NSApp.activate()
         targetWindow.makeKeyAndOrderFront(nil)
-        Task { @MainActor in
+        Task { @MainActor [weak targetWindow] in
+            guard let targetWindow, targetWindow.isVisible else { return }
             NSApp.activate()
             targetWindow.makeKeyAndOrderFront(nil)
         }

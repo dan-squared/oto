@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// Schema-3 structural decoder and delta-only renderer (`src/dictation/cleanup/v2/v3.rs` + `v3/render.rs`).
@@ -25,17 +26,34 @@ nonisolated enum CleanupV3Decoder {
         guard atoms.items.count == logits.count else {
             throw CleanupV3Config.ConfigError.invalid("cleanup v3 atom count mismatch")
         }
-        let settings = config.decode(for: asr)
-        var emissions = logits.map(\.action)
-        if !settings.deleteOpeners {
-            for index in emissions.indices {
-                emissions[index][1] = -.infinity
-                emissions[index][2] = -.infinity
-            }
+        return try decode(
+            atoms: atoms,
+            flatLogits: ScoredWindowLogits(from: logits),
+            config: config,
+            asr: asr,
+            protectedTerms: protectedTerms
+        )
+    }
+
+    static func decode(
+        atoms: CleanupV3Atoms,
+        flatLogits: ScoredWindowLogits,
+        config: CleanupV3Config,
+        asr: CleanupV3Asr,
+        protectedTerms: CleanupV3ProtectedTerms
+    ) throws -> (rendered: String, states: [Int], restored: Int) {
+        let count = atoms.items.count
+        guard count == flatLogits.count else {
+            throw CleanupV3Config.ConfigError.invalid("cleanup v3 atom count mismatch")
         }
-        var states = CleanupV3CRF.actionCRF(config.actionCRF, keepBias: settings.keepBias)
-            .gated(emissions, floor: settings.minSpanProb)
-        let spans = CleanupV3CRF.sharedSpanCRF.viterbi(logits.map(\.span))
+        let settings = config.decode(for: asr)
+        var states = config.compiledActionCRFs.crf(for: asr).gatedFlat(
+            flatLogits.action,
+            count: count,
+            floor: settings.minSpanProb,
+            maskOpeners: !settings.deleteOpeners
+        )
+        let spans = CleanupV3CRF.viterbiSpanFlat(flatLogits.span, count: count)
         var actions = states.map(CleanupV3Action.fromState)
         let paired = states.map { $0 >= 11 }
         let words = atoms.items.map(\.core)
@@ -50,7 +68,7 @@ nonisolated enum CleanupV3Decoder {
         }
         let rendered = render(
             atoms: atoms,
-            logits: logits,
+            flatLogits: flatLogits,
             actions: actions,
             spans: spans,
             pair: config.punctPair,
@@ -60,21 +78,27 @@ nonisolated enum CleanupV3Decoder {
         return (rendered, states, restored)
     }
 
-    private static func winner(_ logits: [Float], floor: Double) -> Int {
+    @inline(__always)
+    private static func winner(_ logits: UnsafePointer<Float>, count: Int, floor: Double) -> Int {
         var peak: Float = -.infinity
-        for value in logits where value > peak {
-            peak = value
+        var best = 0
+        for i in 0..<count {
+            let value = logits[i]
+            if value > peak {
+                peak = value
+                best = i
+            }
         }
         guard peak.isFinite else { return 0 }
-        let best = logits.firstIndex(of: peak) ?? 0
         var total = 0.0
-        for value in logits {
-            total += exp(Double(value - peak))
+        for i in 0..<count {
+            total += exp(Double(logits[i] - peak))
         }
         return (1.0 / total) >= floor ? best : 0
     }
 
     static func casing(_ raw: String, edit: Int) -> String {
+        if edit == 0 { return raw }
         let scalars = Array(raw.unicodeScalars)
         guard let first = scalars.first else { return "" }
         switch edit {
@@ -155,11 +179,34 @@ nonisolated enum CleanupV3Decoder {
         decode: CleanupV3Decode,
         asr: CleanupV3Asr
     ) -> String {
+        render(
+            atoms: atoms,
+            flatLogits: ScoredWindowLogits(from: logits),
+            actions: actions,
+            spans: spans,
+            pair: pair,
+            decode: decode,
+            asr: asr
+        )
+    }
+
+    static func render(
+        atoms: CleanupV3Atoms,
+        flatLogits: ScoredWindowLogits,
+        actions: [CleanupV3Action],
+        spans: [Int],
+        pair: CleanupV3PairReadout,
+        decode: CleanupV3Decode,
+        asr: CleanupV3Asr
+    ) -> String {
         let kept = actions.enumerated().compactMap { index, action in
             action.isDelete ? nil : index
         }
         var out = atoms.leading
         let spanKinds: [CleanupV3SpanKind] = [.number, .email, .url, .code, .unit]
+        let flatW = pair.flatWeight
+        let useFlatWeights = flatW.count == CleanupV3PairReadout.rows * CleanupV3PairReadout.cols
+        var punctScores = [Float](repeating: -.infinity, count: CleanupV3PairReadout.rows)
 
         var m = 0
         while m < kept.count {
@@ -167,6 +214,7 @@ nonisolated enum CleanupV3Decoder {
             var i = start
             var core = atoms.items[i].core
             var consumed = 1
+            var itnReplaced = false
 
             if decode.useItn && spans[i] % 2 == 1 {
                 var end = i + 1
@@ -180,6 +228,7 @@ nonisolated enum CleanupV3Decoder {
                     core = formatted
                     consumed = end - i
                     i = end - 1
+                    itnReplaced = true
                 }
             }
 
@@ -188,7 +237,7 @@ nonisolated enum CleanupV3Decoder {
             let right = next ?? actions.count
             let seam = right > i + 1
 
-            let surfaceLocked = CleanupV3Safety.surfaceLocked(core)
+            let surfaceLocked = (itnReplaced && CleanupV3Safety.surfaceLocked(core))
                 || atoms.items[start...i].contains { CleanupV3Safety.surfaceLocked($0.core) }
 
             let punctEdit: Int
@@ -212,49 +261,104 @@ nonisolated enum CleanupV3Decoder {
                     let hadDeletedTerminal = ((i + 1) < right) && atoms.items[(i + 1)..<right].contains { deleted in
                         endsWithScalar(in: terminalMarks, strippingClosingWrappersFrom: deleted.core)
                     }
-                    let leftVec = logits[i].left
-                    let rightVec = next.map { logits[$0].right }
                     let rowLimit = asr.punctuated ? 5 : 9
+                    let leftOffset = i * 64
+                    let rightOffset = next.map { $0 * 64 }
 
-                    var scores = [Float](repeating: -.infinity, count: 9)
-                    for row in 0..<rowLimit {
-                        if row >= 1 {
-                            let allowed: Bool
-                            if asr.punctuated {
-                                allowed = (seam || rawPunct) && (1...4).contains(row)
-                            } else {
-                                allowed = seam || (!rawPunct && (2...4).contains(row))
-                            }
-                            if !allowed || (next == nil && (row == 7 || row == 8)) {
-                                continue
+                    if useFlatWeights {
+                        flatW.withUnsafeBufferPointer { wBuf in
+                            flatLogits.left.withUnsafeBufferPointer { lBuf in
+                                flatLogits.right.withUnsafeBufferPointer { rBuf in
+                                    let wBase = wBuf.baseAddress!
+                                    let leftPtr = lBuf.baseAddress! + leftOffset
+                                    let rightPtr = rightOffset.map { rBuf.baseAddress! + $0 }
+                                    for row in 0..<rowLimit {
+                                        if row >= 1 {
+                                            let allowed: Bool
+                                            if asr.punctuated {
+                                                allowed = (seam || rawPunct) && (1...4).contains(row)
+                                            } else {
+                                                allowed = seam || (!rawPunct && (2...4).contains(row))
+                                            }
+                                            if !allowed || (next == nil && (row == 7 || row == 8)) {
+                                                punctScores[row] = -.infinity
+                                                continue
+                                            }
+                                        }
+                                        let rowPtr = wBase + row * CleanupV3PairReadout.cols
+                                        var leftDot: Float = 0
+                                        vDSP_dotpr(rowPtr, 1, leftPtr, 1, &leftDot, 64)
+                                        var sum = pair.bias[row] + leftDot
+                                        if let rightPtr {
+                                            var rightDot: Float = 0
+                                            vDSP_dotpr(rowPtr + 64, 1, rightPtr, 1, &rightDot, 64)
+                                            sum += rightDot
+                                        }
+                                        if seam { sum += rowPtr[128] }
+                                        if hasCommaOrDash { sum += rowPtr[129] }
+                                        if hadDeletedTerminal { sum += rowPtr[130] }
+                                        punctScores[row] = sum
+                                    }
+                                    for row in rowLimit..<CleanupV3PairReadout.rows {
+                                        punctScores[row] = -.infinity
+                                    }
+                                }
                             }
                         }
-                        var sum = pair.bias[row]
-                        let weights = pair.weight[row]
-                        for k in 0..<64 {
-                            sum += weights[k] * leftVec[k]
-                        }
-                        if let rightVec {
+                    } else {
+                        for row in 0..<rowLimit {
+                            if row >= 1 {
+                                let allowed: Bool
+                                if asr.punctuated {
+                                    allowed = (seam || rawPunct) && (1...4).contains(row)
+                                } else {
+                                    allowed = seam || (!rawPunct && (2...4).contains(row))
+                                }
+                                if !allowed || (next == nil && (row == 7 || row == 8)) {
+                                    punctScores[row] = -.infinity
+                                    continue
+                                }
+                            }
+                            var sum = pair.bias[row]
+                            let weights = pair.weight[row]
                             for k in 0..<64 {
-                                sum += weights[64 + k] * rightVec[k]
+                                sum += weights[k] * flatLogits.left[leftOffset + k]
                             }
+                            if let rightOffset {
+                                for k in 0..<64 {
+                                    sum += weights[64 + k] * flatLogits.right[rightOffset + k]
+                                }
+                            }
+                            if seam { sum += weights[128] }
+                            if hasCommaOrDash { sum += weights[129] }
+                            if hadDeletedTerminal { sum += weights[130] }
+                            punctScores[row] = sum
                         }
-                        if seam { sum += weights[128] }
-                        if hasCommaOrDash { sum += weights[129] }
-                        if hadDeletedTerminal { sum += weights[130] }
-                        scores[row] = sum
+                        for row in rowLimit..<CleanupV3PairReadout.rows {
+                            punctScores[row] = -.infinity
+                        }
                     }
 
                     let punctFloor = (asr.punctuated && !seam)
                         ? Double(decode.minNonseamPunctEditProb)
                         : decode.minPunctEditProb
-                    punctEdit = winner(scores, floor: punctFloor)
+                    punctEdit = punctScores.withUnsafeBufferPointer { buf in
+                        winner(buf.baseAddress!, count: CleanupV3PairReadout.rows, floor: punctFloor)
+                    }
                 }
             }
 
-            let caseLocked = CleanupV3Safety.caseLocked(core)
-                || atoms.items[start...i].contains { CleanupV3Safety.caseLocked($0.core) }
-            let caseEdit = caseLocked ? 0 : winner(logits[start].casing, floor: decode.minCaseEditProb)
+            let caseLocked = surfaceLocked
+                || (itnReplaced && CleanupV3Safety.hasNumericScalar(core))
+                || atoms.items[start...i].contains { CleanupV3Safety.hasNumericScalar($0.core) }
+            let caseEdit: Int
+            if caseLocked {
+                caseEdit = 0
+            } else {
+                caseEdit = flatLogits.casing.withUnsafeBufferPointer { buf in
+                    winner(buf.baseAddress! + start * 4, count: 4, floor: decode.minCaseEditProb)
+                }
+            }
 
             let casedCore = casing(core, edit: caseEdit)
             let trailing = (next == nil && seam)
@@ -278,13 +382,16 @@ nonisolated enum CleanupV3Decoder {
         in set: Set<Unicode.Scalar>,
         strippingClosingWrappersFrom text: String
     ) -> Bool {
-        let scalars = Array(text.unicodeScalars)
-        var end = scalars.count
-        while end > 0 && closingWrappers.contains(scalars[end - 1]) {
-            end -= 1
+        let view = text.unicodeScalars
+        var idx = view.endIndex
+        while idx > view.startIndex {
+            let prev = view.index(before: idx)
+            if !closingWrappers.contains(view[prev]) {
+                return set.contains(view[prev])
+            }
+            idx = prev
         }
-        guard end > 0 else { return false }
-        return set.contains(scalars[end - 1])
+        return false
     }
 
     private static func string(_ slice: ArraySlice<Unicode.Scalar>) -> String {

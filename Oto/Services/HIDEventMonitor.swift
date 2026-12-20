@@ -59,6 +59,9 @@ final class HIDEventMonitor {
     var onSlotEvent: ((ShortcutEvent, ShortcutSlot) -> Void)?
 
     private(set) var isLive = false
+    /// Generation token invalidating delayed post-timeout recovery tasks across
+    /// `stop()` or `configure(...)`.
+    private var recoveryGeneration: UInt64 = 0
 
     /// Thread-safe routing & hold state accessed both from MainActor
     /// configuration methods and synchronously on the background tap thread.
@@ -83,12 +86,14 @@ final class HIDEventMonitor {
         functionSlots: [Int64: ShortcutSlot],
         escapeObserved: Bool = true
     ) {
+        recoveryGeneration &+= 1
         state.withLock { s in
             s.holdSlots = holdSlots
             s.functionSlots = functionSlots
+            s.functionSlotCodes = Set(functionSlots.keys)
             s.escapeObserved = escapeObserved
             s.slotMode = true
-            s.slotHolds = Dictionary(uniqueKeysWithValues: holdSlots.keys.map { ($0, ModifierHoldState()) })
+            s.resetSlotHolds(Dictionary(uniqueKeysWithValues: holdSlots.keys.map { ($0, ModifierHoldState()) }))
             s.pressedFunction = nil
             // Clear legacy state so the paths never mix.
             s.functionCodes = []
@@ -103,6 +108,7 @@ final class HIDEventMonitor {
     // MARK: - Legacy single-slot path
 
     func configure(functionCodes: Set<Int64>, holdKeyCode: UInt16?, escapeObserved: Bool = true) {
+        recoveryGeneration &+= 1
         state.withLock { s in
             s.functionCodes = functionCodes
             s.holdCode = holdKeyCode
@@ -115,7 +121,8 @@ final class HIDEventMonitor {
             s.slotMode = false
             s.holdSlots = [:]
             s.functionSlots = [:]
-            s.slotHolds = [:]
+            s.functionSlotCodes = []
+            s.resetSlotHolds([:])
             s.pressedFunction = nil
         }
         sync()
@@ -123,6 +130,7 @@ final class HIDEventMonitor {
     }
 
     func stop() {
+        recoveryGeneration &+= 1
         lifetime.uninstall()
         state.withLock { s in
             s.functionCodes = []
@@ -132,7 +140,8 @@ final class HIDEventMonitor {
             s.slotMode = false
             s.holdSlots = [:]
             s.functionSlots = [:]
-            s.slotHolds = [:]
+            s.functionSlotCodes = []
+            s.resetSlotHolds([:])
             s.pressedFunction = nil
             s.escapeObserved = false
         }
@@ -163,7 +172,7 @@ final class HIDEventMonitor {
         let isSlotMode = state.withLock { s -> Bool in
             s.hold = ModifierHoldState()
             s.pressedFunctionCode = nil
-            s.slotHolds = Dictionary(uniqueKeysWithValues: s.slotHolds.keys.map { ($0, ModifierHoldState()) })
+            s.resetSlotHolds(Dictionary(uniqueKeysWithValues: s.slotHolds.keys.map { ($0, ModifierHoldState()) }))
             s.pressedFunction = nil
             return s.slotMode
         }
@@ -188,28 +197,19 @@ final class HIDEventMonitor {
     nonisolated static let liveTapsEnabled = NSClassFromString("XCTestCase") == nil
 
     private func sync() {
-        let (isEmpty, listenOnly) = state.withLock { s -> (Bool, Bool) in
-            let empty = s.holdSlots.isEmpty
+        let isEmpty = state.withLock { s in
+            s.holdSlots.isEmpty
                 && s.functionSlots.isEmpty
                 && s.functionCodes.isEmpty
                 && s.holdCode == nil
                 && !s.escapeObserved
-            // Listen-only whenever NO configured trigger needs event
-            // CONSUMPTION: function keys (`functionSlots`/`functionCodes`)
-            // and non-modifier holds require `.defaultTap` so returning `nil`
-            // actually consumes them.
-            let listenOnly = s.functionSlots.isEmpty
-                && s.functionCodes.isEmpty
-                && s.holdSlots.keys.allSatisfy { ModifierHoldState.flag(for: $0) != nil }
-                && (s.holdCode.map { ModifierHoldState.flag(for: $0) != nil } ?? true)
-            return (empty, listenOnly)
         }
         if isEmpty {
             lifetime.uninstall()
         } else if Self.liveTapsEnabled {
-            if !lifetime.verifyLive(listenOnly: listenOnly) {
+            if !lifetime.verifyLive() {
                 lifetime.uninstall()
-                lifetime.install(owner: self, listenOnly: listenOnly)
+                lifetime.install(owner: self)
             }
         }
         // Gate closed (unit tests): configured logically, never live.
@@ -243,12 +243,13 @@ final class HIDEventMonitor {
                     guard let self else { return }
                     if !reenabled {
                         self.isLive = false
-                        // Schedule a recovery attempt so a transient tap
-                        // disable never permanently kills HID shortcuts until
-                        // app restart.
+                        // Schedule a recovery attempt guarded by generation token
+                        // so a `stop()` or `configure()` during the wait never
+                        // triggers a spurious stale recovery.
+                        let gen = self.recoveryGeneration
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                             MainActor.assumeIsolated {
-                                guard let self, !self.isLive else { return }
+                                guard let self, self.recoveryGeneration == gen, !self.isLive else { return }
                                 self.sync()
                                 self.isLive = self.lifetime.verifyLive()
                             }
@@ -513,8 +514,25 @@ private nonisolated struct MonitorState: Sendable {
     // Dual-slot state
     var holdSlots: [UInt16: ShortcutSlot] = [:]
     var functionSlots: [Int64: ShortcutSlot] = [:]
-    var slotHolds: [UInt16: ModifierHoldState] = [:]
+    /// Precomputed key set of `functionSlots` so `decideRoutedFunction` avoids
+    /// allocating a `Set` on every keystroke.
+    var functionSlotCodes: Set<Int64> = []
+    private(set) var slotHolds: [UInt16: ModifierHoldState] = [:]
+    private(set) var heldSlotCount: Int = 0
     var pressedFunction: (code: Int64, slot: ShortcutSlot)?
+
+    mutating func resetSlotHolds(_ newHolds: [UInt16: ModifierHoldState]) {
+        slotHolds = newHolds
+        heldSlotCount = newHolds.values.reduce(0) { $0 + ($1.isDown ? 1 : 0) }
+    }
+
+    mutating func setSlotHold(_ code: UInt16, _ newState: ModifierHoldState) {
+        let wasDown = slotHolds[code]?.isDown ?? false
+        slotHolds[code] = newState
+        if wasDown != newState.isDown {
+            heldSlotCount += newState.isDown ? 1 : -1
+        }
+    }
 
     mutating func process(
         type: CGEventType,
@@ -533,7 +551,7 @@ private nonisolated struct MonitorState: Sendable {
 
     var hasAnyHeldModifier: Bool {
         if slotMode {
-            return slotHolds.values.contains { $0.isDown }
+            return heldSlotCount > 0
         }
         return hold.isDown
     }
@@ -547,7 +565,10 @@ private nonisolated struct MonitorState: Sendable {
             for slot in ShortcutSlot.allCases {
                 guard let entry = holdSlots.first(where: { $0.value == slot }) else { continue }
                 let code = entry.key
-                guard var holdState = slotHolds[code], holdState.isDown else { continue }
+                guard var holdState = slotHolds[code],
+                      holdState.isDown,
+                      !holdState.engagedViaKeyEvent
+                else { continue }
                 // Require BOTH `.combinedSessionState` and `.hidSystemState` to
                 // report the modifier flag cleared before synthesizing a stale
                 // release. On Apple Silicon MacBooks, TopCase `fn` only sets
@@ -560,10 +581,10 @@ private nonisolated struct MonitorState: Sendable {
                     if let emit = holdState.step(.flags(down: false)) {
                         releases.append(.slot(slot, emit))
                     }
-                    slotHolds[code] = holdState
+                    setSlotHold(code, holdState)
                 }
             }
-        } else if let holdCode, hold.isDown {
+        } else if let holdCode, hold.isDown, !hold.engagedViaKeyEvent {
             let stillDownHID = ModifierHoldState.isModifierDown(keyCode: holdCode, flags: hidFlags)
             let stillDownCombined = ModifierHoldState.isModifierDown(keyCode: holdCode, flags: combinedFlags)
             if !stillDownHID && !stillDownCombined {
@@ -581,7 +602,7 @@ private nonisolated struct MonitorState: Sendable {
             guard let slot = holdSlots[fnCode] else { return .none }
             var holdState = slotHolds[fnCode] ?? ModifierHoldState()
             let emit = holdState.step(.flags(down: isDown))
-            slotHolds[fnCode] = holdState
+            setSlotHold(fnCode, holdState)
             if let emit { return .slot(slot, emit) }
             return .none
         } else {
@@ -614,7 +635,10 @@ private nonisolated struct MonitorState: Sendable {
             if isBareFnKeyEvent(keyCode: keyCode, flags: flags),
                holdCode == UInt16(kVK_Function)
             {
-                return (hold.step(.flags(down: true)), false, false)
+                let emit = flags.contains(.maskSecondaryFn)
+                    ? hold.step(.flags(down: true))
+                    : hold.stepKeyEvent(down: true)
+                return (emit, false, false)
             }
             _ = hold.step(
                 .otherActivity(usesHeldModifier: holdModifierInUse(holdCode: holdCode, flags: flags))
@@ -626,7 +650,7 @@ private nonisolated struct MonitorState: Sendable {
             return (decided.emit, decided.consume, false)
         case .keyUp:
             if Self.isFnKeyCode(keyCode), holdCode == UInt16(kVK_Function), hold.isDown {
-                return (hold.step(.flags(down: false)), false, false)
+                return (hold.stepKeyEvent(down: false), false, false)
             }
             // Never mark combination-use on keyUp: normal typing rollover
             // (releasing a letter shortly after pressing a modifier) must not
@@ -645,8 +669,9 @@ private nonisolated struct MonitorState: Sendable {
         let down = ModifierHoldState.isModifierDown(keyCode: holdCode, flags: flags)
         // Always release a held modifier when ANY `.flagsChanged` event clears
         // its flag — even if macOS delivered the release with keyCode == 0 or
-        // another modifier's keyCode (common with fn/Globe).
-        if hold.isDown, !down {
+        // another modifier's keyCode (common with fn/Globe) — EXCEPT when the
+        // hold was engaged via external-keyboard keyDown without `.maskSecondaryFn`.
+        if hold.isDown, !hold.engagedViaKeyEvent, !down {
             return (hold.step(.flags(down: false)), false)
         }
         // For press, require matching keyCode (or keyCode == 0 with fn flag set).
@@ -731,8 +756,8 @@ private nonisolated struct MonitorState: Sendable {
                 {
                     let fnCode = UInt16(kVK_Function)
                     var holdState = slotHolds[fnCode] ?? ModifierHoldState()
-                    let emit = holdState.step(.flags(down: true))
-                    slotHolds[fnCode] = holdState
+                    let emit = holdState.stepKeyEvent(down: true)
+                    setSlotHold(fnCode, holdState)
                     return (
                         RoutedDecision(slot: slot, emit: emit, combinations: [], consume: false),
                         false
@@ -769,8 +794,8 @@ private nonisolated struct MonitorState: Sendable {
                 {
                     let fnCode = UInt16(kVK_Function)
                     var holdState = existing
-                    let emit = holdState.step(.flags(down: false))
-                    slotHolds[fnCode] = holdState
+                    let emit = holdState.stepKeyEvent(down: false)
+                    setSlotHold(fnCode, holdState)
                     return (
                         RoutedDecision(slot: slot, emit: emit, combinations: [], consume: false),
                         false
@@ -805,10 +830,13 @@ private nonisolated struct MonitorState: Sendable {
             for otherSlot in ShortcutSlot.allCases where otherSlot != primary {
                 guard let entry = holdSlots.first(where: { $0.value == otherSlot }) else { continue }
                 let code = entry.key
-                guard var otherState = slotHolds[code], otherState.isDown else { continue }
+                guard var otherState = slotHolds[code],
+                      otherState.isDown,
+                      !otherState.engagedViaKeyEvent
+                else { continue }
                 if !ModifierHoldState.isModifierDown(keyCode: code, flags: flags) {
                     let otherEmit = otherState.step(.flags(down: false))
-                    slotHolds[code] = otherState
+                    setSlotHold(code, otherState)
                     if let otherEmit {
                         collected.append(RoutedSlotEmit(slot: otherSlot, emit: otherEmit))
                     }
@@ -824,9 +852,12 @@ private nonisolated struct MonitorState: Sendable {
         {
             let down = ModifierHoldState.isModifierDown(keyCode: matchedCode, flags: flags)
             var holdState = slotHolds[matchedCode] ?? ModifierHoldState()
+            if holdState.engagedViaKeyEvent && !down {
+                return (slot, nil, false, sweepCleared(excluding: slot))
+            }
             let wasDown = holdState.isDown
             let emit = holdState.step(.flags(down: down))
-            slotHolds[matchedCode] = holdState
+            setSlotHold(matchedCode, holdState)
             // Return this slot whenever it handled the event (including a
             // swallowed release after combination use). Only fall through if
             // this key didn't change state and another held key just released.
@@ -843,14 +874,18 @@ private nonisolated struct MonitorState: Sendable {
         // Second: release ANY currently-held modifier slot whose live flag just
         // cleared on this `.flagsChanged` event, even if macOS reported keyCode
         // 0 or another modifier's keyCode (fixes fn/Globe failing to close).
+        // Skip holds engaged via external-keyboard keyDown without `.maskSecondaryFn`.
         var clearedSlots: [RoutedSlotEmit] = []
         for slot in ShortcutSlot.allCases {
             guard let entry = holdSlots.first(where: { $0.value == slot }) else { continue }
             let code = entry.key
-            guard var holdState = slotHolds[code], holdState.isDown else { continue }
+            guard var holdState = slotHolds[code],
+                  holdState.isDown,
+                  !holdState.engagedViaKeyEvent
+            else { continue }
             if !ModifierHoldState.isModifierDown(keyCode: code, flags: flags) {
                 let emit = holdState.step(.flags(down: false))
-                slotHolds[code] = holdState
+                setSlotHold(code, holdState)
                 if let emit {
                     clearedSlots.append(RoutedSlotEmit(slot: slot, emit: emit))
                 }
@@ -870,7 +905,7 @@ private nonisolated struct MonitorState: Sendable {
             var holdState = slotHolds[fnCode] ?? ModifierHoldState()
             if !holdState.isDown {
                 let emit = holdState.step(.flags(down: true))
-                slotHolds[fnCode] = holdState
+                setSlotHold(fnCode, holdState)
                 return (slot, emit, false, [])
             }
         }
@@ -883,7 +918,7 @@ private nonisolated struct MonitorState: Sendable {
     /// as combination use, returning ALL slots that transitioned on this input
     /// in deterministic `ShortcutSlot.allCases` order.
     private mutating func markAllHoldsCombinationUse(flags: CGEventFlags) -> [ShortcutSlot] {
-        guard slotHolds.values.contains(where: { $0.isDown }) else { return [] }
+        guard heldSlotCount > 0 else { return [] }
         var transitioned: [ShortcutSlot] = []
         for slot in ShortcutSlot.allCases {
             guard let entry = holdSlots.first(where: { $0.value == slot }) else { continue }
@@ -893,7 +928,7 @@ private nonisolated struct MonitorState: Sendable {
             }
             let usesHeldModifier = ModifierHoldState.isModifierDown(keyCode: code, flags: flags)
             _ = holdState.step(.otherActivity(usesHeldModifier: usesHeldModifier))
-            slotHolds[code] = holdState
+            setSlotHold(code, holdState)
             if holdState.usedInCombination {
                 transitioned.append(slot)
             }
@@ -914,7 +949,7 @@ private nonisolated struct MonitorState: Sendable {
             }
             guard let slot = functionSlots[keyCode],
                   FunctionKeyMatching.shouldFire(
-                      codes: Set(functionSlots.keys),
+                      codes: functionSlotCodes,
                       keyCode: keyCode,
                       flags: flags,
                       isRepeat: false
@@ -988,6 +1023,10 @@ nonisolated struct ModifierHoldState: Equatable, Sendable {
 
     private(set) var isDown = false
     private(set) var usedInCombination = false
+    /// True when this hold was engaged via a `keyDown(63/179)` event without
+    /// `.maskSecondaryFn` (common on external keyboards); skips `flagsState`-
+    /// based stale-hold reconciliation so the watchdog never cuts it off.
+    private(set) var engagedViaKeyEvent = false
 
     enum HoldEvent: Equatable, Sendable {
         case flags(down: Bool)
@@ -1004,16 +1043,36 @@ nonisolated struct ModifierHoldState: Equatable, Sendable {
                 guard !isDown else { return nil }
                 isDown = true
                 usedInCombination = false
+                engagedViaKeyEvent = false
                 return .keyDown(isRepeat: false)
             } else {
                 guard isDown else { return nil }
                 isDown = false
+                engagedViaKeyEvent = false
                 defer { usedInCombination = false }
                 return usedInCombination ? nil : .keyUp
             }
         case .otherActivity(let usesHeldModifier):
             if isDown, usesHeldModifier { usedInCombination = true }
             return nil
+        }
+    }
+
+    /// Transitions a hold engaged via a raw key event (`keyDown`/`keyUp`)
+    /// without `.maskSecondaryFn`.
+    mutating func stepKeyEvent(down: Bool) -> ShortcutEvent? {
+        if down {
+            guard !isDown else { return nil }
+            isDown = true
+            usedInCombination = false
+            engagedViaKeyEvent = true
+            return .keyDown(isRepeat: false)
+        } else {
+            guard isDown else { return nil }
+            isDown = false
+            engagedViaKeyEvent = false
+            defer { usedInCombination = false }
+            return usedInCombination ? nil : .keyUp
         }
     }
 
@@ -1126,7 +1185,6 @@ nonisolated final class TapLifetime: Sendable {
         var callbackBox: TapCallbackBox?
         var watchdog: CFRunLoopTimer?
         var watchdogArmed = false
-        var listenOnly = false
     }
 
     /// Adds or removes the stale-hold watchdog timer from the tap run loop.
@@ -1155,17 +1213,14 @@ nonisolated final class TapLifetime: Sendable {
         handles.withLock { $0.tap != nil }
     }
 
-    func verifyLive(listenOnly: Bool? = nil) -> Bool {
+    func verifyLive() -> Bool {
         handles.withLock { h in
             guard let tap = h.tap else { return false }
-            if let listenOnly, h.listenOnly != listenOnly {
-                return false
-            }
             return CGEvent.tapIsEnabled(tap: tap)
         }
     }
 
-    func install(owner: HIDEventMonitor, listenOnly: Bool = false) {
+    func install(owner: HIDEventMonitor) {
         let box = TapCallbackBox(monitor: owner)
         let ready = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
@@ -1212,10 +1267,18 @@ nonisolated final class TapLifetime: Sendable {
                     | (1 << CGEventType.rightMouseDown.rawValue)
                     | (1 << CGEventType.otherMouseDown.rawValue)
             )
+            // Always use `.defaultTap` (never `.listenOnly`): on macOS TCC,
+            // `.defaultTap` is authorized by Accessibility (which Oto already
+            // holds for auto-paste and focus inspection), whereas `.listenOnly`
+            // triggers an extra Input Monitoring (`kTCCServiceListenEvent`)
+            // prompt and silently breaks triggers if Input Monitoring is denied.
+            // Because this tap runs on a dedicated `.userInteractive` background
+            // thread with ~24 ns idle work, `.defaultTap` adds no perceptible
+            // latency to system-wide typing.
             guard let tap = CGEvent.tapCreate(
                 tap: .cghidEventTap,
                 place: .headInsertEventTap,
-                options: listenOnly ? .listenOnly : .defaultTap,
+                options: .defaultTap,
                 eventsOfInterest: mask,
                 callback: { _, type, event, userInfo in
                     guard let userInfo else { return Unmanaged.passUnretained(event) }
@@ -1286,7 +1349,6 @@ nonisolated final class TapLifetime: Sendable {
                 h.callbackBox = box
                 h.watchdog = watchdog
                 h.watchdogArmed = false
-                h.listenOnly = listenOnly
             }
             // Signal readiness from INSIDE the running CFRunLoop so uninstall()
             // can never call CFRunLoopStop(runLoop) before CFRunLoopRun() begins

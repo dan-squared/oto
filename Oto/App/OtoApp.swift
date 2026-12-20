@@ -28,7 +28,9 @@ final class DockRestoreDelegate: NSObject, NSApplicationDelegate {
     /// backstop already heals this on next start, but the person may not
     /// relaunch — restore synchronously before the process goes.
     func applicationWillTerminate(_ notification: Notification) {
-        if let history = Self.history {
+        // Flush any open Settings pane edits (e.g. Custom Transform prompt) on Cmd+Q.
+        NotificationCenter.default.post(name: .otoSettingsWindowWillHide, object: nil)
+        if let history = Self.history, history.hasPendingSaves {
             // Flush any background history write before the process exits.
             // Pump the main run loop briefly so the MainActor task can finish.
             let finished = Mutex(false)
@@ -205,6 +207,7 @@ struct OtoApp: App {
         Task {
             await cleanupModelsRef.setWillDeleteHandler { cleanupV3Engine.unload() }
             await cleanupModelsRef.setInstalledHandler { _ in cleanupV3Engine.prewarmIfInstalled() }
+            await cleanupModelsRef.waitForInitialInspection()
             if SpeechCleanupSettings.current().neuralCleanupEnabled {
                 cleanupV3Engine.prewarmIfInstalled()
             }
@@ -426,7 +429,7 @@ struct OtoApp: App {
                 (dispatch.configuration.hold.kind, dispatch.configuration.handsFree.kind)
             },
             cancelHoldForCombination: { await coordinator.cancelHoldForCombination() },
-            setDictationSuspended: { dispatch.setSuspended($0) }
+            setDictationSuspended: { dispatch.setTransformSuspended($0) }
         )
         self.transformRunner = transformRunner
         self.transformDispatch = transformDispatch
@@ -451,6 +454,10 @@ struct OtoApp: App {
         // Hoisted UI state first: onboarding shares it (permissions/speech
         // render from one model, never duplicated per surface).
         let cohereRef = self.cohereSpeech
+        nonisolated final class EngineTransitionBox: Sendable {
+            let task = Mutex<Task<Void, Never>?>(nil)
+        }
+        let engineTransitionBox = EngineTransitionBox()
         self.settingsUIState = SettingsUIState(
             preparer: preparer,
             permissions: permissions,
@@ -458,20 +465,34 @@ struct OtoApp: App {
             cleanupV3Models: cleanupV3Models,
             airPodsStereo: airPodsStereoRef,
             onSpeechEngineChanged: { engine in
-                Task { @MainActor in
-                    dispatch.refreshAvailability()
+                let prior = engineTransitionBox.task.withLock { slot -> Task<Void, Never>? in
+                    let old = slot
+                    slot = nil
+                    return old
+                }
+                prior?.cancel()
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        dispatch.refreshAvailability()
+                    }
+                } else {
+                    Task { @MainActor in
+                        dispatch.refreshAvailability()
+                    }
                 }
                 guard let cohereRef else { return }
-                Task {
+                let next = Task {
                     if engine == .cohereNano {
                         await cohereRef.prewarmIfInstalled()
                     } else {
                         await cohereRef.unloadModels(reason: "switched to Apple Speech")
                     }
+                    guard !Task.isCancelled else { return }
                     await MainActor.run {
                         dispatch.refreshAvailability()
                     }
                 }
+                engineTransitionBox.task.withLock { $0 = next }
             }
         )
         let settingsRoot = SettingsRoot(

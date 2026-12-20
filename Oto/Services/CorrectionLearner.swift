@@ -129,10 +129,10 @@ nonisolated enum CorrectionLearner: Sendable {
             guard !removedCores.isEmpty, !addedTokens.isEmpty else { continue }
 
             // Never learn time/quantity edits ("3 pm" -> "4 pm", "5 kg" ->
-            // "10 kg"): those are the user changing their mind about a
-            // VALUE, not correcting a misheard name — as a dictionary rule
-            // they would corrupt future numbers.
+            // "10 kg") or calendar day/month swaps ("Monday" -> "Tuesday",
+            // "March" -> "April"): those are value changes, not misheard names.
             guard !isTimeOrQuantityEdit(removed: removedCores, added: addedTokens.map(\.core)) else { continue }
+            guard !isCalendarSwap(removed: removedCores, added: addedTokens.map(\.core)) else { continue }
 
             // Only learn when the replacement contains at least one name-like
             // token in context (acronym, camelCase, alphanumeric, or mid-sentence
@@ -203,10 +203,30 @@ nonisolated enum CorrectionLearner: Sendable {
 
     private static let quantityUnits: Set<String> = [
         "am", "pm", "kg", "g", "mg", "lb", "lbs", "oz", "km", "m", "cm", "mm",
-        "px", "kb", "mb", "gb", "tb", "hz", "khz", "mhz", "ghz", "ms", "s",
-        "fps", "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes",
-        "hour", "hours", "day", "days", "%", "percent",
+        "ft", "yd", "mi", "mph", "kph",
+        "px", "rem", "em", "pt", "vw", "vh",
+        "kb", "mb", "gb", "tb", "kib", "mib", "gib",
+        "kbps", "mbps", "gbps",
+        "hz", "khz", "mhz", "ghz", "deg", "rpm",
+        "ns", "us", "ms", "s", "fps", "sec", "secs", "second", "seconds",
+        "min", "mins", "minute", "minutes", "hr", "hrs", "hour", "hours",
+        "day", "days", "wk", "wks", "mo", "mos", "yr", "yrs",
+        "usd", "eur", "gbp", "%", "percent",
     ]
+
+    private static let calendarWords: Set<String> = [
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    ]
+
+    private static func isCalendarSwap(removed: [String], added: [String]) -> Bool {
+        guard removed.count == 1, added.count == 1 else { return false }
+        return calendarWords.contains(removed[0].lowercased())
+            && calendarWords.contains(added[0].lowercased())
+    }
 
     /// True when either side of the hunk is a clock time or a quantity+unit
     /// expression (separate or attached digit+unit like "16GB", "100ms", "3pm",
@@ -297,13 +317,18 @@ nonisolated enum CorrectionLearner: Sendable {
         if am == 0 { return [DiffHunk(removed: prefix..<prefix, added: prefix..<(prefix + bn))] }
         if bn == 0 { return [DiffHunk(removed: prefix..<(prefix + am), added: prefix..<prefix)] }
 
-        var dp = Array(repeating: Array(repeating: 0, count: bn + 1), count: am + 1)
+        let strideWidth = bn + 1
+        var dp = [Int](repeating: 0, count: (am + 1) * strideWidth)
         for i in stride(from: am - 1, through: 0, by: -1) {
+            let row = i * strideWidth
+            let nextRow = row + strideWidth
             for j in stride(from: bn - 1, through: 0, by: -1) {
                 if aMid[i] == bMid[j] {
-                    dp[i][j] = dp[i + 1][j + 1] + 1
+                    dp[row + j] = dp[nextRow + j + 1] + 1
                 } else {
-                    dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+                    let down = dp[nextRow + j]
+                    let right = dp[row + j + 1]
+                    dp[row + j] = down >= right ? down : right
                 }
             }
         }
@@ -317,7 +342,7 @@ nonisolated enum CorrectionLearner: Sendable {
                 matches.append((i, j))
                 i += 1
                 j += 1
-            } else if dp[i + 1][j] >= dp[i][j + 1] {
+            } else if dp[(i + 1) * strideWidth + j] >= dp[i * strideWidth + j + 1] {
                 i += 1
             } else {
                 j += 1
@@ -374,11 +399,11 @@ nonisolated enum CorrectionLearner: Sendable {
         return first..<(last + 1)
     }
 
-    private static func tokenize(_ text: String) -> [Token] {
-        let lead = Set<Character>(["(", "[", "{", "\"", "'", "“", "‘", "`"])
-        let trail = Set<Character>([",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "'", "”", "’", "`"])
-        let enders = Set<Character>([".", "?", "!", ":", "。", "！", "？"])
+    private static let tokenLeadChars: Set<Character> = ["(", "[", "{", "\"", "'", "“", "‘", "`"]
+    private static let tokenTrailChars: Set<Character> = [",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "'", "”", "’", "`"]
+    private static let tokenSentenceEnders: Set<Character> = [".", "?", "!", ":", "。", "！", "？"]
 
+    private static func tokenize(_ text: String) -> [Token] {
         var tokens: [Token] = []
         var idx = text.startIndex
         var nextStartsSentence = true
@@ -401,12 +426,12 @@ nonisolated enum CorrectionLearner: Sendable {
 
             var s = raw.startIndex
             var e = raw.endIndex
-            while s < e, lead.contains(raw[s]) { s = raw.index(after: s) }
+            while s < e, tokenLeadChars.contains(raw[s]) { s = raw.index(after: s) }
             var endsSentence = false
             while e > s {
                 let p = raw.index(before: e)
-                if trail.contains(raw[p]) {
-                    if enders.contains(raw[p]) { endsSentence = true }
+                if tokenTrailChars.contains(raw[p]) {
+                    if tokenSentenceEnders.contains(raw[p]) { endsSentence = true }
                     e = p
                 } else {
                     break
@@ -507,13 +532,17 @@ actor CorrectionWatcher {
 
             while !Task.isCancelled, ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { break }
                 guard CorrectionLearnerSettings.isEnabled() else { break }
 
                 // Stop watching once the user switches away from the target
                 // app, moves focus to a DIFFERENT text field (`!CFEqual`),
                 // or clears the field; evaluate the latest edit we saw before
                 // leaving.
-                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                let frontPID = await MainActor.run {
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier
+                }
+                guard frontPID == pid else {
                     break
                 }
                 guard let current = Self.readFocusedField(pid: pid),
@@ -563,6 +592,11 @@ actor CorrectionWatcher {
         await onLearn(learned)
     }
 
+    private nonisolated static let focusedFieldBatchAttrs: [String] = [
+        kAXSubroleAttribute,
+        kAXValueAttribute,
+    ]
+
     private nonisolated static func readFocusedField(pid: pid_t) -> (element: AXUIElement, text: String)? {
         guard AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
@@ -579,22 +613,32 @@ actor CorrectionWatcher {
         let focused = unsafeDowncast(raw, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(focused, 0.12)
 
-        for attr in [kAXRoleAttribute as CFString, kAXSubroleAttribute as CFString] {
-            var val: CFTypeRef?
-            if AXUIElementCopyAttributeValue(focused, attr, &val) == .success,
-               (val as? String) == (kAXSecureTextFieldSubrole as String)
+        var outRef: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(
+            focused,
+            focusedFieldBatchAttrs as CFArray,
+            AXCopyMultipleAttributeOptions(),
+            &outRef
+        ) == .success,
+            let arr = outRef,
+            CFArrayGetCount(arr) == 2
+        else { return nil }
+
+        func valueAt(_ index: Int) -> AnyObject? {
+            guard let ptr = CFArrayGetValueAtIndex(arr, index) else { return nil }
+            let obj = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+            if CFGetTypeID(obj) == AXValueGetTypeID(),
+               AXValueGetType(unsafeDowncast(obj, to: AXValue.self)) == .axError
             {
                 return nil
             }
+            return obj
         }
 
-        var valueRaw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            focused, kAXValueAttribute as CFString, &valueRaw
-        ) == .success,
-            let text = valueRaw as? String,
-            text.count <= 8_000
-        else { return nil }
+        if (valueAt(0) as? String) == (kAXSecureTextFieldSubrole as String) {
+            return nil
+        }
+        guard let text = valueAt(1) as? String, text.count <= 8_000 else { return nil }
         return (focused, text)
     }
 }

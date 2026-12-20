@@ -165,6 +165,14 @@ nonisolated enum TechTermsCorrector: Sendable {
         return map
     }()
 
+    private static let pluralByLetters: [String: Term] = {
+        var map: [String: Term] = [:]
+        for term in builtInTerms where term.plural {
+            map[term.lettersKey + "s"] = term
+        }
+        return map
+    }()
+
     /// Multi-word spoken phrases with a unique standard spelling.
     private static let multiWordPhrases: [(tokens: [String], written: String)] = [
         (["air", "p", "o", "d", "s"], "AirPods"),
@@ -202,11 +210,11 @@ nonisolated enum TechTermsCorrector: Sendable {
 
     private struct Token {
         let range: Range<String.Index>
-        let raw: String
-        let leadPunct: String
-        let core: String
-        let possessive: String
-        let trailPunct: String
+        let raw: Substring
+        let leadPunct: Substring
+        let core: Substring
+        let possessive: Substring
+        let trailPunct: Substring
         let lowerCore: String
         /// True when `raw` looks like a single spoken letter ("a", "P.", "i").
         let singleLetter: Character?
@@ -249,10 +257,10 @@ nonisolated enum TechTermsCorrector: Sendable {
                 let first = tokens[i]
                 let last = tokens[i + span - 1]
                 output.append(contentsOf: text[cursor..<first.range.lowerBound])
-                output.append(first.leadPunct)
+                output.append(contentsOf: first.leadPunct)
                 output.append(replacement)
-                output.append(last.possessive)
-                output.append(last.trailPunct)
+                output.append(contentsOf: last.possessive)
+                output.append(contentsOf: last.trailPunct)
                 cursor = last.range.upperBound
                 i += span
                 continue
@@ -270,11 +278,11 @@ nonisolated enum TechTermsCorrector: Sendable {
                     && nextIndex < tokens.count
                     && tokens[nextIndex].core.first?.isLowercase == true
                 output.append(contentsOf: text[cursor..<first.range.lowerBound])
-                output.append(first.leadPunct)
+                output.append(contentsOf: first.leadPunct)
                 output.append(replacement)
-                output.append(last.possessive)
+                output.append(contentsOf: last.possessive)
                 if !dropAbbrevDot {
-                    output.append(last.trailPunct)
+                    output.append(contentsOf: last.trailPunct)
                 }
                 cursor = last.range.upperBound
                 i += span
@@ -287,9 +295,9 @@ nonisolated enum TechTermsCorrector: Sendable {
                     // Dotted acronym mid-sentence ("a.p.i. keys" or "a.p.i., which"):
                     // drop the leading abbreviation dot while keeping any following
                     // punctuation (e.g. comma), unless it ends the sentence.
-                    let trailAfterAbbrevDot: String
+                    let trailAfterAbbrevDot: Substring
                     if token.core.contains("."), token.trailPunct.hasPrefix(".") {
-                        let rest = String(token.trailPunct.dropFirst())
+                        let rest = token.trailPunct.dropFirst()
                         let endsSentence = rest.isEmpty
                             && (i + 1 >= tokens.count || tokens[i + 1].core.first?.isLowercase != true)
                         trailAfterAbbrevDot = endsSentence ? token.trailPunct : rest
@@ -297,10 +305,10 @@ nonisolated enum TechTermsCorrector: Sendable {
                         trailAfterAbbrevDot = token.trailPunct
                     }
                     output.append(contentsOf: text[cursor..<token.range.lowerBound])
-                    output.append(token.leadPunct)
+                    output.append(contentsOf: token.leadPunct)
                     output.append(replacement)
-                    output.append(token.possessive)
-                    output.append(trailAfterAbbrevDot)
+                    output.append(contentsOf: token.possessive)
+                    output.append(contentsOf: trailAfterAbbrevDot)
                     cursor = token.range.upperBound
                 }
             }
@@ -399,12 +407,9 @@ nonisolated enum TechTermsCorrector: Sendable {
                 break
             }
             // Spoken plural acronym ("p r s" -> "PRs", "a p i s" -> "APIs").
-            if letters.count >= 3, letters.hasSuffix("s") {
-                let singular = String(letters.dropLast())
-                if let term = byLetters[singular], term.plural {
-                    best = (len, term.written + "s")
-                    break
-                }
+            if letters.count >= 3, let term = pluralByLetters[letters] {
+                best = (len, term.written + "s")
+                break
             }
         }
         return best
@@ -428,16 +433,21 @@ nonisolated enum TechTermsCorrector: Sendable {
         }
 
         guard lower.allSatisfy(\.isLetter) else { return nil }
-        // Don't override a user-listed exact vocabulary spelling.
-        if let userWritten = userByLetters[lower] {
-            return userWritten
+        // Only allow `userByLetters` to override known built-in entries (never
+        // arbitrary ordinary lowercase English words like "us" or "linear").
+        if let term = byLetters[lower] {
+            if let userWritten = userByLetters[lower] {
+                return userWritten
+            }
+            if term.recase {
+                return term.written
+            }
         }
-        if let term = byLetters[lower], term.recase {
-            return term.written
-        }
-        if lower.hasSuffix("s") {
-            let singular = String(lower.dropLast())
-            if let term = byLetters[singular], term.recase, term.plural {
+        if let term = pluralByLetters[lower] {
+            if let userWritten = userByLetters[lower] {
+                return userWritten
+            }
+            if term.recase {
                 return term.written + "s"
             }
         }
@@ -450,6 +460,18 @@ nonisolated enum TechTermsCorrector: Sendable {
     /// exact vocabulary array (equality is cheap vs. rebuilding per call).
     private static let userByLettersCache = Mutex<(vocabulary: [String], map: [String: String])?>(nil)
 
+    private static func isDottedAcronym(_ word: String) -> Bool {
+        guard word.contains(".") else { return false }
+        let parts = word.split(separator: ".", omittingEmptySubsequences: true)
+        return parts.count >= 2 && parts.allSatisfy { $0.count == 1 && $0.first?.isLetter == true }
+    }
+
+    private static func hasInternalSpecialPunct(_ word: String) -> Bool {
+        guard word.count >= 3 else { return false }
+        let inner = word.dropFirst().dropLast()
+        return inner.contains { $0 == "/" || $0 == "." || $0 == "'" || $0 == "’" }
+    }
+
     private static func cachedUserByLetters(_ vocabulary: [String]) -> [String: String] {
         if let hit = userByLettersCache.withLock({ $0 }), hit.vocabulary == vocabulary {
             return hit.map
@@ -460,6 +482,10 @@ nonisolated enum TechTermsCorrector: Sendable {
             // Single-token entries only: collapsing multi-word replacements
             // ("foo bar" -> "foobar") would falsely rewrite unrelated single tokens.
             guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { continue }
+            // Skip entries with internal `/`, `.`, `'` unless they are dotted acronyms (e.g. "U.S.", "A.P.I.").
+            if hasInternalSpecialPunct(trimmed) && !isDottedAcronym(trimmed) {
+                continue
+            }
             let key = trimmed.lowercased().filter { $0.isLetter || $0.isNumber }
             if !key.isEmpty, map[key] == nil {
                 map[key] = trimmed
@@ -469,13 +495,39 @@ nonisolated enum TechTermsCorrector: Sendable {
         return map
     }
 
+    private static func containsWWWCaseInsensitive(_ text: String) -> Bool {
+        let bytes = text.utf8
+        guard bytes.count >= 4 else { return false }
+        var idx = bytes.startIndex
+        while idx < bytes.endIndex {
+            let b0 = bytes[idx]
+            if b0 == 0x77 || b0 == 0x57 {
+                let i1 = bytes.index(after: idx)
+                guard i1 < bytes.endIndex else { return false }
+                let b1 = bytes[i1]
+                if b1 == 0x77 || b1 == 0x57 {
+                    let i2 = bytes.index(after: i1)
+                    guard i2 < bytes.endIndex else { return false }
+                    let b2 = bytes[i2]
+                    if b2 == 0x77 || b2 == 0x57 {
+                        let i3 = bytes.index(after: i2)
+                        guard i3 < bytes.endIndex else { return false }
+                        if bytes[i3] == 0x2E { return true }
+                    }
+                }
+            }
+            idx = bytes.index(after: idx)
+        }
+        return false
+    }
+
     private static func findProtectedRanges(in text: String) -> [Range<String.Index>] {
-        // Fast skip: protected spans require at least one of `, :, @, / or "www.".
-        // Bare `.` is intentionally excluded because it appears in nearly every
-        // sentence and previously vetoed dotted acronyms like "a.p.i.".
+        // Fast skip: protected spans require at least one of `, ://, @, / or "www.".
+        // Bare `.` and bare `:` are excluded so ordinary sentences and times
+        // never pay for a regex scan or veto dotted acronyms like "a.p.i.".
         let hasMarker = text.utf8.contains { b in
-            b == 0x60 || b == 0x3A || b == 0x40 || b == 0x2F
-        } || text.contains("www.") || text.contains("WWW.")
+            b == 0x60 || b == 0x40 || b == 0x2F
+        } || text.contains("://") || containsWWWCaseInsensitive(text)
         guard hasMarker else { return [] }
         let nsText = text as NSString
         let full = NSRange(location: 0, length: nsText.length)
@@ -497,7 +549,7 @@ nonisolated enum TechTermsCorrector: Sendable {
                 idx = text.index(after: idx)
             }
             let range = start..<idx
-            let raw = String(text[range])
+            let raw = text[range]
             let isProtected = protectedRanges.contains { $0.overlaps(range) }
                 || raw.contains("://")
                 || raw.contains("@")
@@ -527,7 +579,7 @@ nonisolated enum TechTermsCorrector: Sendable {
         return result
     }
 
-    private static func peelPunctuation(_ raw: String) -> (lead: String, core: String, trail: String) {
+    private static func peelPunctuation(_ raw: Substring) -> (lead: Substring, core: Substring, trail: Substring) {
         var start = raw.startIndex
         var end = raw.endIndex
         while start < end, leadChars.contains(raw[start]) {
@@ -541,13 +593,14 @@ nonisolated enum TechTermsCorrector: Sendable {
                 break
             }
         }
-        return (String(raw[..<start]), String(raw[start..<end]), String(raw[end...]))
+        return (raw[..<start], raw[start..<end], raw[end...])
     }
 
-    private static func peelPossessive(_ core: String) -> (base: String, possessive: String) {
+    private static func peelPossessive(_ core: Substring) -> (base: Substring, possessive: Substring) {
         for suffix in ["'s", "’s"] where core.count > 2 && core.hasSuffix(suffix) {
-            return (String(core.dropLast(2)), suffix)
+            let split = core.index(core.endIndex, offsetBy: -2)
+            return (core[..<split], core[split...])
         }
-        return (core, "")
+        return (core, core[core.endIndex..<core.endIndex])
     }
 }

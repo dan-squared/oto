@@ -2,11 +2,6 @@ import Foundation
 
 /// Dotted, 24-hour military, and split-range clock formatting (`src/dictation/cleanup/v2/clock.rs`).
 nonisolated enum CleanupV3Clock {
-    private static let clockDotRegex = try! NSRegularExpression(
-        pattern: "^([(\"'\\[]*)(\\d{1,2})\\.([0-5]\\d)(am|pm)?([,.?!;:)\"'\\]]*)$",
-        options: [.caseInsensitive]
-    )
-
     private static let leads: Set<String> = [
         "at", "by", "around", "until", "till", "til", "before", "after", "from", "between",
     ]
@@ -41,13 +36,16 @@ nonisolated enum CleanupV3Clock {
     private static let trailingPunct: Set<Unicode.Scalar> = [",", ".", "?", "!", ";", ":"]
 
     static func endsSentence(_ word: String) -> Bool {
-        let scalars = Array(word.unicodeScalars)
-        var end = scalars.count
-        while end > 0 && sentenceWrappers.contains(scalars[end - 1]) {
-            end -= 1
+        let view = word.unicodeScalars
+        var idx = view.endIndex
+        while idx > view.startIndex {
+            let prev = view.index(before: idx)
+            if !sentenceWrappers.contains(view[prev]) {
+                return sentenceEnds.contains(view[prev])
+            }
+            idx = prev
         }
-        guard end > 0 else { return false }
-        return sentenceEnds.contains(scalars[end - 1])
+        return false
     }
 
     private static func isAmount(_ word: String) -> Bool {
@@ -87,54 +85,107 @@ nonisolated enum CleanupV3Clock {
         return "\(hhText):\(mmText)\(suffix)"
     }
 
+    @inline(__always)
+    private static func isClockLeadByte(_ b: UInt8) -> Bool {
+        switch b {
+        case 0x28, 0x22, 0x27, 0x5B: true // ( " ' [
+        default: false
+        }
+    }
+
+    @inline(__always)
+    private static func isClockTrailByte(_ b: UInt8) -> Bool {
+        switch b {
+        case 0x2C, 0x2E, 0x3F, 0x21, 0x3B, 0x3A, 0x29, 0x22, 0x27, 0x5D: true // , . ? ! ; : ) " ' ]
+        default: false
+        }
+    }
+
+    /// Pure UTF-8 scanner matching `^([("'\[ ]*)(\d{1,2})\.([0-5]\d)(am|pm)?([,.?!;:)"'\]]*)$`
+    /// (case-insensitive, without space in lead).
+    private static func parseClockDot(
+        _ word: String
+    ) -> (prefix: Substring, hour: Substring, minute: Substring, meridiem: Substring, trail: Substring)? {
+        let utf8 = word.utf8
+        guard !utf8.isEmpty else { return nil }
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        while idx < end && isClockLeadByte(utf8[idx]) {
+            idx = utf8.index(after: idx)
+        }
+        let hourStart = idx
+        var hourDigits = 0
+        while idx < end && hourDigits < 2 && utf8[idx] >= 0x30 && utf8[idx] <= 0x39 {
+            idx = utf8.index(after: idx)
+            hourDigits += 1
+        }
+        guard hourDigits >= 1, idx < end, utf8[idx] == 0x2E else { return nil }
+        let hourEnd = idx
+        idx = utf8.index(after: idx) // skip '.'
+
+        let minStart = idx
+        guard idx < end, utf8[idx] >= 0x30 && utf8[idx] <= 0x35 else { return nil }
+        idx = utf8.index(after: idx)
+        guard idx < end, utf8[idx] >= 0x30 && utf8[idx] <= 0x39 else { return nil }
+        idx = utf8.index(after: idx)
+        let minEnd = idx
+
+        let merStart = idx
+        if idx < end {
+            let b0 = utf8[idx] | 0x20
+            if b0 == 0x61 || b0 == 0x70 { // 'a' or 'p'
+                let i1 = utf8.index(after: idx)
+                if i1 < end && (utf8[i1] | 0x20) == 0x6D { // 'm'
+                    idx = utf8.index(after: i1)
+                }
+            }
+        }
+        let merEnd = idx
+
+        let trailStart = idx
+        while idx < end && isClockTrailByte(utf8[idx]) {
+            idx = utf8.index(after: idx)
+        }
+        guard idx == end else { return nil }
+        return (
+            prefix: Substring(utf8[..<hourStart]),
+            hour: Substring(utf8[hourStart..<hourEnd]),
+            minute: Substring(utf8[minStart..<minEnd]),
+            meridiem: Substring(utf8[merStart..<merEnd]),
+            trail: Substring(utf8[trailStart..<end])
+        )
+    }
+
     private static func clockTime(beforeLead: String, lead: String, word: String, next: String) -> String? {
-        guard word.utf8.contains(0x2E) else { return nil }
-        let nsWord = word as NSString
-        guard let found = clockDotRegex.firstMatch(
-            in: word,
-            options: [],
-            range: NSRange(location: 0, length: nsWord.length)
-        ),
-              let prefixRange = Range(found.range(at: 1), in: word),
-              let hourRange = Range(found.range(at: 2), in: word),
-              let minuteRange = Range(found.range(at: 3), in: word),
-              let trailRange = Range(found.range(at: 5), in: word) else {
+        guard word.utf8.contains(0x2E),
+              let parsed = parseClockDot(word),
+              let hour = UInt32(parsed.hour),
+              (1...23).contains(hour) else {
             return nil
         }
-        let hourText = String(word[hourRange])
-        guard let hour = UInt32(hourText), (1...23).contains(hour) else {
-            return nil
-        }
-        let prefix = String(word[prefixRange])
-        let minute = String(word[minuteRange])
-        let meridiem: String = if found.range(at: 4).location != NSNotFound,
-                                  let mRange = Range(found.range(at: 4), in: word) {
-            String(word[mRange])
-        } else {
-            ""
-        }
-        let trail = String(word[trailRange])
-        let follows = trail.isEmpty
+        let follows = parsed.trail.isEmpty
             ? CleanupV3ITN.norm(next).replacingOccurrences(of: "\u{2019}", with: "'")
             : ""
         if CleanupV3ITN.isAmountWord(follows) || amountFollowers.contains(follows) {
             return nil
         }
-        let timed = !meridiem.isEmpty || meridiems.contains(follows) || follows == "o'clock"
+        let timed = !parsed.meridiem.isEmpty || meridiems.contains(follows) || follows == "o'clock"
         if !timed && (!leads.contains(CleanupV3ITN.norm(lead)) || amountLeads.contains(CleanupV3ITN.norm(beforeLead))) {
             return nil
         }
-        return "\(prefix)\(hourText):\(minute)\(meridiem)\(trail)"
+        return "\(parsed.prefix)\(parsed.hour):\(parsed.minute)\(parsed.meridiem)\(parsed.trail)"
     }
 
-    static func clockTimes(_ words: inout [String]) {
+    @discardableResult
+    static func clockTimes(_ words: inout [String]) -> Bool {
         // Fast skip: if no word contains an ASCII digit, neither militaryTime
         // nor clockTime can ever match.
         let hasAnyDigit = words.contains { word in
             word.utf8.contains { $0 >= 0x30 && $0 <= 0x39 }
         }
-        guard hasAnyDigit else { return }
+        guard hasAnyDigit else { return false }
 
+        var changed = false
         let read = words
         for at in words.indices {
             let word = read[at]
@@ -153,10 +204,13 @@ nonisolated enum CleanupV3Clock {
                 next: next,
                 following: following
             ) ? militaryTime(word, anchored: isTimeAnchor(next: next, following: following)) : nil
-            if let written = military ?? clockTime(beforeLead: beforeLead, lead: lead, word: word, next: next) {
+            if let written = military ?? clockTime(beforeLead: beforeLead, lead: lead, word: word, next: next),
+               written != word {
                 words[at] = written
+                changed = true
             }
         }
+        return changed
     }
 
     /// Formats clocks while preserving untouched whitespace, including v3 atoms (`clock.rs::format_text`).
@@ -185,7 +239,7 @@ nonisolated enum CleanupV3Clock {
 
         let raw = spans.map(\.raw)
         var words = raw
-        clockTimes(&words)
+        var changed = clockTimes(&words)
 
         var i = 0
         while i + 3 < raw.count {
@@ -210,11 +264,14 @@ nonisolated enum CleanupV3Clock {
                 words[i] = "\(raw[i]):00"
                 words[i + 2] = "\(h2Prefix):\(minute)\(minuteTrail)"
                 words[i + 3] = ""
+                changed = true
                 i += 4
                 continue
             }
             i += 1
         }
+
+        guard changed else { return text }
 
         var out = ""
         var end = text.startIndex
@@ -230,15 +287,19 @@ nonisolated enum CleanupV3Clock {
     }
 
     private static func splitTrailingPunct(_ word: String) -> (String, String) {
-        let scalars = Array(word.unicodeScalars)
-        var end = scalars.count
-        while end > 0 && trailingPunct.contains(scalars[end - 1]) {
-            end -= 1
+        let view = word.unicodeScalars
+        var end = view.endIndex
+        while end > view.startIndex {
+            let prev = view.index(before: end)
+            if trailingPunct.contains(view[prev]) {
+                end = prev
+            } else {
+                break
+            }
         }
-        var head = String.UnicodeScalarView()
-        head.append(contentsOf: scalars[0..<end])
-        var tail = String.UnicodeScalarView()
-        tail.append(contentsOf: scalars[end..<scalars.count])
-        return (String(head), String(tail))
+        if end == view.endIndex {
+            return (word, "")
+        }
+        return (String(view[..<end]), String(view[end...]))
     }
 }

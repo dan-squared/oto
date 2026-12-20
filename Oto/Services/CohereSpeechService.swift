@@ -85,33 +85,60 @@ nonisolated final class CohereAudioCollector: Sendable {
     }
 
     /// Tail activity without copying the window: total count, uncommitted
-    /// count, and RMS of the latest ~300 ms. Lets the streaming loop gate
-    /// on silence before paying for a full snapshot copy every poll.
+    /// count, and RMS of the latest ~300 ms via zero-allocation `vDSP_svesq`
+    /// accumulation over `chunks.reversed()`.
     func recentActivity(from offset: Int) -> (totalCount: Int, uncommittedCount: Int, recentRMS: Float) {
         let (chunks, total): ([[Float]], Int) = state.withLock { s in (s.chunks, s.totalSamples) }
         let clamped = max(0, min(offset, total))
         let uncommitted = total - clamped
         guard uncommitted > 0 else { return (total, 0, 0) }
         let window = min(4_800, uncommitted)
-        var tail: [Float] = []
-        tail.reserveCapacity(window)
+        var sumSq: Float = 0
+        var counted = 0
         var remaining = window
         for chunk in chunks.reversed() where remaining > 0 {
-            if chunk.count <= remaining {
-                tail.insert(contentsOf: chunk, at: 0)
-                remaining -= chunk.count
-            } else {
-                tail.insert(contentsOf: chunk.suffix(remaining), at: 0)
-                remaining = 0
+            let take = min(chunk.count, remaining)
+            let start = chunk.count - take
+            chunk.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                var chunkSumSq: Float = 0
+                vDSP_svesq(base.advanced(by: start), 1, &chunkSumSq, vDSP_Length(take))
+                sumSq += chunkSumSq
             }
+            counted += take
+            remaining -= take
         }
-        var rms: Float = 0
-        tail.withUnsafeBufferPointer { buf in
-            if let base = buf.baseAddress, buf.count > 0 {
-                vDSP_rmsqv(base, 1, &rms, vDSP_Length(buf.count))
-            }
-        }
+        let rms: Float = counted > 0 ? sqrt(sumSq / Float(counted)) : 0
         return (total, uncommitted, rms.isFinite ? rms : 0)
+    }
+
+    /// Appends newly arrived samples in `[offset, total)` into `destination`
+    /// without re-copying previously snapshotted samples. Returns total count.
+    func appendUncommitted(from offset: Int, into destination: inout [Float]) -> Int {
+        let (chunks, total, clamped): ([[Float]], Int, Int) = state.withLock { s in
+            let total = s.totalSamples
+            let clamped = max(0, min(offset, total))
+            guard clamped < total else { return ([], total, total) }
+            return (s.chunks, total, clamped)
+        }
+        guard clamped < total else { return total }
+
+        destination.reserveCapacity(destination.count + (total - clamped))
+        var cursor = 0
+        for chunk in chunks {
+            let chunkEnd = cursor + chunk.count
+            if chunkEnd > clamped {
+                let startInChunk = max(0, clamped - cursor)
+                if startInChunk == 0 {
+                    destination.append(contentsOf: chunk)
+                } else {
+                    destination.append(contentsOf: chunk[startInChunk...])
+                }
+            }
+            cursor = chunkEnd
+            if cursor >= total { break }
+        }
+        return total
     }
 
     /// Non-blocking snapshot of samples captured from `offset` onward, along
@@ -222,9 +249,12 @@ actor CohereSpeechService: SpeechServing {
     nonisolated static let streamingWindowAdvanceSamples = 16_000 * 24
     nonisolated static let streamingPauseSearchSamples = 16_000 * 6
 
+    /// Conservative silence peak ceiling for reusing the last streaming decode
+    /// when tiny trailing samples arrived between the last poll and key-up.
+    nonisolated static let trailingSilenceReusePeak: Float = 0.002
+
     private let relay: AudioBufferRelay
     private let modelManager: CohereModelManager
-    private let permissions: PermissionsManager
     private let languageProvider: @Sendable () -> CohereLanguagePreference
     private let cleanupSettingsProvider: @Sendable () -> SpeechCleanupSettings
     private let streamingEnabledProvider: @Sendable () -> Bool
@@ -239,6 +269,7 @@ actor CohereSpeechService: SpeechServing {
     private var loadedDirectory: URL?
     private var loadTask: Task<CoherePipeline.LoadedModels, Error>?
     private var loadGeneration: UInt64 = 0
+    private var streamTokenCounter: UInt64 = 0
     private var sessionGeneration: UInt64 = 0
     private var isSessionActive = false
     private var transcribeTask: Task<CoherePipeline.TranscriptionResult, Error>?
@@ -269,7 +300,7 @@ actor CohereSpeechService: SpeechServing {
     ) {
         self.relay = relay
         self.modelManager = modelManager
-        self.permissions = permissions
+        _ = permissions
         self.languageProvider = languageProvider
         self.cleanupSettingsProvider = cleanupSettingsProvider
         self.streamingEnabledProvider = streamingEnabledProvider
@@ -317,11 +348,8 @@ actor CohereSpeechService: SpeechServing {
             }
         }
 
-        guard await permissions.ensureMicrophone() else {
-            throw SpeechReadiness.microphoneDenied
-        }
-        guard sessionGeneration == gen else { throw CancellationError() }
-
+        // Microphone permission is already gated by DictationCoordinator before
+        // prepare() runs (matching AppleSpeechService.prepare()).
         guard let modelDir = modelManager.installedModelDirectoryIfReady() else {
             let modelState = await modelManager.state
             guard sessionGeneration == gen else { throw CancellationError() }
@@ -333,6 +361,8 @@ actor CohereSpeechService: SpeechServing {
 
         streamTask?.cancel()
         streamTask = nil
+        transcribeTask?.cancel()
+        transcribeTask = nil
         stabilizer.reset()
         committedSampleOffset = 0
         lastStreamingResult = nil
@@ -434,19 +464,18 @@ actor CohereSpeechService: SpeechServing {
         let transcriptMode: CohereAsrConfig.TranscriptMode =
             (settings.removeFillers && !neuralCleanupActiveProvider()) ? .clean : .verbatim
 
-        // Exact-span reuse: key-up with no new audio since the last poll
-        // would re-decode identical samples end-to-end. Same span +
-        // language + mode ⇒ streaming text is the final-pass text.
+        // Reuse the last streaming decode when the span matches exactly, or
+        // when only ultra-quiet trailing samples (|x| < 0.002) arrived after it.
         if let cached = lastStreamingResult,
            cached.baseOffset == lockedOffset,
-           cached.windowCount == tailSamples.count,
            cached.language == language,
-           cached.mode == transcriptMode
+           cached.mode == transcriptMode,
+           Self.canReuseStreamingResult(cachedWindowCount: cached.windowCount, tailSamples: tailSamples)
         {
             lastStreamingResult = nil
             let stitched = lockedStabilizer.finalize(tailText: cached.text)
             let trimmed = stitched.trimmingCharacters(in: .whitespacesAndNewlines)
-            log.info("cohere finished (streaming cache hit) samples=\(samples.count, privacy: .public) tail=\(tailSamples.count, privacy: .public) chars=\(trimmed.count, privacy: .public)")
+            log.info("cohere finished (streaming cache hit) samples=\(samples.count, privacy: .public) tail=\(tailSamples.count, privacy: .public) cached=\(cached.windowCount, privacy: .public) chars=\(trimmed.count, privacy: .public)")
             return trimmed
         }
 
@@ -582,22 +611,37 @@ actor CohereSpeechService: SpeechServing {
 
         var lastDecodedTotal = 0
         var lastEmitted = SpeechPartialUpdate(committedText: "", volatileText: "")
+        // Reusable append-only window buffer + monotonic stream token so
+        // `CohereMelSpectrogram` verifies prefix hits in O(1) without copying
+        // the full 2.24 MB window every poll.
+        var windowBuffer: [Float] = []
+        windowBuffer.reserveCapacity(min(CohereAsrConfig.maxSamples, Self.streamingWindowAdvanceSamples))
+        var windowBaseOffset = committedSampleOffset
+        streamTokenCounter &+= 1
+        var activeStreamToken = streamTokenCounter
         // While the tail is quiet, allow at most one trailing decode after
         // speech so the last syllable lands, then sleep until speech resumes
         // instead of decoding silence every poll on the ANE.
         var pendingTrailingPass = false
+        var nextSleep: Duration = Self.streamingPollInterval
 
         while !Task.isCancelled, sessionGeneration == gen, isSessionActive {
-            do {
-                try await Task.sleep(for: Self.streamingPollInterval)
-            } catch {
-                break
+            if nextSleep > .zero {
+                do {
+                    try await Task.sleep(for: nextSleep)
+                } catch {
+                    break
+                }
+            } else {
+                await Task.yield()
             }
             guard !Task.isCancelled, sessionGeneration == gen, isSessionActive else { break }
+            nextSleep = Self.streamingPollInterval
+            let pollStart = ContinuousClock.now
 
-            // Gate on tail activity BEFORE copying the window: silent polls
-            // (the common case mid-dictation pauses) pay only for RMS over
-            // the last ~300 ms, not a full uncommitted-slice copy.
+            // Gate on tail activity BEFORE appending the window: silent polls
+            // (the common case mid-dictation pauses) pay only for zero-alloc
+            // `vDSP_svesq` over the last ~300 ms.
             let activity = collector.recentActivity(from: committedSampleOffset)
             guard activity.uncommittedCount >= Self.streamingMinInitialSamples else { continue }
             guard activity.totalCount - lastDecodedTotal >= Self.streamingMinNewSamples else { continue }
@@ -608,18 +652,28 @@ actor CohereSpeechService: SpeechServing {
                 guard pendingTrailingPass else { continue }
                 pendingTrailingPass = false
             }
+
             let decodeBase = committedSampleOffset
-            let snap = collector.snapshotUncommitted(from: decodeBase)
+            if windowBaseOffset != decodeBase {
+                windowBuffer.removeAll(keepingCapacity: true)
+                windowBaseOffset = decodeBase
+                streamTokenCounter &+= 1
+                activeStreamToken = streamTokenCounter
+            }
+            let snapTotal = collector.appendUncommitted(
+                from: windowBaseOffset + windowBuffer.count,
+                into: &windowBuffer
+            )
 
             // If uncommitted audio exceeds 24 s, clamp the search ceiling to
             // the 35 s encoder limit FIRST so pause search finds a real quiet
             // boundary inside [windowEnd - 6 s, windowEnd] instead of chopping
             // mid-word at 35.0 s.
-            if snap.samples.count >= Self.streamingWindowAdvanceSamples {
-                let windowEnd = min(snap.samples.count, CohereAsrConfig.maxSamples)
+            if windowBuffer.count >= Self.streamingWindowAdvanceSamples {
+                let windowEnd = min(windowBuffer.count, CohereAsrConfig.maxSamples)
                 let searchFrom = max(0, windowEnd - Self.streamingPauseSearchSamples)
                 let cutInSlice = CoherePipeline.quietestWindowStart(
-                    snap.samples,
+                    windowBuffer,
                     from: searchFrom,
                     to: windowEnd,
                     windowSamples: CohereAsrConfig.pauseEnergyWindowSamples
@@ -628,17 +682,22 @@ actor CohereSpeechService: SpeechServing {
                     Self.streamingMinInitialSamples,
                     min(cutInSlice, windowEnd)
                 )
-                let chunkAudio = Array(snap.samples.prefix(cutCount))
+                let chunkAudio = Array(windowBuffer.prefix(cutCount))
                 do {
                     let result = try await pipeline.transcribe(
                         audio: chunkAudio,
                         models: models,
                         language: language,
-                        transcriptMode: transcriptMode
+                        transcriptMode: transcriptMode,
+                        streamToken: nil
                     )
                     guard !Task.isCancelled, sessionGeneration == gen, isSessionActive else { break }
                     stabilizer.commitWindow(text: result.text)
                     committedSampleOffset += cutCount
+                    windowBuffer.removeFirst(cutCount)
+                    windowBaseOffset = committedSampleOffset
+                    streamTokenCounter &+= 1
+                    activeStreamToken = streamTokenCounter
                     lastDecodedTotal = committedSampleOffset
                     pendingTrailingPass = false
                     let update = SpeechPartialUpdate(
@@ -649,25 +708,32 @@ actor CohereSpeechService: SpeechServing {
                         lastEmitted = update
                         partialHandler?(update)
                     }
+                    let elapsed = pollStart.duration(to: .now)
+                    nextSleep = elapsed < Self.streamingPollInterval ? (Self.streamingPollInterval - elapsed) : .zero
                 } catch {
                     if Task.isCancelled { break }
+                    lastDecodedTotal = snapTotal
+                    pendingTrailingPass = false
+                    log.error("cohere streaming pause-commit decode failed: \(error.localizedDescription, privacy: .public)")
                 }
                 continue
             }
 
             // Normal live decode of the uncommitted tail (capped at 35 s).
-            let windowAudio = snap.samples.count <= CohereAsrConfig.maxSamples
-                ? snap.samples
-                : Array(snap.samples.prefix(CohereAsrConfig.maxSamples))
+            let windowAudio = windowBuffer.count <= CohereAsrConfig.maxSamples
+                ? windowBuffer
+                : Array(windowBuffer.prefix(CohereAsrConfig.maxSamples))
+            let windowToken: UInt64? = windowBuffer.count <= CohereAsrConfig.maxSamples ? activeStreamToken : nil
             do {
                 let result = try await pipeline.transcribe(
                     audio: windowAudio,
                     models: models,
                     language: language,
-                    transcriptMode: transcriptMode
+                    transcriptMode: transcriptMode,
+                    streamToken: windowToken
                 )
                 guard !Task.isCancelled, sessionGeneration == gen, isSessionActive else { break }
-                lastDecodedTotal = snap.totalCount
+                lastDecodedTotal = snapTotal
                 pendingTrailingPass = isSpeech
                 lastStreamingResult = (
                     baseOffset: decodeBase, windowCount: windowAudio.count,
@@ -678,10 +744,31 @@ actor CohereSpeechService: SpeechServing {
                     lastEmitted = update
                     partialHandler?(update)
                 }
+                let elapsed = pollStart.duration(to: .now)
+                nextSleep = elapsed < Self.streamingPollInterval ? (Self.streamingPollInterval - elapsed) : .zero
             } catch {
                 if Task.isCancelled { break }
+                lastDecodedTotal = snapTotal
+                pendingTrailingPass = false
+                log.error("cohere streaming decode failed: \(error.localizedDescription, privacy: .public)")
             }
         }
+    }
+
+    nonisolated static func canReuseStreamingResult(
+        cachedWindowCount: Int,
+        tailSamples: [Float],
+        silencePeakThreshold: Float = trailingSilenceReusePeak
+    ) -> Bool {
+        if cachedWindowCount == tailSamples.count { return true }
+        guard tailSamples.count > cachedWindowCount, cachedWindowCount >= 0 else { return false }
+        let trailingCount = tailSamples.count - cachedWindowCount
+        var peak: Float = 0
+        tailSamples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_maxmgv(base.advanced(by: cachedWindowCount), 1, &peak, vDSP_Length(trailingCount))
+        }
+        return peak < silencePeakThreshold
     }
 
     private func ensureLoading(from modelDir: URL, priority: TaskPriority = .userInitiated) {

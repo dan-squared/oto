@@ -322,9 +322,17 @@ final class NoTargetModalController {
         copyGeneration += 1
         cancelPendingTasks()
         copied = false
-        panel?.ignoresMouseEvents = false
-        panel?.hasShadow = true
-        panel?.orderOut(nil)
+        if let panel {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().setFrame(panel.frame, display: false)
+                panel.animator().alphaValue = 1
+            }
+            panel.ignoresMouseEvents = false
+            panel.hasShadow = true
+            panel.orderOut(nil)
+            panel.alphaValue = 1
+        }
     }
 
     /// Grow out of the live pill frame IN PLACE at its slot.
@@ -355,9 +363,15 @@ final class NoTargetModalController {
         morphGeneration += 1
         cancelPendingTasks()
         prewarm()
-        guard let (screen, _) = FlowBarPanel.resolveScreen(displayID: displayID),
-              screen.frame.intersects(pillFrame)
-        else {
+        let resolvedScreen: NSScreen? = {
+            if let (candidate, _) = FlowBarPanel.resolveScreen(displayID: displayID),
+               candidate.frame.intersects(pillFrame)
+            {
+                return candidate
+            }
+            return NSScreen.screens.first(where: { $0.frame.intersects(pillFrame) })
+        }()
+        guard let screen = resolvedScreen else {
             show(text: text, displayID: displayID, reduceMotion: reduceMotion, needsAccessibility: needsAccessibility)
             return
         }
@@ -376,6 +390,13 @@ final class NoTargetModalController {
         let generation = morphGeneration
 
         surface.setCardColor(currentPalette.cardColor)
+        // Cancel any in-flight animator() frame/alpha transaction from a
+        // prior `show(...)` before snapping to the morph's final frame.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            panel.animator().setFrame(endFrame, display: false)
+            panel.animator().alphaValue = 1
+        }
         // Final frame FIRST: everything below is relative to it, and a
         // window that is already the card means the surface never resizes
         // mid-flight — the content is laid out once, at its final size,
@@ -623,6 +644,6 @@ struct NoTargetModalView: View {
         )
         // Belt-and-braces with the layer mask: content can never paint
         // outside the card even if a mask install ever lags a resize.
-        .clipShape(RoundedRectangle(cornerRadius: NoTargetModalController.cornerRadius))
+        .clipShape(RoundedRectangle(cornerRadius: NoTargetModalController.cornerRadius, style: .circular))
     }
 }

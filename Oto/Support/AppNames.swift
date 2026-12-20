@@ -14,14 +14,16 @@ import Foundation
 import Synchronization
 
 enum AppNames {
-    private nonisolated static let cache = Mutex<[String: String]>([:])
+    private nonisolated static let cache = Mutex<[String: String?]>([:])
 
     /// Localized name of a running app, else an installed app via
     /// LaunchServices, else the raw bundle ID, else "Unknown app".
+    /// Caches negative lookups too so unknown bundle IDs don't re-hit
+    /// LaunchServices IPC on every redraw.
     nonisolated static func displayName(forBundleID bundleID: String?) -> String {
         guard let bundleID, !bundleID.isEmpty else { return "Unknown app" }
         if let hit = cache.withLock({ $0[bundleID] }) {
-            return hit
+            return hit ?? bundleID
         }
         var resolved: String?
         if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
@@ -34,14 +36,11 @@ enum AppNames {
                 resolved = name.hasSuffix(".app") ? String(name.dropLast(4)) : name
             }
         }
-        if let resolved {
-            cache.withLock { map in
-                if map.count >= 256 { map.removeAll(keepingCapacity: true) }
-                map[bundleID] = resolved
-            }
-            return resolved
+        cache.withLock { map in
+            if map.count >= 256 { map.removeAll(keepingCapacity: true) }
+            map[bundleID] = .some(resolved)
         }
-        return bundleID
+        return resolved ?? bundleID
     }
 
     /// Retry mismatch gate: confirm only when both sides are known and

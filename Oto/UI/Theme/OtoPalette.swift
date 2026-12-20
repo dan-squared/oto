@@ -68,7 +68,7 @@ enum OtoPalette {
         /// against it without crushing the window.
         nonisolated static let settingsGround = pair(1.0, 0.118, highContrastLight: 1.0, highContrastDark: 0.06)
         nonisolated static let ink = pair(0.09, 0.93, highContrastLight: 0.0, highContrastDark: 1.0)
-        nonisolated static let muted = pair(0.55, 0.58, highContrastLight: 0.35, highContrastDark: 0.78)
+        nonisolated static let muted = pair(0.43, 0.58, highContrastLight: 0.35, highContrastDark: 0.78)
         nonisolated static let faint = pair(0.83, 0.32, highContrastLight: 0.65, highContrastDark: 0.48)
         nonisolated static let hairline = pair(0.91, 0.20, highContrastLight: 0.68, highContrastDark: 0.45)
         nonisolated static let wash = pair(0.937, 0.175, highContrastLight: 0.90, highContrastDark: 0.22)

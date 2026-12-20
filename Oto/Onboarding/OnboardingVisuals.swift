@@ -363,12 +363,40 @@ private struct OtoOriginalPill: View {
     let elapsed: Double
     var scale: CGFloat = 1.08
 
+    private struct CachedChrome: Equatable {
+        let color: PillColor
+        let scrim: Color
+        let translucentStops: [Gradient.Stop]
+        let opaqueStops: [Gradient.Stop]
+
+        static let sheenStops: [Gradient.Stop] = PillChrome.sheenStops.map { stop in
+            Gradient.Stop(color: Color(nsColor: stop.color), location: stop.location)
+        }
+
+        static func build(for color: PillColor) -> CachedChrome {
+            let palette = PillPalette(color: color)
+            return CachedChrome(
+                color: color,
+                scrim: Color(cgColor: palette.scrim),
+                translucentStops: palette.bodyStops.map { stop in
+                    Gradient.Stop(color: Color(nsColor: stop.color), location: stop.location)
+                },
+                opaqueStops: palette.bodyStops.map { stop in
+                    Gradient.Stop(color: Color(nsColor: stop.color.withAlphaComponent(1.0)), location: stop.location)
+                }
+            )
+        }
+
+        static func == (lhs: CachedChrome, rhs: CachedChrome) -> Bool {
+            lhs.color == rhs.color
+        }
+    }
+
+    @State private var chrome: CachedChrome = CachedChrome.build(for: PillColor.current())
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let pillColor = PillColor.current()
-        let palette = PillPalette(color: pillColor)
         let pillW = VisualizerMath.dictationWidth * self.scale
         let pillH = VisualizerMath.pillHeight * self.scale
         let barW = VisualizerMath.barWidth * self.scale
@@ -379,19 +407,14 @@ private struct OtoOriginalPill: View {
         ZStack {
             // 1. Subtle density scrim (inset 1 pt, matching PillLayers)
             Capsule(style: .continuous)
-                .fill(Color(cgColor: palette.scrim).opacity(self.reduceTransparency ? 0.92 : PillChrome.scrimAlpha))
+                .fill(self.chrome.scrim.opacity(self.reduceTransparency ? 0.92 : PillChrome.scrimAlpha))
                 .padding(PillChrome.scrimInset)
 
             // 2. Authentic PillPalette axial body wash (tip -> waist -> tip)
             Capsule(style: .continuous)
                 .fill(
                     LinearGradient(
-                        stops: palette.bodyStops.map { stop in
-                            let c = stop.color.withAlphaComponent(
-                                self.reduceTransparency ? 1.0 : stop.color.alphaComponent
-                            )
-                            return Gradient.Stop(color: Color(nsColor: c), location: stop.location)
-                        },
+                        stops: self.reduceTransparency ? self.chrome.opaqueStops : self.chrome.translucentStops,
                         startPoint: .leading,
                         endPoint: .trailing
                     )
@@ -401,9 +424,7 @@ private struct OtoOriginalPill: View {
             Capsule(style: .continuous)
                 .fill(
                     LinearGradient(
-                        stops: PillChrome.sheenStops.map { stop in
-                            Gradient.Stop(color: Color(nsColor: stop.color), location: stop.location)
-                        },
+                        stops: CachedChrome.sheenStops,
                         startPoint: .top,
                         endPoint: .bottom
                     )
@@ -431,6 +452,18 @@ private struct OtoOriginalPill: View {
         .clipShape(Capsule(style: .continuous))
         .glassEffect(.regular, in: .capsule)
         .shadow(color: Color.black.opacity(0.22), radius: 10, y: 4)
+        .onAppear {
+            let latest = PillColor.current()
+            if self.chrome.color != latest {
+                self.chrome = CachedChrome.build(for: latest)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            let latest = PillColor.current()
+            if self.chrome.color != latest {
+                self.chrome = CachedChrome.build(for: latest)
+            }
+        }
     }
 }
 

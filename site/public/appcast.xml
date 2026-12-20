@@ -7,6 +7,39 @@
         <description>Beta updates for Oto.</description>
         <language>en</language>
         <item>
+            <title>1.2.1</title>
+            <pubDate>Sun, 20 Dec 2026 23:19:32 +0300</pubDate>
+            <link>https://oto.dani.et</link>
+            <sparkle:version>10</sparkle:version>
+            <sparkle:shortVersionString>1.2.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<h3>What's New in Oto 1.2.1</h3>
+<h4>Permissions &amp; Reliability</h4>
+<ul>
+  <li><strong>No Input Monitoring Permission Needed:</strong> Fixed a v1.2 regression that triggered macOS's Input Monitoring prompt. Oto now uses Microphone and Accessibility only.</li>
+  <li><strong>Cancellation Always Wins:</strong> Pressing Escape during cleaning or insertion immediately aborts the pipeline so cancelled dictations never paste into your document.</li>
+  <li><strong>Rock-Solid Hotkeys &amp; Clipboard Safety:</strong> Fixed hands-free state desync swallowing the next Right Option hold, external-keyboard fn/Globe 150 ms cutoff, transform tap teardown, Settings shortcut-recorder leaks, and oversized (&gt;20 MB) or promised-file clipboard protection across all replace and transform flows.</li>
+</ul>
+<h4>Performance</h4>
+<ul>
+  <li><strong>Much Faster Runtime Around Every Model (Zero Accuracy Loss):</strong> 25.7&times; faster sound-alike dictionary matching, 12.5&times; faster incremental Cohere mel spectrogram with zero per-poll buffer churn, 3.3&times; faster Speech Cleanup, 4.1&times; faster CleanupV3 BPE encoding, and parallel CleanupV3 tokenizer + CoreML cold loading.</li>
+  <li><strong>Snappier Live Captions &amp; Release-to-Paste:</strong> Removed dead post-decode streaming sleeps on Cohere, added silence-verified key-up cache reuse, unified Accessibility focus and smart-spacing reads (capped at 200 ms), raised MediaDuck restore priority, and moved startup disk/plist scans off the main thread.</li>
+</ul>
+<h4>Accuracy, Audio &amp; UI Fixes</h4>
+<ul>
+  <li><strong>Cleaner Text Output:</strong> Fixed double trailing periods on URLs and paths, false-positive reversal/filler/question rewrites, dictionary ordinary-word overrides, compound punctuation and domain preservation, CJK Live Preview &amp; <code>zh-Hant</code> locale matching, and calendar/unit exclusions in Learn from corrections.</li>
+  <li><strong>Audio &amp; Visual Polish:</strong> Fixed Apple Speech final-buffer ordering and Bluetooth format-switch resampler tails, MediaDuck rapid cancel/restart races, TextKit reveal churn, chase-wave loop pop, Liquid Glass permission card tint, Light Mode muted contrast, RTL segmented controls, and mixed BiDi caret alignment.</li>
+</ul>
+]]></description>
+            <enclosure url="https://oto.dani.et/updates/Oto-1.2.1-10.zip" length="4772688" type="application/octet-stream" sparkle:edSignature="2L//THtwwO0ra15HUBNmzeu1n9FxDMZFZ/8KdpujXGh3yPNenSP4Wc3+alGr/dMI11mwcHWBeTxLvllQ3iztAg=="/>
+            <sparkle:deltas>
+                <enclosure url="https://oto.dani.et/updates/Oto10-9.delta" sparkle:deltaFrom="9" length="634026" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="HSux/obaUU5U5hyrxzRoD2L/Y67bjqMd2JsTG3lnhaQCUqVWmbYjYp54t5ahmuRZZvfAomlYts65ME4CjZZBCw=="/>
+                <enclosure url="https://oto.dani.et/updates/Oto10-8.delta" sparkle:deltaFrom="8" length="1035514" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="YDa2Pb/T37cK3Xfh/NxCffDPojRx1GVabqpAeusGsBKWK7eO74Z6+0lqovj8MfYXa07yah6m391Ip/GkkNFnAQ=="/>
+                <enclosure url="https://oto.dani.et/updates/Oto10-7.delta" sparkle:deltaFrom="7" length="1086662" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="9t+2ACO9EY6/9uyxMGpdmRi4tjWAwUOCG9lwn1rMHypwPMKuMhqSDrdR1weQl2yfwIXj6ihMuzTSePwKHW/6DA=="/>
+                <enclosure url="https://oto.dani.et/updates/Oto10-6.delta" sparkle:deltaFrom="6" length="1105010" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="7mFi6C/fp0621r5a3kYJb9VcHzkXyuXAuwh0bkgX3bQgtR1676nTJZ2dgYGoN7gCtzc6wf/dQWactkwCY4egCA=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.2</title>
             <pubDate>Sat, 19 Dec 2026 22:52:17 +0300</pubDate>
             <link>https://oto.dani.et</link>
@@ -51,18 +84,6 @@
             <sparkle:deltas>
                 <enclosure url="https://oto.dani.et/updates/Oto8-7.delta" sparkle:deltaFrom="7" length="285398" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="QMJ/hfqxkiMMWaD3iw47Xvr1xItH/lmSXFVsSN7UAGj1ztC7GnE80nACLtXYH24jexvZl1czh1CyH+LEAjUVCA=="/>
                 <enclosure url="https://oto.dani.et/updates/Oto8-6.delta" sparkle:deltaFrom="6" length="320106" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="MUzPWiPS21zl90bOmLqm7wVgZcgN69XRNkGLCRrUiNJwazi408lLreL4ZgztqChcZZ9ViR6vv1wRY8tq73ljCQ=="/>
-            </sparkle:deltas>
-        </item>
-        <item>
-            <title>1.1.4</title>
-            <pubDate>Thu, 10 Dec 2026 12:56:45 +0300</pubDate>
-            <link>https://oto.dani.et</link>
-            <sparkle:version>7</sparkle:version>
-            <sparkle:shortVersionString>1.1.4</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://oto.dani.et/updates/Oto-1.1.4-7.zip" length="4219877" type="application/octet-stream" sparkle:edSignature="HnH7flk7xNGsNFmAhMm2vxaL2coUHKNaSCgsHmLxW87gRyL7fhJE8Hb1gT82k0/JZHDXxiMpIMPBuUYpUzBSBQ=="/>
-            <sparkle:deltas>
-                <enclosure url="https://oto.dani.et/updates/Oto7-6.delta" sparkle:deltaFrom="6" length="198558" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="941872" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="DXOtRqkBb74x7+yWF9j4aFY6XfLVJHgQO2M2ukaMLrJT0SLw3tecyS+m5sl7qzGD7N7ASU/3+HusnKpweQQ7Dg=="/>
             </sparkle:deltas>
         </item>
     </channel>

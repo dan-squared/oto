@@ -6,6 +6,7 @@
 //
 
 import AVFoundation
+import CoreAudio
 import Foundation
 import Speech
 import Synchronization
@@ -22,7 +23,7 @@ enum SpeechSessionError: Error, Sendable {
 }
 
 extension SpeechSessionError: LocalizedError {
-    var errorDescription: String? {
+    nonisolated var errorDescription: String? {
         switch self {
         case .excessiveAudioLoss(let dropped):
             return "Too much audio was lost (\(dropped) buffers dropped)."
@@ -71,9 +72,9 @@ nonisolated final class AudioFeedBox: Sendable {
 
     func feed(_ buffer: AVAudioPCMBuffer) {
         let boxed = BufferBox(buffer: buffer)
-        let deliverable: (AsyncStream<AnalyzerInput>.Continuation, AnalyzerInput)? = state.withLock { s in
+        state.withLock { s in
             guard let continuation = s.continuation, let format = s.format else {
-                return nil
+                return
             }
             let converted: AVAudioPCMBuffer
             do {
@@ -83,13 +84,10 @@ nonisolated final class AudioFeedBox: Sendable {
                 // once per session at finish (bt-sco-flap.md). Silence with a
                 // number beats silence with a shrug.
                 s.conversionFailures += 1
-                return nil
+                return
             }
-            guard converted.frameLength > 0 else { return nil }
-            return (continuation, AnalyzerInput(buffer: converted))
-        }
-        if let (continuation, input) = deliverable {
-            continuation.yield(input)
+            guard converted.frameLength > 0 else { return }
+            continuation.yield(AnalyzerInput(buffer: converted))
         }
     }
 
@@ -98,28 +96,21 @@ nonisolated final class AudioFeedBox: Sendable {
     }
 
     func finishInput() {
-        let pending: (AsyncStream<AnalyzerInput>.Continuation, AnalyzerInput?)? = state.withLock { s in
+        state.withLock { s in
             guard let continuation = s.continuation else {
                 s.format = nil
                 s.converter.reset()
-                return nil
+                return
             }
-            var trailing: AnalyzerInput?
             if let format = s.format,
                let flushed = try? s.converter.flush(to: format),
                flushed.frameLength > 0
             {
-                trailing = AnalyzerInput(buffer: flushed)
+                continuation.yield(AnalyzerInput(buffer: flushed))
             }
             s.continuation = nil
             s.format = nil
             s.converter.reset()
-            return (continuation, trailing)
-        }
-        if let (continuation, trailing) = pending {
-            if let trailing {
-                continuation.yield(trailing)
-            }
             continuation.finish()
         }
     }
@@ -169,6 +160,8 @@ nonisolated final class SpeechProbeCache: Sendable {
     struct Entry: Sendable {
         var resolved: Locale
         var streamingActive: Bool
+        var inputSampleRate: Double
+        var inputChannels: AVAudioChannelCount
         var installed: [Locale]
         var statusKind: StatusKind
         var formatSampleRate: Double
@@ -212,10 +205,17 @@ nonisolated final class SpeechProbeCache: Sendable {
         }
     }
 
-    func entry(resolved: Locale, streamingActive: Bool) -> Entry? {
+    func entry(
+        resolved: Locale,
+        streamingActive: Bool,
+        inputSampleRate: Double = 0,
+        inputChannels: AVAudioChannelCount = 0
+    ) -> Entry? {
         slot.withLock { entry in
             guard let entry, entry.resolved == resolved,
                   entry.streamingActive == streamingActive,
+                  entry.inputSampleRate == inputSampleRate,
+                  entry.inputChannels == inputChannels,
                   entry.takenAt.duration(to: .now) <= Self.lifetime
             else { return nil }
             return entry
@@ -247,6 +247,7 @@ actor AppleSpeechService: SpeechServing {
     private var analyzer: SpeechAnalyzer?
     private var resultTask: Task<Void, Never>?
     private var finalizedText = ""
+    private var resultStreamError: Error?
     private var contextualTerms: [String] = []
     private var sessionGeneration: UInt64 = 0
 
@@ -335,7 +336,15 @@ actor AppleSpeechService: SpeechServing {
             attributeOptions: []
         )
         let tProbe = PerfTrace.begin(.assetProbe)
-        let cacheHit = probeCache.entry(resolved: resolved, streamingActive: streamingActive)
+        let inputFormat = Self.defaultInputFormat()
+        let inputSampleRate = inputFormat?.sampleRate ?? 0
+        let inputChannels = inputFormat?.channelCount ?? 0
+        let cacheHit = probeCache.entry(
+            resolved: resolved,
+            streamingActive: streamingActive,
+            inputSampleRate: inputSampleRate,
+            inputChannels: inputChannels
+        )
         let installed: [Locale]
         let status: AssetInventory.Status
         if let cacheHit {
@@ -384,12 +393,18 @@ actor AppleSpeechService: SpeechServing {
         let format: AVAudioFormat?
         if let cacheHit {
             format = cacheHit.format
+        } else if let inputFormat {
+            format = await SpeechAnalyzer.bestAvailableAudioFormat(
+                compatibleWith: [transcriber],
+                considering: inputFormat
+            )
         } else {
             format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
         }
         guard let format else {
             if cacheHit != nil { probeCache.invalidate() }
             await contextSetup
+            await analyzer.cancelAndFinishNow()
             PerfTrace.end(.engineWarm, tWarm)
             throw SpeechSessionError.engineFailure("no compatible audio format")
         }
@@ -398,16 +413,19 @@ actor AppleSpeechService: SpeechServing {
             try await analyzer.prepareToAnalyze(in: format)
         } catch {
             if cacheHit != nil { probeCache.invalidate() }
+            await analyzer.cancelAndFinishNow()
             PerfTrace.end(.engineWarm, tWarm)
             throw SpeechSessionError.engineFailure(error.localizedDescription)
         }
         guard sessionGeneration == gen else {
+            await analyzer.cancelAndFinishNow()
             PerfTrace.end(.engineWarm, tWarm)
             throw CancellationError()
         }
         if cacheHit == nil {
             probeCache.store(SpeechProbeCache.Entry(
                 resolved: resolved, streamingActive: streamingActive,
+                inputSampleRate: inputSampleRate, inputChannels: inputChannels,
                 installed: installed, statusKind: SpeechProbeCache.StatusKind(status),
                 formatSampleRate: format.sampleRate,
                 formatChannels: format.channelCount,
@@ -421,6 +439,7 @@ actor AppleSpeechService: SpeechServing {
         self.transcriber = transcriber
         self.analyzer = analyzer
         finalizedText = ""
+        resultStreamError = nil
 
         resultTask = Task { [weak self] in
             await self?.consumeResults(for: transcriber)
@@ -488,6 +507,7 @@ actor AppleSpeechService: SpeechServing {
         resultTask = nil
 
         let text = finalizedText
+        let streamError = resultStreamError
         let dropped = relay.droppedBufferCount()
         let delivered = relay.deliveredBufferCount()
         let convFail = feedBox.conversionFailureCount()
@@ -507,6 +527,9 @@ actor AppleSpeechService: SpeechServing {
             || (delivered > 0 && convFail >= delivered)
         {
             throw SpeechSessionError.excessiveAudioLoss(dropped: lostTotal)
+        }
+        if let streamError {
+            throw SpeechSessionError.engineFailure(streamError.localizedDescription)
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -553,9 +576,46 @@ actor AppleSpeechService: SpeechServing {
                     ))
                 }
             }
+        } catch is CancellationError {
+            // Task cancelled — teardown owns the outcome.
         } catch {
-            // Stream ended or task cancelled — teardown owns the outcome.
+            if !Task.isCancelled, self.transcriber === transcriber {
+                resultStreamError = error
+                log.error("speech result stream failed: \(error.localizedDescription, privacy: .public)")
+            }
         }
+    }
+
+    /// Reads the current system default input device's nominal stream format
+    /// directly from CoreAudio HAL (without spinning up an `AVAudioEngine`).
+    nonisolated private static func defaultInputFormat() -> AVAudioFormat? {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var idSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var defaultAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultAddress, 0, nil, &idSize, &deviceID
+        ) == noErr, deviceID != kAudioObjectUnknown else {
+            return nil
+        }
+
+        var asbd = AudioStreamBasicDescription()
+        var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var formatAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(
+            deviceID, &formatAddress, 0, nil, &asbdSize, &asbd
+        ) == noErr, asbd.mSampleRate > 0, asbd.mChannelsPerFrame > 0 else {
+            return nil
+        }
+        return AVAudioFormat(streamDescription: &asbd)
     }
 
     /// When `SpeechTranscriber` finalizes an earlier time range while the user
@@ -571,11 +631,12 @@ actor AppleSpeechService: SpeechServing {
         let finTrimmed = finalizedChunk.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !finTrimmed.isEmpty else { return prevTrimmed }
 
-        let prevWords = prevTrimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-        let finWords = finTrimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        let prevWords = CohereStreamingStabilizer.tokenize(prevTrimmed)
+        let finWords = CohereStreamingStabilizer.tokenize(finTrimmed)
         guard prevWords.count > finWords.count else { return "" }
 
-        // Exact normalized word-prefix match (handles punctuation/casing edits on finalization).
+        // Exact normalized token-prefix match (handles punctuation/casing edits on finalization
+        // and preserves spaceless CJK tails without inserting spaces).
         var allMatch = true
         for i in 0..<finWords.count {
             if !LiveTranscriptStabilizer.wordsMatch(prevWords[i], finWords[i]) {
@@ -584,10 +645,10 @@ actor AppleSpeechService: SpeechServing {
             }
         }
         if allMatch {
-            return prevWords.dropFirst(finWords.count).joined(separator: " ")
+            return CohereStreamingStabilizer.joinTokens(prevWords.dropFirst(finWords.count))
         }
 
-        // Tolerance for a single mid-prefix word revision when the final word
+        // Tolerance for a single mid-prefix token revision when the final token
         // of the finalized chunk aligns near the expected boundary.
         if finWords.count >= 2, let finLast = finWords.last {
             let searchStart = max(0, finWords.count - 2)
@@ -595,7 +656,7 @@ actor AppleSpeechService: SpeechServing {
             for idx in searchStart...searchEnd where LiveTranscriptStabilizer.wordsMatch(prevWords[idx], finLast) {
                 let tailStart = idx + 1
                 if tailStart < prevWords.count {
-                    return prevWords.dropFirst(tailStart).joined(separator: " ")
+                    return CohereStreamingStabilizer.joinTokens(prevWords.dropFirst(tailStart))
                 }
                 return ""
             }
@@ -608,5 +669,6 @@ actor AppleSpeechService: SpeechServing {
         transcriber = nil
         analyzer = nil
         finalizedText = ""
+        resultStreamError = nil
     }
 }

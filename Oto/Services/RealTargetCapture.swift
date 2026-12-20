@@ -67,7 +67,7 @@ final class RealTargetCapture: TargetCapturing {
             let layer = info[kCGWindowLayer as String] as? Int ?? 0
             guard layer >= 0, !excludedWindowLayers.contains(layer) else { continue }
             let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-            guard alpha > 0 else { continue }
+            guard alpha >= 0.05 else { continue }
             let x = (boundsDict["X"] as? NSNumber)?.doubleValue ?? 0
             let y = (boundsDict["Y"] as? NSNumber)?.doubleValue ?? 0
             let width = (boundsDict["Width"] as? NSNumber)?.doubleValue ?? 0

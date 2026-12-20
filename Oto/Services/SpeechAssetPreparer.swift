@@ -11,10 +11,10 @@ import Speech
 import Synchronization
 import os
 
-private final class ProgressThrottle: Sendable {
+nonisolated private final class ProgressThrottle: Sendable {
     private let state = Mutex<(lastValue: Double?, lastEmit: ContinuousClock.Instant?)>((nil, nil))
 
-    nonisolated func shouldEmit(_ value: Double?) -> Bool {
+    func shouldEmit(_ value: Double?) -> Bool {
         let now = ContinuousClock.now
         return state.withLock { s in
             if s.lastEmit == nil {
@@ -78,6 +78,42 @@ nonisolated struct SpeechAssetPreparer: Sendable {
     private let log = Logger(subsystem: "app.Oto", category: "assets")
     private let permissions = PermissionsManager()
 
+    /// Combined read-only inspection returning supported/installed locales plus
+    /// the resolved locale and readiness state in one `SpeechTranscriber` probe.
+    func inspect(
+        locale: Locale = SpeechLocalePreference.effectiveLocale()
+    ) async -> (supported: [Locale], installed: [Locale], resolved: Locale?, readiness: SpeechReadiness) {
+        let micGranted: Bool
+        if case .granted = permissions.microphoneStatus() {
+            micGranted = true
+        } else {
+            micGranted = false
+        }
+        guard SpeechTranscriber.isAvailable else {
+            return ([], [], nil, micGranted ? .unsupportedLocale : .microphoneDenied)
+        }
+        async let supportedProbe = SpeechTranscriber.supportedLocales
+        async let installedProbe = SpeechTranscriber.installedLocales
+        let (supported, installed) = await (supportedProbe, installedProbe)
+        guard let resolved = SpeechLocaleMatching.bestMatch(for: locale, in: supported) else {
+            return (supported, installed, nil, micGranted ? .unsupportedLocale : .microphoneDenied)
+        }
+        let probe = SpeechTranscriber(
+            locale: resolved,
+            transcriptionOptions: [],
+            reportingOptions: [],
+            attributeOptions: []
+        )
+        let assetStatus = await AssetInventory.status(forModules: [probe])
+        let readiness = SpeechReadinessMapper.map(
+            microphoneGranted: micGranted,
+            resolvedLocale: resolved,
+            installedLocales: installed,
+            assetStatus: assetStatus
+        )
+        return (supported, installed, resolved, readiness)
+    }
+
     /// Readiness inspection for the Settings status row. Mirrors the
     /// inspection half of `AppleSpeechService.prepare()` (same mapper, same
     /// order) without building a session and WITHOUT prompting: the mic
@@ -86,35 +122,8 @@ nonisolated struct SpeechAssetPreparer: Sendable {
     /// Apple calls make this device-verified; the mapping itself is
     /// unit-tested via `SpeechReadinessMapper`.
     func status(locale: Locale = SpeechLocalePreference.effectiveLocale()) async -> (resolved: Locale?, readiness: SpeechReadiness) {
-        let micGranted: Bool
-        if case .granted = permissions.microphoneStatus() {
-            micGranted = true
-        } else {
-            micGranted = false
-        }
-        guard SpeechTranscriber.isAvailable else {
-            return (nil, micGranted ? .unsupportedLocale : .microphoneDenied)
-        }
-        let supported = await SpeechTranscriber.supportedLocales
-        guard let resolved = SpeechLocaleMatching.bestMatch(for: locale, in: supported) else {
-            return (nil, micGranted ? .unsupportedLocale : .microphoneDenied)
-        }
-        let probe = SpeechTranscriber(
-            locale: resolved,
-            transcriptionOptions: [],
-            reportingOptions: [],
-            attributeOptions: []
-        )
-        async let installedProbe = SpeechTranscriber.installedLocales
-        async let statusProbe = AssetInventory.status(forModules: [probe])
-        let (installed, assetStatus) = await (installedProbe, statusProbe)
-        let readiness = SpeechReadinessMapper.map(
-            microphoneGranted: micGranted,
-            resolvedLocale: resolved,
-            installedLocales: installed,
-            assetStatus: assetStatus
-        )
-        return (resolved, readiness)
+        let result = await inspect(locale: locale)
+        return (result.resolved, result.readiness)
     }
 
     /// Prepare the effective dictation locale (selected preference or system).
@@ -155,6 +164,7 @@ nonisolated struct SpeechAssetPreparer: Sendable {
 
     func prepareWithOutcome(
         locale: Locale,
+        networkCondition: NetworkPathCondition? = nil,
         onProgress: (@Sendable (Double?) -> Void)? = nil
     ) async -> PrepareOutcome {
         guard SpeechTranscriber.isAvailable else {
@@ -189,7 +199,13 @@ nonisolated struct SpeechAssetPreparer: Sendable {
 
         do {
             try Task.checkCancellation()
-            if await currentNetworkCondition() == .offline {
+            let resolvedNetwork: NetworkPathCondition
+            if let networkCondition {
+                resolvedNetwork = networkCondition
+            } else {
+                resolvedNetwork = await currentNetworkCondition()
+            }
+            if resolvedNetwork == .offline {
                 return .failed("No internet connection — connect to download this language.")
             }
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [probe]) {
@@ -239,35 +255,53 @@ nonisolated struct SpeechAssetPreparer: Sendable {
     /// offline or Low Data Mode stalls honestly. Falls back to `.online` after
     /// 500 ms so it can never block or falsely refuse a download.
     func currentNetworkCondition() async -> NetworkPathCondition {
-        await withCheckedContinuation { continuation in
-            let monitor = NWPathMonitor()
-            let queue = DispatchQueue(label: "app.Oto.network-path-probe")
-            let settled = OSAllocatedUnfairLock(initialState: false)
+        if Task.isCancelled { return .online }
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "app.Oto.network-path-probe")
+        let settled = OSAllocatedUnfairLock(initialState: false)
+        let continuationSlot = OSAllocatedUnfairLock<CheckedContinuation<NetworkPathCondition, Never>?>(initialState: nil)
 
-            @Sendable func finish(_ condition: NetworkPathCondition) {
-                let shouldResume = settled.withLock { done -> Bool in
+        @Sendable func finish(_ condition: NetworkPathCondition) {
+            let continuation: CheckedContinuation<NetworkPathCondition, Never>? = settled.withLock { done in
+                guard !done else { return nil }
+                done = true
+                return continuationSlot.withLock { slot in
+                    let cont = slot
+                    slot = nil
+                    return cont
+                }
+            }
+            monitor.cancel()
+            continuation?.resume(returning: condition)
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let shouldStart = settled.withLock { done -> Bool in
                     guard !done else { return false }
-                    done = true
+                    continuationSlot.withLock { $0 = continuation }
                     return true
                 }
-                guard shouldResume else { return }
-                monitor.cancel()
-                continuation.resume(returning: condition)
-            }
-
-            monitor.pathUpdateHandler = { path in
-                if path.status != .satisfied {
-                    finish(.offline)
-                } else if path.isConstrained {
-                    finish(.constrained)
-                } else {
+                guard shouldStart else {
+                    continuation.resume(returning: .online)
+                    return
+                }
+                monitor.pathUpdateHandler = { path in
+                    if path.status != .satisfied {
+                        finish(.offline)
+                    } else if path.isConstrained {
+                        finish(.constrained)
+                    } else {
+                        finish(.online)
+                    }
+                }
+                monitor.start(queue: queue)
+                queue.asyncAfter(deadline: .now() + .milliseconds(500)) {
                     finish(.online)
                 }
             }
-            monitor.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + .milliseconds(500)) {
-                finish(.online)
-            }
+        } onCancel: {
+            finish(.online)
         }
     }
 

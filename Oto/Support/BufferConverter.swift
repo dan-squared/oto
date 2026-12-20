@@ -54,7 +54,13 @@ nonisolated final class BufferConverter {
         reuseScratch: Bool
     ) throws -> AVAudioPCMBuffer {
         let inputFormat = buffer.format
-        guard inputFormat != format else { return buffer }
+        guard inputFormat != format else {
+            if converter != nil {
+                converter?.reset()
+                converter = nil
+            }
+            return buffer
+        }
         guard buffer.frameLength > 0 else { throw ConversionError.failedToCreateBuffer }
 
         // The converter's input format is fixed at creation (readonly per

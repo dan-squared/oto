@@ -207,7 +207,7 @@ actor LocalPersistence {
                 at: backups,
                 includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey]
             )
-            .filter { $0.lastPathComponent.hasPrefix(base) }
+            .filter { $0.lastPathComponent.hasPrefix(base + ".") }
             let kept = Self.sortBackupsNewestFirst(entries)
             for stale in kept.dropFirst(Self.maxBackupsPerFile) {
                 try? manager.removeItem(at: stale)
@@ -230,7 +230,7 @@ actor LocalPersistence {
             let manager = FileManager.default
             guard manager.fileExists(atPath: backups.path) else { return }
             let entries = try manager.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil)
-            for entry in entries where entry.lastPathComponent.hasPrefix(base) {
+            for entry in entries where entry.lastPathComponent.hasPrefix(base + ".") {
                 try? manager.removeItem(at: entry)
             }
         } catch {

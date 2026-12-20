@@ -390,17 +390,14 @@ final class SettingsUIState {
         if selectedLocaleIdentifier != selected {
             selectedLocaleIdentifier = selected
         }
-        let available = await preparer.availableLocales()
+        let requested = SpeechLocalePreference.effectiveLocale()
+        let report = await preparer.inspect(locale: requested)
         guard !Task.isCancelled, generation == speechRefreshGeneration else { return }
 
-        let nextSupported = SpeechLocalePreference.dedupedSortedLocales(available.supported)
-        let nextInstalled = SpeechLocalePreference.dedupedSortedLocales(available.installed)
+        let nextSupported = SpeechLocalePreference.dedupedSortedLocales(report.supported)
+        let nextInstalled = SpeechLocalePreference.dedupedSortedLocales(report.installed)
         if supportedLocales != nextSupported { supportedLocales = nextSupported }
         if installedLocales != nextInstalled { installedLocales = nextInstalled }
-
-        let requested = SpeechLocalePreference.effectiveLocale()
-        let report = await preparer.status(locale: requested)
-        guard !Task.isCancelled, generation == speechRefreshGeneration else { return }
 
         let names = SpeechLocalePreference.displayNames(for: supportedLocales)
         let nextLanguageText: String

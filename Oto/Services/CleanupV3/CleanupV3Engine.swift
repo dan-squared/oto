@@ -17,6 +17,7 @@
 //    falls back seamlessly to `SpeechCleanupEngine`.
 //
 
+import Accelerate
 import CoreML
 import Foundation
 import Synchronization
@@ -187,7 +188,9 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
     private var loaded: Loaded?
     private let loadedFlag = Mutex<Bool>(false)
     private var idleUnloadTask: Task<Void, Never>?
+    private var idleUnloadGeneration: UInt64 = 0
     private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private static let compilingFolders = Mutex<Set<String>>([])
 
     init(
         modelManager: CleanupV3ModelManager,
@@ -228,13 +231,22 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
     func prewarmIfInstalled() {
         guard injectedScorer == nil, let dir = modelDirectoryProvider() else { return }
         queue.async {
-            _ = try? self.loadedOnQueue(from: dir, warmUp: true)
+            do {
+                _ = try self.loadedOnQueue(from: dir, warmUp: true)
+            } catch EngineError.notInstalled {
+                self.log.debug("cleanup v3 prewarm skipped: model not yet compiled/installed")
+            } catch EngineError.deadlineExpired {
+                self.log.debug("cleanup v3 prewarm deadline expired")
+            } catch {
+                self.log.error("cleanup v3 prewarm failed: \(error.localizedDescription, privacy: .public)")
+            }
             self.scheduleIdleUnloadOnQueue()
         }
     }
 
     func unload() {
         queue.async {
+            self.idleUnloadGeneration &+= 1
             self.idleUnloadTask?.cancel()
             self.idleUnloadTask = nil
             if self.loaded != nil {
@@ -302,17 +314,28 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
                         return
                     }
                     let t0 = ContinuousClock.now
-                    let cleaned = try? self.cleanOnQueue(
-                        text,
-                        directory: resolvedDir,
-                        asr: asr,
-                        casual: casual,
-                        protectedTerms: protectedTerms,
-                        deadline: deadline
-                    )
-                    if cleaned != nil {
+                    let cleaned: String?
+                    do {
+                        cleaned = try self.cleanOnQueue(
+                            text,
+                            directory: resolvedDir,
+                            asr: asr,
+                            casual: casual,
+                            protectedTerms: protectedTerms,
+                            deadline: deadline,
+                            isCancelled: { gate.isSettled }
+                        )
                         let ms = PerfTrace.ms(t0.duration(to: .now))
                         self.log.debug("cleanup v3 ran in \(ms, privacy: .public)ms asr=\(asr.name, privacy: .public)")
+                    } catch EngineError.deadlineExpired {
+                        self.log.debug("cleanup v3 deadline expired asr=\(asr.name, privacy: .public)")
+                        cleaned = nil
+                    } catch EngineError.notInstalled {
+                        self.log.debug("cleanup v3 skipped: compiled model not ready asr=\(asr.name, privacy: .public)")
+                        cleaned = nil
+                    } catch {
+                        self.log.error("cleanup v3 failed: \(error.localizedDescription, privacy: .public)")
+                        cleaned = nil
                     }
                     self.scheduleIdleUnloadOnQueue()
                     if gate.claim() {
@@ -333,6 +356,7 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         asr: CleanupV3Asr,
         casual: Bool,
         deadline: ContinuousClock.Instant? = nil,
+        isCancelled: () -> Bool = { false },
         runWindow: ([Int32]) throws -> [[Float]]
     ) throws -> [CleanupV3Logits] {
         guard !words.isEmpty else { return [] }
@@ -350,10 +374,16 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         var margins = [Int](repeating: 0, count: words.count)
 
         for window in tokenizer.overlapping(words: words, maxTokens: maxTokens, prefix: prefix, overlap: 16) {
+            if isCancelled() {
+                throw EngineError.deadlineExpired
+            }
             if let deadline, ContinuousClock.now >= deadline {
                 throw EngineError.deadlineExpired
             }
             let heads = try runWindow(window.inputIDs)
+            if isCancelled() {
+                throw EngineError.deadlineExpired
+            }
             if let deadline, ContinuousClock.now >= deadline {
                 throw EngineError.deadlineExpired
             }
@@ -365,6 +395,80 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
                 let margin = min(local, windowCount - 1 - local) + 1
                 if margin > margins[wordIndex] {
                     logits[wordIndex] = tokenLogits[local]
+                    margins[wordIndex] = margin
+                }
+            }
+        }
+
+        if margins.contains(0) {
+            throw EngineError.missingAtomScores
+        }
+        return logits
+    }
+
+    /// Flat contiguous variant of `scoreWords` that writes directly into
+    /// `ScoredWindowLogits` (5 contiguous `[Float]` buffers), avoiding
+    /// `5 * words.count` small heap allocations on the Core ML hot path.
+    static func scoreWordsFlat(
+        _ words: [String],
+        tokenizer: BpeTokenizer,
+        config: CleanupV3Config,
+        asr: CleanupV3Asr,
+        casual: Bool,
+        deadline: ContinuousClock.Instant? = nil,
+        isCancelled: () -> Bool = { false },
+        headsAlreadyValidated: Bool = false,
+        runWindow: ([Int32]) throws -> [[Float]]
+    ) throws -> ScoredWindowLogits {
+        guard !words.isEmpty else { return ScoredWindowLogits(count: 0) }
+        let prefix: [Int32]
+        if config.prefixTokens {
+            prefix = [
+                try tokenizer.prefixID("<asr:\(asr.name)>"),
+                try tokenizer.prefixID(casual ? "<style:casual>" : "<style:prose>"),
+            ]
+        } else {
+            prefix = []
+        }
+        let maxTokens = min(512, config.maxSeqLen)
+        var logits = ScoredWindowLogits(count: words.count)
+        var margins = [Int](repeating: 0, count: words.count)
+
+        for window in tokenizer.overlapping(words: words, maxTokens: maxTokens, prefix: prefix, overlap: 16) {
+            if isCancelled() {
+                throw EngineError.deadlineExpired
+            }
+            if let deadline, ContinuousClock.now >= deadline {
+                throw EngineError.deadlineExpired
+            }
+            let heads = try runWindow(window.inputIDs)
+            if isCancelled() {
+                throw EngineError.deadlineExpired
+            }
+            if let deadline, ContinuousClock.now >= deadline {
+                throw EngineError.deadlineExpired
+            }
+            let tokenCount = window.inputIDs.count
+            guard heads.count == 5 else {
+                throw CleanupV3Config.ConfigError.invalid("cleanup v3 head dimensions or values are invalid")
+            }
+            if !headsAlreadyValidated {
+                for (head, width) in zip(heads, CleanupV3Config.widths) {
+                    if head.count != tokenCount * width || head.contains(where: { !$0.isFinite }) {
+                        throw CleanupV3Config.ConfigError.invalid("cleanup v3 head dimensions or values are invalid")
+                    }
+                }
+            }
+            let windowCount = window.firstTokenPositions.count
+            for local in 0..<windowCount {
+                let tokenIndex = window.firstTokenPositions[local]
+                guard tokenIndex >= 0 && tokenIndex < tokenCount else {
+                    throw CleanupV3Config.ConfigError.invalid("cleanup v3 head token position out of bounds")
+                }
+                let wordIndex = window.wordRange.lowerBound + local
+                let margin = min(local, windowCount - 1 - local) + 1
+                if margin > margins[wordIndex] {
+                    logits.writeWord(at: wordIndex, from: heads, tokenIndex: tokenIndex)
                     margins[wordIndex] = margin
                 }
             }
@@ -388,6 +492,7 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
             // Keep the public flag honest: without this, isLoaded stays true
             // after pressure dropped the model (unload() clears it).
             self?.loadedFlag.withLock { $0 = false }
+            self?.idleUnloadGeneration &+= 1
             self?.idleUnloadTask?.cancel()
             self?.idleUnloadTask = nil
         }
@@ -396,15 +501,29 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
     }
 
     private func scheduleIdleUnloadOnQueue() {
-        guard injectedScorer == nil else { return }
+        guard injectedScorer == nil, loaded != nil else { return }
         idleUnloadTask?.cancel()
+        idleUnloadGeneration &+= 1
+        let generation = idleUnloadGeneration
         idleUnloadTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: Self.idleUnloadInterval)
             } catch {
                 return
             }
-            self?.unload()
+            self?.unloadIfGenerationMatches(generation)
+        }
+    }
+
+    private func unloadIfGenerationMatches(_ generation: UInt64) {
+        queue.async {
+            guard self.idleUnloadGeneration == generation else { return }
+            self.idleUnloadTask = nil
+            if self.loaded != nil {
+                self.loaded = nil
+                self.loadedFlag.withLock { $0 = false }
+                self.log.info("cleanup v3 Core ML model unloaded")
+            }
         }
     }
 
@@ -414,7 +533,8 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         asr: CleanupV3Asr,
         casual: Bool,
         protectedTerms: [String],
-        deadline: ContinuousClock.Instant
+        deadline: ContinuousClock.Instant,
+        isCancelled: () -> Bool
     ) throws -> String {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let hasWords = lines.contains { line in
@@ -428,26 +548,57 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         var cleanedLines: [String] = []
         cleanedLines.reserveCapacity(lines.count)
         for line in lines {
+            if isCancelled() || ContinuousClock.now >= deadline {
+                throw EngineError.deadlineExpired
+            }
             let atoms = CleanupV3Atoms(line)
             if atoms.items.isEmpty {
                 cleanedLines.append(line)
                 continue
             }
             let modelWords = atoms.modelWords()
-            let (logits, config) = try scoreLineOnQueue(
-                words: modelWords,
-                directory: directory,
-                asr: asr,
-                casual: casual,
-                deadline: deadline
-            )
-            let (rendered, _, _) = try CleanupV3Decoder.decode(
-                atoms: atoms,
-                logits: logits,
-                config: config,
-                asr: asr,
-                protectedTerms: protected
-            )
+            let rendered: String
+            if let injectedScorer {
+                let (logits, config) = try injectedScorer(modelWords, asr, casual)
+                if isCancelled() || ContinuousClock.now >= deadline {
+                    throw EngineError.deadlineExpired
+                }
+                (rendered, _, _) = try CleanupV3Decoder.decode(
+                    atoms: atoms,
+                    logits: logits,
+                    config: config,
+                    asr: asr,
+                    protectedTerms: protected
+                )
+            } else {
+                guard let directory else { throw EngineError.notInstalled }
+                let state = try loadedOnQueue(from: directory, warmUp: false)
+                if isCancelled() || ContinuousClock.now >= deadline {
+                    throw EngineError.deadlineExpired
+                }
+                let flatLogits = try Self.scoreWordsFlat(
+                    modelWords,
+                    tokenizer: state.tokenizer,
+                    config: state.config,
+                    asr: asr,
+                    casual: casual,
+                    deadline: deadline,
+                    isCancelled: isCancelled,
+                    headsAlreadyValidated: true
+                ) { inputIDs in
+                    try Self.runCoreML(model: state.model, inputIDs: inputIDs)
+                }
+                if isCancelled() || ContinuousClock.now >= deadline {
+                    throw EngineError.deadlineExpired
+                }
+                (rendered, _, _) = try CleanupV3Decoder.decode(
+                    atoms: atoms,
+                    flatLogits: flatLogits,
+                    config: state.config,
+                    asr: asr,
+                    protectedTerms: protected
+                )
+            }
             cleanedLines.append(compounds.join(rendered))
         }
 
@@ -455,41 +606,61 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         return CleanupV3Post.finish(joined)
     }
 
-    private func scoreLineOnQueue(
-        words: [String],
-        directory: URL?,
-        asr: CleanupV3Asr,
-        casual: Bool,
-        deadline: ContinuousClock.Instant
-    ) throws -> ([CleanupV3Logits], CleanupV3Config) {
-        if let injectedScorer {
-            return try injectedScorer(words, asr, casual)
-        }
-        guard let directory else { throw EngineError.notInstalled }
-        // Live path: no warmup sentence — the real scoreWords run below is
-        // itself the warm run; a synthetic one would double the first
-        // dictation's CoreML cost for zero benefit.
-        let state = try loadedOnQueue(from: directory, warmUp: false)
-        let logits = try Self.scoreWords(
-            words,
-            tokenizer: state.tokenizer,
-            config: state.config,
-            asr: asr,
-            casual: casual,
-            deadline: deadline
-        ) { inputIDs in
-            try Self.runCoreML(model: state.model, inputIDs: inputIDs)
-        }
-        return (logits, state.config)
+    private nonisolated final class LoadSlot<Value>: @unchecked Sendable {
+        var result: Result<Value, Error>?
     }
 
     private func loadedOnQueue(from directory: URL, warmUp: Bool) throws -> Loaded {
         if let loaded { return loaded }
 
-        let runtimeData = try Data(contentsOf: directory.appendingPathComponent(CleanupV3ModelArtifact.runtimeName))
-        let config = try CleanupV3Config.parse(runtimeData)
-        let tokenizerData = try Data(contentsOf: directory.appendingPathComponent(CleanupV3ModelArtifact.tokenizerName))
-        let tokenizer = try BpeTokenizer.fromJSON(tokenizerData)
+        // Resolve compiled `.mlmodelc` without blocking the serial queue.
+        // If missing, kicks off deduplicated async compilation and throws `notInstalled`.
+        let compiledURL = try Self.findCompiledModelSync(in: directory)
+
+        // Load runtime.json, tokenizer.json, and MLModel concurrently.
+        // `DispatchGroup.wait()` establishes the happens-before edge before reading each slot.
+        let modelSlot = LoadSlot<MLModel>()
+        let configSlot = LoadSlot<CleanupV3Config>()
+        let tokSlot = LoadSlot<BpeTokenizer>()
+
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let configuration = MLModelConfiguration()
+            // Weight-only INT8 ModernBERT/GeGLU gives only 44% fixture agreement on
+            // GPU/ANE versus 100% on CPU_ONLY. This is a correctness lock, not a preference.
+            configuration.computeUnits = .cpuOnly
+            do {
+                let m = try MLModel(contentsOf: compiledURL, configuration: configuration)
+                modelSlot.result = .success(m)
+            } catch {
+                modelSlot.result = .failure(error)
+            }
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let runtimeData = try Data(contentsOf: directory.appendingPathComponent(CleanupV3ModelArtifact.runtimeName))
+                let cfg = try CleanupV3Config.parse(runtimeData)
+                configSlot.result = .success(cfg)
+            } catch {
+                configSlot.result = .failure(error)
+            }
+            group.leave()
+        }
+        do {
+            let tokenizerData = try Data(contentsOf: directory.appendingPathComponent(CleanupV3ModelArtifact.tokenizerName))
+            let tok = try BpeTokenizer.fromJSON(tokenizerData)
+            tokSlot.result = .success(tok)
+        } catch {
+            tokSlot.result = .failure(error)
+        }
+        group.wait()
+
+        let config = try configSlot.result!.get()
+        let tokenizer = try tokSlot.result!.get()
+        let model = try modelSlot.result!.get()
 
         if config.prefixTokens {
             for token in CleanupV3Config.requiredPrefixTokens {
@@ -497,25 +668,18 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
             }
         }
 
-        let compiledURL = try Self.findCompiledModelSync(in: directory)
-        let configuration = MLModelConfiguration()
-        // Weight-only INT8 ModernBERT/GeGLU gives only 44% fixture agreement on
-        // GPU/ANE versus 100% on CPU_ONLY. This is a correctness lock, not a preference.
-        configuration.computeUnits = .cpuOnly
-
-        let model = try MLModel(contentsOf: compiledURL, configuration: configuration)
-
         // Warm one short sentence so the first real dictation pays zero cold
         // start — only when the load happens off the live path (prewarm).
         // A live-load's first real run warms the same caches for free.
         if warmUp {
             let warmWords = CleanupV3Atoms(Self.warmUpLine).modelWords()
-            _ = try Self.scoreWords(
+            _ = try Self.scoreWordsFlat(
                 warmWords,
                 tokenizer: tokenizer,
                 config: config,
                 asr: .qwen3,
-                casual: false
+                casual: false,
+                headsAlreadyValidated: true
             ) { ids in
                 try Self.runCoreML(model: model, inputIDs: ids)
             }
@@ -539,24 +703,26 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         if fm.fileExists(atPath: hashedURL.path, isDirectory: &isDir), isDir.boolValue {
             return hashedURL
         }
-        // Fallback: compile synchronously once if `.mlmodelc` cache was cleared.
+        // Cache missing: kick off deduplicated background compilation and fail open
+        // for the current utterance rather than blocking the serial queue.
         let package = folder.appendingPathComponent(CleanupV3ModelArtifact.packageName, isDirectory: true)
         guard fm.fileExists(atPath: package.path, isDirectory: &isDir), isDir.boolValue else {
             throw EngineError.notInstalled
         }
-        let semaphore = DispatchSemaphore(value: 0)
-        let box = Mutex<Result<URL, Error>>(.failure(EngineError.notInstalled))
-        Task.detached(priority: .userInitiated) {
-            do {
-                let resolved = try await CleanupV3ModelManager.resolveCompiledModelURL(in: folder)
-                box.withLock { $0 = .success(resolved) }
-            } catch {
-                box.withLock { $0 = .failure(error) }
+        let path = folder.path
+        let shouldStart = compilingFolders.withLock { $0.insert(path).inserted }
+        if shouldStart {
+            Task.detached(priority: .utility) {
+                defer { _ = compilingFolders.withLock { $0.remove(path) } }
+                do {
+                    _ = try await CleanupV3ModelManager.resolveCompiledModelURL(in: folder)
+                } catch {
+                    Logger(subsystem: "app.Oto", category: "cleanup-v3")
+                        .error("cleanup v3 background compile failed: \(error.localizedDescription, privacy: .public)")
+                }
             }
-            semaphore.signal()
         }
-        semaphore.wait()
-        return try box.withLock { try $0.get() }
+        throw EngineError.notInstalled
     }
 
     private static func runCoreML(model: MLModel, inputIDs: [Int32]) throws -> [[Float]] {
@@ -595,8 +761,10 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         length: Int,
         classes: Int
     ) throws -> [Float] {
-        guard let scores = output.featureValue(for: name)?.multiArrayValue,
+        guard length > 0, classes > 0,
+              let scores = output.featureValue(for: name)?.multiArrayValue,
               scores.shape.count == 3,
+              scores.strides.count == 3,
               scores.shape[0].intValue == 1,
               scores.shape[1].intValue == length,
               scores.shape[2].intValue == classes else {
@@ -604,35 +772,123 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
         }
         let rowStride = scores.strides[1].intValue
         let classStride = scores.strides[2].intValue
-        var flat = [Float](repeating: 0, count: length * classes)
+        guard rowStride >= 0, classStride >= 0 else {
+            throw EngineError.badOutputShape(name)
+        }
+        let (totalCount, totalOv) = length.multipliedReportingOverflow(by: classes)
+        let (rOff, rOv) = (length - 1).multipliedReportingOverflow(by: rowStride)
+        let (cOff, cOv) = (classes - 1).multipliedReportingOverflow(by: classStride)
+        let (lastIdx, lOv) = rOff.addingReportingOverflow(cOff)
+        let (requiredCount, reqOv) = lastIdx.addingReportingOverflow(1)
+        guard !totalOv, !rOv, !cOv, !lOv, !reqOv, requiredCount > 0 else {
+            throw EngineError.badOutputShape(name)
+        }
+
+        let isContiguous = classStride == 1 && rowStride == classes
+        var flat = [Float](repeating: 0, count: totalCount)
+
         if scores.dataType == .float32 {
-            scores.withUnsafeBufferPointer(ofType: Float.self) { buffer in
-                for row in 0..<length {
-                    let dstBase = row * classes
-                    let srcBase = row * rowStride
-                    for col in 0..<classes {
-                        flat[dstBase + col] = buffer[srcBase + col * classStride]
+            let valid: Bool = scores.withUnsafeBytes { raw in
+                let byteStride = MemoryLayout<Float>.stride
+                let (reqBytes, byteOv) = requiredCount.multipliedReportingOverflow(by: byteStride)
+                guard !byteOv, reqBytes <= raw.count, let srcBase = raw.baseAddress else {
+                    return false
+                }
+                if isContiguous {
+                    return flat.withUnsafeMutableBufferPointer { dstBuf in
+                        let dstBase = dstBuf.baseAddress!
+                        memcpy(dstBase, srcBase, reqBytes)
+                        for i in 0..<totalCount {
+                            if !dstBase[i].isFinite { return false }
+                        }
+                        return true
                     }
+                }
+                return flat.withUnsafeMutableBufferPointer { dstBuf in
+                    let dstBase = dstBuf.baseAddress!
+                    for row in 0..<length {
+                        let dstRow = row * classes
+                        let srcRow = row * rowStride
+                        for col in 0..<classes {
+                            let v = raw.loadUnaligned(
+                                fromByteOffset: (srcRow + col * classStride) * byteStride,
+                                as: Float.self
+                            )
+                            if !v.isFinite { return false }
+                            dstBase[dstRow + col] = v
+                        }
+                    }
+                    return true
                 }
             }
+            guard valid else {
+                throw EngineError.badOutputShape(name)
+            }
         } else if scores.dataType == .float16 {
-            scores.withUnsafeBytes { raw in
-                let halves = raw.bindMemory(to: Float16.self)
-                let requiredCount = (length - 1) * rowStride + (classes - 1) * classStride + 1
-                guard length > 0, classes > 0, requiredCount <= halves.count else { return }
-                for row in 0..<length {
-                    let dstBase = row * classes
-                    let srcBase = row * rowStride
-                    for col in 0..<classes {
-                        flat[dstBase + col] = Float(halves[srcBase + col * classStride])
+            let valid: Bool = scores.withUnsafeBytes { raw in
+                let byteStride = MemoryLayout<UInt16>.stride
+                let (reqBytes, byteOv) = requiredCount.multipliedReportingOverflow(by: byteStride)
+                guard !byteOv, reqBytes <= raw.count, let srcBase = raw.baseAddress else {
+                    return false
+                }
+                if isContiguous {
+                    let converted = flat.withUnsafeMutableBufferPointer { dstBuf -> Bool in
+                        var srcImg = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: srcBase),
+                            height: 1,
+                            width: vImagePixelCount(totalCount),
+                            rowBytes: totalCount * byteStride
+                        )
+                        var dstImg = vImage_Buffer(
+                            data: dstBuf.baseAddress!,
+                            height: 1,
+                            width: vImagePixelCount(totalCount),
+                            rowBytes: totalCount * MemoryLayout<Float>.stride
+                        )
+                        let err = vImageConvert_Planar16FtoPlanarF(&srcImg, &dstImg, vImage_Flags(kvImageNoFlags))
+                        guard err == kvImageNoError else { return false }
+                        return true
+                    }
+                    if converted {
+                        return flat.withUnsafeBufferPointer { dstBuf in
+                            let ptr = dstBuf.baseAddress!
+                            for i in 0..<totalCount {
+                                if !ptr[i].isFinite { return false }
+                            }
+                            return true
+                        }
                     }
                 }
+                return flat.withUnsafeMutableBufferPointer { dstBuf in
+                    let dstBase = dstBuf.baseAddress!
+                    for row in 0..<length {
+                        let dstRow = row * classes
+                        let srcRow = row * rowStride
+                        for col in 0..<classes {
+                            let bits = raw.loadUnaligned(
+                                fromByteOffset: (srcRow + col * classStride) * byteStride,
+                                as: UInt16.self
+                            )
+                            let v = Float(Float16(bitPattern: bits))
+                            if !v.isFinite { return false }
+                            dstBase[dstRow + col] = v
+                        }
+                    }
+                    return true
+                }
+            }
+            guard valid else {
+                throw EngineError.badOutputShape(name)
             }
         } else {
             for row in 0..<length {
                 let dstBase = row * classes
                 for col in 0..<classes {
-                    flat[dstBase + col] = scores[[0, NSNumber(value: row), NSNumber(value: col)]].floatValue
+                    let v = scores[[0, NSNumber(value: row), NSNumber(value: col)]].floatValue
+                    guard v.isFinite else {
+                        throw EngineError.badOutputShape(name)
+                    }
+                    flat[dstBase + col] = v
                 }
             }
         }

@@ -122,6 +122,18 @@ final class ShortcutDispatch {
 
     /// While true, global registration is suspended (recorder listening).
     private(set) var isSuspended = false
+    /// While true, an AI Transform is executing: dictation begin/toggle/hold
+    /// intents are ignored WITHOUT tearing down the HID `CGEventTap` (so
+    /// Escape remains live and `ShortcutRecorder`'s `setSuspended` state can
+    /// never be clobbered).
+    private(set) var isTransformSuspended = false
+    /// Keeps `isHandsFreeSessionActive` synchronized with coordinator state so
+    /// errors, cancels, or silent completions never leave hands-free desynced.
+    private var stateObserverTask: Task<Void, Never>?
+
+    isolated deinit {
+        stateObserverTask?.cancel()
+    }
 
     init(
         coordinator: DictationCoordinator,
@@ -140,6 +152,26 @@ final class ShortcutDispatch {
         handsFreeComboMonitor.onEvent = { [weak self] in self?.receive($0, from: .handsFree) }
         hidMonitor.onSlotEvent = { [weak self] in self?.receive($0, from: $1) }
         hidMonitor.onEscape = { [weak self] in self?.receiveEscape() }
+        startStateObserverIfNeeded()
+    }
+
+    private func startStateObserverIfNeeded() {
+        guard stateObserverTask == nil else { return }
+        let coordinator = self.coordinator
+        stateObserverTask = Task { @MainActor [weak self] in
+            let stream = await coordinator.stateChanges()
+            for await _ in stream {
+                guard !Task.isCancelled, let self else { return }
+                let state = await coordinator.state
+                guard !Task.isCancelled else { return }
+                switch state {
+                case .starting(let ctx), .recording(let ctx):
+                    self.isHandsFreeSessionActive = (ctx.interaction == .handsFree)
+                default:
+                    self.isHandsFreeSessionActive = false
+                }
+            }
+        }
     }
 
     /// Press cue with non-blocking pre-tone activity sampling: kicks off
@@ -166,6 +198,7 @@ final class ShortcutDispatch {
     /// (10_NEXT_STEP §1 acceptance).
     func start() {
         stop()
+        startStateObserverIfNeeded()
         guard configuration.holdEnabled || configuration.handsFreeEnabled, !isSuspended else {
             updateCalibrationForAvailability()
             return
@@ -226,6 +259,8 @@ final class ShortcutDispatch {
     }
 
     func stop() {
+        stateObserverTask?.cancel()
+        stateObserverTask = nil
         holdComboMonitor.stop()
         handsFreeComboMonitor.stop()
         hidMonitor.stop()
@@ -235,6 +270,19 @@ final class ShortcutDispatch {
         isHandsFreeSessionActive = false
         fnHandsFreeStoppedAt = nil
         dropFnPending()
+    }
+
+    /// Suspends dictation begin/toggle/hold intents during an AI Transform
+    /// without destroying the HID `CGEventTap` (Escape stays live and
+    /// `ShortcutRecorder`'s `setSuspended(_:)` state is never clobbered).
+    func setTransformSuspended(_ suspended: Bool) {
+        isTransformSuspended = suspended
+        if suspended {
+            holdTransition = HotkeyTransitionState()
+            handsFreeTransition = HotkeyTransitionState()
+            holdTap.reset()
+            dropFnPending()
+        }
     }
 
     /// Suspend global registration while the recorder listens, resume after.
@@ -332,13 +380,15 @@ final class ShortcutDispatch {
             }
         }
         cancelActiveSession()
+        var updated = configuration
         if slot == .hold {
-            configuration.hold = fixed
-            configuration.holdEnabled = true
+            updated.hold = fixed
+            updated.holdEnabled = true
         } else {
-            configuration.handsFree = fixed
-            configuration.handsFreeEnabled = true
+            updated.handsFree = fixed
+            updated.handsFreeEnabled = true
         }
+        configuration = updated
         resetCalibration(for: slot)
         start()
         return .applied
@@ -351,11 +401,13 @@ final class ShortcutDispatch {
         if !enabled {
             cancelActiveSession()
         }
+        var updated = configuration
         if slot == .hold {
-            configuration.holdEnabled = enabled
+            updated.holdEnabled = enabled
         } else {
-            configuration.handsFreeEnabled = enabled
+            updated.handsFreeEnabled = enabled
         }
+        configuration = updated
         resetCalibration()
         start()
     }
@@ -364,13 +416,15 @@ final class ShortcutDispatch {
     /// empty rather than merely switched off.
     func clearSlot(_ slot: ShortcutSlot) {
         cancelActiveSession()
+        var updated = configuration
         if slot == .hold {
-            configuration.hold = .unassignedHoldToTalk()
-            configuration.holdEnabled = false
+            updated.hold = .unassignedHoldToTalk()
+            updated.holdEnabled = false
         } else {
-            configuration.handsFree = .unassignedHandsFree()
-            configuration.handsFreeEnabled = false
+            updated.handsFree = .unassignedHandsFree()
+            updated.handsFreeEnabled = false
         }
+        configuration = updated
         resetCalibration(for: slot)
         start()
     }
@@ -386,9 +440,11 @@ final class ShortcutDispatch {
             return
         }
         cancelActiveSession()
-        let oldHold = configuration.hold
-        configuration.hold = configuration.handsFree.withInteraction(.holdToTalk)
-        configuration.handsFree = oldHold.withInteraction(.handsFree)
+        var updated = configuration
+        let oldHold = updated.hold
+        updated.hold = updated.handsFree.withInteraction(.holdToTalk)
+        updated.handsFree = oldHold.withInteraction(.handsFree)
+        configuration = updated
         resetCalibration()
         start()
         log.info("shortcuts swapped between slots")
@@ -488,6 +544,13 @@ final class ShortcutDispatch {
 
     private func updateCalibrationForAvailability() {
         guard !isSuspended else { return }
+        // Hoist Accessibility trust lookup once per sweep (not per slot).
+        let needsTrustCheck = ShortcutSlot.allCases.contains { slot in
+            guard slotEnabled(slot) else { return false }
+            if case .unassigned = trigger(for: slot).kind { return false }
+            return slotRequiresAccessibility(slot)
+        }
+        let trusted = needsTrustCheck ? isAccessibilityTrusted() : true
         for slot in ShortcutSlot.allCases {
             if !slotEnabled(slot) {
                 setCalibration(.notSet, for: slot)
@@ -495,7 +558,7 @@ final class ShortcutDispatch {
             }
             if case .unassigned = trigger(for: slot).kind {
                 setCalibration(.notSet, for: slot)
-            } else if slotRequiresAccessibility(slot), !isAccessibilityTrusted() {
+            } else if slotRequiresAccessibility(slot), !trusted {
                 setCalibration(.requiresAccessibility, for: slot)
             } else if slotBackendsLive(slot),
                       calibration(for: slot) == .notReceivedGlobally
@@ -573,8 +636,20 @@ final class ShortcutDispatch {
     /// Time-injected core: production passes `.now`, tests script instants.
     private func receive(_ event: ShortcutEvent, from slot: ShortcutSlot, at now: ContinuousClock.Instant) {
         // Recovery sweep: a tap that re-enabled itself (or trust granted
-        // mid-session) unsticks calibration without a reconfigure.
-        updateCalibrationForAvailability()
+        // mid-session) unsticks calibration without a reconfigure. Skip the
+        // TCC IPC on `keyUp` when the slot is already `.ready` and live.
+        let skipCalibrationSweep: Bool
+        if case .keyUp = event, calibration(for: slot) == .ready, hidMonitor.isLive {
+            skipCalibrationSweep = true
+        } else {
+            skipCalibrationSweep = false
+        }
+        if !skipCalibrationSweep {
+            updateCalibrationForAvailability()
+        }
+        if isTransformSuspended {
+            return
+        }
         // Bare fn only needs tap-protection when macOS owns quick fn taps
         // (`AppleFnUsageType != 0`). When set to "Do Nothing" (`.none`), fn
         // runs through the instant hold path with full double-tap support.
@@ -729,7 +804,7 @@ final class ShortcutDispatch {
             default:
                 if state.isTerminal {
                     dispatch.fnHandsFreeStoppedAt = nil
-                    guard dispatch.fnKeyPhysicallyDown else { return }
+                    guard dispatch.fnKeyPhysicallyDown, !dispatch.isTransformSuspended else { return }
                     dispatch.holdTransition.isDown = true
                     dispatch.playListeningCue()
                     if let id = await dispatch.coordinator.beginHold() {
@@ -746,11 +821,21 @@ final class ShortcutDispatch {
     /// in-flight `begin` via `pendingAction`, cancels the tap's micro-session
     /// and starts a fresh hands-free session without racing `route(.finish)`.
     private func convertDoubleTapToHandsFree() {
-        isHandsFreeSessionActive = true
         enqueueCoordinatorAction { dispatch in
             if let current = dispatch.activeSessionID {
                 await dispatch.coordinator.cancel(current)
             }
+            guard !dispatch.isSuspended, !dispatch.isTransformSuspended else {
+                dispatch.isHandsFreeSessionActive = false
+                return
+            }
+            guard await dispatch.coordinator.state.isTerminal else {
+                dispatch.isHandsFreeSessionActive = false
+                return
+            }
+            // Play the listening cue strictly AFTER cancelling the micro-session
+            // so Tap 1's `.stopped` cue cannot kill Tap 2's `.listening` cue.
+            dispatch.playListeningCue()
             if let newID = await dispatch.coordinator.toggleHandsFree() {
                 dispatch.activeSessionID = newID
                 dispatch.isHandsFreeSessionActive = true
@@ -806,6 +891,7 @@ final class ShortcutDispatch {
             isHandsFreeSessionActive = false
             cancelActiveSession()
         case .begin:
+            guard !isTransformSuspended else { return }
             // When stopping hands-free with a hold-key click (e.g. Right Option
             // tap), `.keyDown` lands here before `.keyUp` routes `.finish`:
             // stay silent instead of playing a bogus start tone.
@@ -816,10 +902,13 @@ final class ShortcutDispatch {
             // the async hop.
             playListeningCue()
             enqueueCoordinatorAction { dispatch in
+                guard !dispatch.isTransformSuspended else { return }
                 if mode == .handsFree {
                     if let id = await dispatch.coordinator.toggleHandsFree() {
                         dispatch.activeSessionID = id
                         dispatch.isHandsFreeSessionActive = true
+                    } else {
+                        dispatch.isHandsFreeSessionActive = false
                     }
                 } else {
                     if let id = await dispatch.coordinator.beginHold() {
@@ -845,12 +934,15 @@ final class ShortcutDispatch {
                     Task { await dispatch.coordinator.finish(ctx.id) }
                     return
                 }
-                // Starting a new hands-free session (or harmless no-op when a
-                // hold-to-talk session is already active).
+                guard !dispatch.isTransformSuspended, state.isTerminal else { return }
+                // Play the listening cue BEFORE starting so media ducking's
+                // pre-tone activity sample completes before the tone sounds.
+                dispatch.playListeningCue()
                 if let id = await dispatch.coordinator.toggleHandsFree() {
                     dispatch.activeSessionID = id
                     dispatch.isHandsFreeSessionActive = true
-                    dispatch.playListeningCue()
+                } else {
+                    dispatch.isHandsFreeSessionActive = false
                 }
             }
         case .finish:

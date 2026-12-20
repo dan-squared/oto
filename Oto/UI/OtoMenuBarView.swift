@@ -35,14 +35,23 @@ final class MenuBarStatus {
         // above it strong-retains this object for the stream's lifetime,
         // so it could never dealloc (and deinit above never run).
         observeTask = Task { [weak self] in
-            self?.lastError = await coordinator.menuErrorSummary()
-            self?.lastTranscript = await coordinator.lastTranscriptText()
-            guard self != nil else { return }
+            let initialError = await coordinator.menuErrorSummary()
+            let initialTranscript = await coordinator.lastTranscriptText()
+            guard !Task.isCancelled else { return }
+            if let strong = self {
+                if strong.lastError != initialError { strong.lastError = initialError }
+                if strong.lastTranscript != initialTranscript { strong.lastTranscript = initialTranscript }
+            } else {
+                return
+            }
             let stream = await coordinator.stateChanges()
             for await _ in stream {
-                guard !Task.isCancelled, let self else { break }
-                self.lastError = await coordinator.menuErrorSummary()
-                self.lastTranscript = await coordinator.lastTranscriptText()
+                guard !Task.isCancelled else { break }
+                let error = await coordinator.menuErrorSummary()
+                let transcript = await coordinator.lastTranscriptText()
+                guard let strong = self else { break }
+                if strong.lastError != error { strong.lastError = error }
+                if strong.lastTranscript != transcript { strong.lastTranscript = transcript }
             }
         }
     }

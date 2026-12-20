@@ -5,16 +5,33 @@ import Synchronization
 nonisolated struct CleanupV3ProtectedTerms: Equatable, Sendable {
     private let terms: Set<String>
 
-    /// Single-entry cache keyed by the exact terms array: the engine
-    /// rebuilds this from the user's dictionary on every clean otherwise.
-    private static let cache = Mutex<(terms: [String], value: CleanupV3ProtectedTerms)?>(nil)
+    /// Small 8-entry LRU cache keyed by the exact terms array: avoids
+    /// rebuilding the protected-term set on every clean while tolerating
+    /// alternating term sets (e.g. different apps/dictionaries or tests).
+    private static let cacheLimit = 8
+    private static let cache = Mutex<[(terms: [String], value: CleanupV3ProtectedTerms)]>([])
 
     static func cached(_ rawTerms: [String]) -> CleanupV3ProtectedTerms {
-        if let hit = cache.withLock({ $0 }), hit.terms == rawTerms {
-            return hit.value
+        if let hit = cache.withLock({ entries -> CleanupV3ProtectedTerms? in
+            guard let idx = entries.firstIndex(where: { $0.terms == rawTerms }) else { return nil }
+            let entry = entries[idx]
+            if idx != 0 {
+                entries.remove(at: idx)
+                entries.insert(entry, at: 0)
+            }
+            return entry.value
+        }) {
+            return hit
         }
         let built = CleanupV3ProtectedTerms(rawTerms)
-        cache.withLock { $0 = (rawTerms, built) }
+        cache.withLock { entries in
+            if let idx = entries.firstIndex(where: { $0.terms == rawTerms }) {
+                entries.remove(at: idx)
+            } else if entries.count >= cacheLimit {
+                entries.removeLast()
+            }
+            entries.insert((rawTerms, built), at: 0)
+        }
         return built
     }
 
@@ -122,8 +139,12 @@ nonisolated enum CleanupV3Safety {
         return false
     }
 
+    static func hasNumericScalar(_ word: String) -> Bool {
+        word.unicodeScalars.contains(where: CleanupV3ProtectedTerms.isNumericScalar)
+    }
+
     static func caseLocked(_ word: String) -> Bool {
-        surfaceLocked(word) || word.unicodeScalars.contains(where: CleanupV3ProtectedTerms.isNumericScalar)
+        surfaceLocked(word) || hasNumericScalar(word)
     }
 
     private static func isProtected(_ word: String, terms: CleanupV3ProtectedTerms) -> Bool {

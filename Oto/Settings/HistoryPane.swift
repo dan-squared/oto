@@ -21,20 +21,26 @@ import SwiftUI
 private final class HistoryPaneCache {
     private var lastVersion: UInt64 = .max
     private var lastQuery = ""
-    private var lastEntries: [HistoryEntry] = []
+    private var lastCount = -1
+    private var lastFirstID: UUID?
+    private var lastLastID: UUID?
     private var lastResult: [HistoryEntry] = []
     private var appNames: [String: String] = [:]
 
     func filtered(_ entries: [HistoryEntry], query: String, version: UInt64) -> [HistoryEntry] {
-        if version == lastVersion, query == lastQuery, entries.count == lastEntries.count,
-           entries.first?.id == lastEntries.first?.id,
-           entries.last?.id == lastEntries.last?.id
+        let firstID = entries.first?.id
+        let lastID = entries.last?.id
+        if version == lastVersion, query == lastQuery, entries.count == lastCount,
+           firstID == lastFirstID,
+           lastID == lastLastID
         {
             return lastResult
         }
         lastVersion = version
         lastQuery = query
-        lastEntries = entries
+        lastCount = entries.count
+        lastFirstID = firstID
+        lastLastID = lastID
         lastResult = HistoryFilter.filter(entries, query: query)
         return lastResult
     }

@@ -157,6 +157,12 @@ struct DictationPane: View {
                 let latestFn = SystemFnUsage.read()
                 if fnUsage != latestFn { fnUsage = latestFn }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .otoSettingsWindowWillHide)) { _ in
+                if capturePopoverSlot != nil {
+                    capturePopoverSlot = nil
+                    dispatch.setSuspended(false)
+                }
+            }
 
             // One row per shortcut: the grouped Form draws the same divider
             // between them that every other section gets. A single VStack

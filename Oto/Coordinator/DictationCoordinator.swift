@@ -7,6 +7,7 @@
 
 import Foundation
 import os
+import Synchronization
 
 /// Sole owner of dictation session state (02: "Only the coordinator may
 /// move between these states"). Views, shortcut monitors, and services emit
@@ -47,9 +48,29 @@ actor DictationCoordinator {
     /// off — recording is a no-op either way. Set once at app composition.
     private let history: HistoryStore?
 
-    private var currentSessionID: UUID?
+    /// Atomic session-ID snapshot readable synchronously from nonisolated
+    /// `isCancelled` closures passed to `TextInserting.insert(...)`.
+    private nonisolated final class ActiveSessionBox: Sendable {
+        private let value = Mutex<UUID?>(nil)
+        nonisolated init() {}
+        nonisolated func set(_ id: UUID?) {
+            value.withLock { $0 = id }
+        }
+        nonisolated func matches(_ sessionID: UUID) -> Bool {
+            value.withLock { $0 == sessionID }
+        }
+    }
+
+    private nonisolated let activeSessionBox = ActiveSessionBox()
+    private var currentSessionID: UUID? {
+        didSet { activeSessionBox.set(currentSessionID) }
+    }
     private var sessionContext: SessionContext?
     private var finishRequested = false
+    /// In-flight finalize and Auto Cleanup tasks, cancelled synchronously in
+    /// `cancel(_:)` so cancellation unwinds `.cleaning` / `.inserting` promptly.
+    private var finalizeTask: Task<Void, Never>?
+    private var polishTask: Task<(String, Bool), Never>?
     /// Teardown serialization (stuck-states fix): cancel flips terminal
     /// state synchronously (responsive UI), but the shared-service
     /// teardown runs here, chained behind any prior teardown. A next
@@ -174,6 +195,14 @@ actor DictationCoordinator {
     /// committed span usually changes only when the recognizer commits a new
     /// word, while volatile deltas arrive many times per second).
     private var liveCommittedCache: LiveCommittedCache?
+    /// Memo for the cleaned active (unfrozen) sentence prefix so volatile-only
+    /// ticks avoid re-running `processStreaming` on `activeRaw` even after a
+    /// sentence boundary has already been frozen.
+    private var liveActiveCache: LiveCommittedCache?
+    /// Per-session newest-wins partial stream drained by a single consumer task
+    /// (eliminates per-partial unstructured `Task` spawning & backwards flicker).
+    private var partialContinuation: AsyncStream<SpeechPartialUpdate>.Continuation?
+    private var partialConsumerTask: Task<Void, Never>?
 
     /// Serializes any in-flight `audio.start()` task spawned by `runPreparation`
     /// so `cancel()` can await it inside `teardownTask` before running `audio.cancel()`.
@@ -234,6 +263,7 @@ actor DictationCoordinator {
     /// contextual strings.
     func setDictionaryRules(_ rules: [DictionaryRule]) async {
         liveCommittedCache = nil
+        liveActiveCache = nil
         pipeline = TranscriptPipeline(
             dictionaryRules: rules,
             snippets: pipeline.snippets,
@@ -246,6 +276,7 @@ actor DictationCoordinator {
     /// Live snippet refresh from the snippets store (Snippets pane saves).
     func setSnippets(_ snippets: [Snippet]) async {
         liveCommittedCache = nil
+        liveActiveCache = nil
         pipeline = pipeline.withSnippets(snippets)
     }
 
@@ -406,14 +437,35 @@ actor DictationCoordinator {
             finishRequested = true
             log.info("finish requested during starting \(sessionID.uuidString.prefix(8), privacy: .public) — will finalize when ready")
         case .recording:
+            stopPartialStream()
             setLiveTranscript(nil)
             liveCommittedCache = nil
+            liveActiveCache = nil
             state = .finalizing(context)
             log.info("finalizing \(sessionID.uuidString.prefix(8), privacy: .public)")
-            await finalizeSession(sessionID: sessionID, context: context)
+            await runTrackedFinalize(sessionID: sessionID, context: context)
         case .idle, .finalizing, .inserting, .completed, .cancelled, .failed:
             break
         }
+    }
+
+    private func runTrackedFinalize(sessionID: UUID, context: SessionContext) async {
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.finalizeSession(sessionID: sessionID, context: context)
+        }
+        finalizeTask = task
+        await task.value
+        if finalizeTask == task {
+            finalizeTask = nil
+        }
+    }
+
+    private func stopPartialStream() {
+        partialContinuation?.finish()
+        partialContinuation = nil
+        partialConsumerTask?.cancel()
+        partialConsumerTask = nil
     }
 
     /// Escape / Flow Bar cancel / monitor reset. Always wins over an
@@ -435,8 +487,14 @@ actor DictationCoordinator {
         // while the awaits below settle.
         currentSessionID = nil
         currentWork = nil
+        stopPartialStream()
         setLiveTranscript(nil)
         liveCommittedCache = nil
+        liveActiveCache = nil
+        polishTask?.cancel()
+        polishTask = nil
+        finalizeTask?.cancel()
+        finalizeTask = nil
         sessionScreenVocabTask?.cancel()
         sessionScreenVocabTask = nil
         airPodsStereo?.noteDictationFinished()
@@ -449,6 +507,7 @@ actor DictationCoordinator {
             await prior?.value
             _ = try? await pendingAudioStart?.value
             guard let self else { return }
+            await self.speech.setPartialHandler(nil)
             await self.audio.cancel()
             await self.speech.cancel()
             await self.restoreMedia(sessionID: sessionID)
@@ -577,8 +636,14 @@ actor DictationCoordinator {
         pressToReadyMs = nil
         recovery = nil
         currentWork = nil
+        stopPartialStream()
         setLiveTranscript(nil)
         liveCommittedCache = nil
+        liveActiveCache = nil
+        polishTask?.cancel()
+        polishTask = nil
+        finalizeTask?.cancel()
+        finalizeTask = nil
         sessionScreenVocabTask?.cancel()
         sessionScreenVocabTask = nil
         if let watcher = correctionWatcher {
@@ -658,8 +723,20 @@ actor DictationCoordinator {
         // serializes `audio.cancel()` behind it inside `teardownTask`.
         let audioTask = Task { try await audio.start() }
         inFlightAudioStartTask = audioTask
-        await speech.setPartialHandler { [weak self] update in
-            Task { await self?.handlePartialUpdate(update, sessionID: sessionID) }
+        let (partialStream, partialCont) = AsyncStream.makeStream(
+            of: SpeechPartialUpdate.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        stopPartialStream()
+        partialContinuation = partialCont
+        partialConsumerTask = Task { [weak self] in
+            for await update in partialStream {
+                guard !Task.isCancelled, let self else { break }
+                await self.handlePartialUpdate(update, sessionID: sessionID)
+            }
+        }
+        await speech.setPartialHandler { update in
+            partialCont.yield(update)
         }
         guard currentSessionID == sessionID else {
             _ = try? await audioTask.value
@@ -688,6 +765,8 @@ actor DictationCoordinator {
             // before failing, or cancel gets overwritten (cancel-wins).
             guard currentSessionID == sessionID else { return }
             currentSessionID = nil
+            stopPartialStream()
+            await speech.setPartialHandler(nil)
             sessionScreenVocabTask?.cancel()
             sessionScreenVocabTask = nil
             // Distinct mic recovery (02 table): readiness errors map
@@ -717,6 +796,8 @@ actor DictationCoordinator {
                 return
             }
             closePressToReady()
+            stopPartialStream()
+            await speech.setPartialHandler(nil)
             await speech.cancel()
             guard currentSessionID == sessionID else { return }
             currentSessionID = nil
@@ -749,7 +830,7 @@ actor DictationCoordinator {
         // so press-to-ready never pays for off-critical-path warmups.
         prewarmForSession(for: context.target)
         prewarmAccessibility(for: context.target)
-        if let provider = screenVocabularyProvider {
+        if !finishRequested, let provider = screenVocabularyProvider {
             let known = Self.contextualStrings(
                 from: pipeline.dictionaryRules,
                 for: context.target.bundleIdentifier
@@ -760,8 +841,9 @@ actor DictationCoordinator {
         }
 
         if finishRequested {
+            stopPartialStream()
             state = .finalizing(context)
-            await finalizeSession(sessionID: sessionID, context: context)
+            await runTrackedFinalize(sessionID: sessionID, context: context)
             return
         }
 
@@ -803,10 +885,12 @@ actor DictationCoordinator {
     }
 
     private func scheduleOrphanTeardown(audio stopAudio: Bool, speech stopSpeech: Bool) {
+        stopPartialStream()
         let prior = teardownTask
         teardownTask = Task { [weak self] in
             await prior?.value
             guard let self else { return }
+            await self.speech.setPartialHandler(nil)
             if stopAudio { await self.audio.cancel() }
             if stopSpeech { await self.speech.cancel() }
         }
@@ -821,22 +905,24 @@ actor DictationCoordinator {
         guard let began = recordingBeganAt,
               began.duration(to: ContinuousClock().now) > Self.minimumRecordedAudio
         else { return false }
-        guard await audio.hasReceivedAudio() else { return false }
-        if await audio.sessionPeakAmplitude() >= Self.silencePeakThreshold {
+        var peak = await audio.sessionPeakAmplitude()
+        if peak >= Self.silencePeakThreshold {
             return false
         }
+        guard await audio.hasReceivedAudio() else { return false }
         // Poll instead of one blind settle: late-arriving speech (the reason
         // for the settle) exits as soon as its peak lands; true silence
         // still waits out the full trailing-edge window before skipping.
         let settleDeadline = ContinuousClock.now + Self.trailingEdgeSettle
         while ContinuousClock.now < settleDeadline {
+            if Task.isCancelled { return false }
             try? await Task.sleep(for: .milliseconds(5))
-            guard await audio.hasReceivedAudio() else { return false }
-            if await audio.sessionPeakAmplitude() >= Self.silencePeakThreshold {
+            peak = await audio.sessionPeakAmplitude()
+            if peak >= Self.silencePeakThreshold {
                 return false
             }
         }
-        return await audio.sessionPeakAmplitude() < Self.silencePeakThreshold
+        return peak < Self.silencePeakThreshold
     }
 
     /// Media-duck restore funnel: every terminal path calls this, so no
@@ -921,6 +1007,8 @@ actor DictationCoordinator {
     private func finalizeSession(sessionID: UUID, context: SessionContext) async {
         // Stop the live streaming decode first: non-blocking cancellation so
         // no new mel+encode pass starts during the release-tail drain.
+        stopPartialStream()
+        await speech.setPartialHandler(nil)
         await speech.stopStreaming()
         guard currentSessionID == sessionID else { return }
         // Capture a brief speech-aware release tail before tearing down the
@@ -958,11 +1046,14 @@ actor DictationCoordinator {
             // through teardownTask so SpeechAnalyzer, resultTask, and relay.sink
             // are released cleanly and never collide with a next session's prepare.
             currentSessionID = nil
+            sessionScreenVocabTask?.cancel()
+            sessionScreenVocabTask = nil
             state = .completed(context)
             let prior = teardownTask
             let current = Task { [weak self] in
                 await prior?.value
                 guard let self else { return }
+                await self.speech.setPartialHandler(nil)
                 await self.speech.cancel()
             }
             teardownTask = current
@@ -985,6 +1076,8 @@ actor DictationCoordinator {
             let finalizeMs = PerfTrace.ms(finalizeBeganAt.duration(to: .now))
             guard currentSessionID == sessionID else { return }
             currentSessionID = nil
+            sessionScreenVocabTask?.cancel()
+            sessionScreenVocabTask = nil
             // Dead mic surfaces honestly: no transcript exists to keep,
             // so recovery stays empty and the reason names the mic.
             if let sessionError = error as? SpeechSessionError,
@@ -1087,7 +1180,8 @@ actor DictationCoordinator {
             final,
             into: context.target,
             locale: localeProvider?(),
-            isSnippet: processed.matchedSnippet
+            isSnippet: processed.matchedSnippet,
+            isCancelled: { [activeSessionBox] in !activeSessionBox.matches(sessionID) }
         )
         PerfTrace.end(.insert, tInsert)
         let insertMs = PerfTrace.ms(insertBeganAt.duration(to: .now))
@@ -1152,12 +1246,23 @@ actor DictationCoordinator {
         guard polish.availability() == .available else { return (clean, false) }
         currentWork = .cleaningUp
         defer { currentWork = nil }
-        guard let polished = await racePolishText(
-            polish: polish, text: clean, job: job, timeout: Self.autoCleanupTimeout
-        ), polished != clean else {
-            return (clean, false)
+        let task = Task<(String, Bool), Never> {
+            guard let polished = await racePolishText(
+                polish: polish, text: clean, job: job, timeout: Self.autoCleanupTimeout
+            ),
+                !polished.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                polished != clean
+            else {
+                return (clean, false)
+            }
+            return (polished, true)
         }
-        return (polished, true)
+        polishTask = task
+        let outcome = await task.value
+        if polishTask == task {
+            polishTask = nil
+        }
+        return outcome
     }
 
     /// Final transcript processing:
@@ -1172,12 +1277,18 @@ actor DictationCoordinator {
         _ raw: String,
         for target: TargetApplication
     ) async -> ProcessedTranscript {
+        let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRaw.isEmpty else {
+            sessionScreenVocabTask?.cancel()
+            sessionScreenVocabTask = nil
+            return ProcessedTranscript(text: "", matchedSnippet: false)
+        }
         let locale = localeProvider?()
         let settings = speechCleanupProvider?() ?? pipeline.defaultCleanupSettings
 
         // Exact voice snippets win verbatim; check before awaiting AX screen vocab.
         if let expansion = pipeline.matchVoiceSnippet(
-            raw,
+            trimmedRaw,
             for: target,
             locale: locale,
             cleanupSettings: settings
@@ -1251,10 +1362,11 @@ actor DictationCoordinator {
                 userVocabulary: userTerms,
                 locale: locale
             )
-            if !combinedVocabulary.isEmpty {
+            if !userTerms.isEmpty || !screenTerms.isEmpty {
                 working = SoundAlikeVocabulary.apply(
-                    terms: combinedVocabulary,
-                    to: working,
+                    userTerms: userTerms,
+                    screenTerms: screenTerms,
+                    in: working,
                     locale: locale
                 )
             }
@@ -1278,6 +1390,7 @@ actor DictationCoordinator {
         let locale = localeProvider?()
         let cleanup = speechCleanupProvider?() ?? pipeline.defaultCleanupSettings
         var committedCache = liveCommittedCache
+        var activeCache = liveActiveCache
         let (committed, volatile) = Self.formatLiveTranscript(
             rawCommitted: rawCommitted,
             rawVolatile: rawVolatile,
@@ -1285,9 +1398,11 @@ actor DictationCoordinator {
             target: context.target,
             locale: locale,
             cleanup: cleanup,
-            committedCache: &committedCache
+            committedCache: &committedCache,
+            activeCache: &activeCache
         )
         liveCommittedCache = committedCache
+        liveActiveCache = activeCache
         guard !committed.isEmpty || !volatile.isEmpty else { return }
 
         if let existing = liveTranscript,
@@ -1324,19 +1439,20 @@ actor DictationCoordinator {
         target: TargetApplication,
         locale: Locale?,
         cleanup: SpeechCleanupSettings,
-        committedCache: inout LiveCommittedCache?
+        committedCache: inout LiveCommittedCache?,
+        activeCache: inout LiveCommittedCache?
     ) -> (committed: String, volatile: String) {
         let localeID = locale?.identifier
         // Freeze completed sentences: cleaning is sentence-local beyond
         // casing, so text up to the last terminator in the committed span
         // never changes as volatile grows. Only the active sentence tail
-        // (+ volatile) reprocesses per partial. Previously the WHOLE
+        // (+ volatile) reprocesses per partial.
         // Incremental sentence-freezing cache: freeze completed sentences
         // BEFORE the active sentence so long dictations stay O(1) while
         // preserving paragraph newlines, CJK spaceless scripts, abbreviations,
-        // and cross-sentence reversals. When no prefix is frozen yet (single
-        // unpunctuated sentence), cache exact `rawCommitted` as before so
-        // volatile-only updates don't re-clean `activeRaw` every tick.
+        // and cross-sentence reversals. `activeCache` caches `activeRaw`
+        // alongside `committedCache` so volatile-only ticks avoid re-cleaning
+        // `activeRaw` even after earlier sentences are frozen.
         let (frozenRaw, splitSeparator, activeRaw) = Self.splitFrozenSentencePrefix(rawCommitted)
 
         let cleanedFrozen: String
@@ -1400,8 +1516,7 @@ actor DictationCoordinator {
         let cleanedActive: String
         if activeRaw.isEmpty {
             cleanedActive = ""
-        } else if frozenRaw.isEmpty,
-                  let cached = committedCache,
+        } else if let cached = activeCache,
                   cached.raw == activeRaw,
                   cached.targetBundleID == target.bundleIdentifier,
                   cached.localeID == localeID,
@@ -1416,15 +1531,13 @@ actor DictationCoordinator {
                 cleanupSettings: cleanup,
                 isStreamingPartial: true
             )
-            if frozenRaw.isEmpty {
-                committedCache = LiveCommittedCache(
-                    raw: activeRaw,
-                    targetBundleID: target.bundleIdentifier,
-                    localeID: localeID,
-                    cleanup: cleanup,
-                    cleaned: computed
-                )
-            }
+            activeCache = LiveCommittedCache(
+                raw: activeRaw,
+                targetBundleID: target.bundleIdentifier,
+                localeID: localeID,
+                cleanup: cleanup,
+                cleaned: computed
+            )
             cleanedActive = computed
         }
         let cleanedCommitted = Self.joinCleanedLive(cleanedFrozen, cleanedActive, separator: splitSeparator)
@@ -1439,6 +1552,24 @@ actor DictationCoordinator {
             return (cleanedCommitted, tail)
         }
 
+        // CJK / spaceless scripts: split on longest matching grapheme cluster
+        // prefix so we never inject spaces between characters.
+        if cleanedCommitted.contains(where: CohereStreamingStabilizer.isSpaceless)
+            || cleanedCombined.contains(where: CohereStreamingStabilizer.isSpaceless)
+        {
+            var i = cleanedCommitted.startIndex
+            var j = cleanedCombined.startIndex
+            while i < cleanedCommitted.endIndex, j < cleanedCombined.endIndex,
+                  cleanedCommitted[i] == cleanedCombined[j]
+            {
+                i = cleanedCommitted.index(after: i)
+                j = cleanedCombined.index(after: j)
+            }
+            let sharp = String(cleanedCombined[..<j])
+            let blurred = String(cleanedCombined[j...]).trimmingCharacters(in: .whitespaces)
+            return (sharp, blurred)
+        }
+
         // Reversal or punctuation rewrite shifted the seam: split at the
         // longest matching word prefix so only the newly rewritten tail blurs.
         let committedWords = cleanedCommitted.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -1450,6 +1581,28 @@ actor DictationCoordinator {
         let sharp = combinedWords.prefix(shared).joined(separator: " ")
         let blurred = combinedWords.dropFirst(shared).joined(separator: " ")
         return (sharp, blurred)
+    }
+
+    nonisolated static func formatLiveTranscript(
+        rawCommitted: String,
+        rawVolatile: String,
+        pipeline: TranscriptPipeline,
+        target: TargetApplication,
+        locale: Locale?,
+        cleanup: SpeechCleanupSettings,
+        committedCache: inout LiveCommittedCache?
+    ) -> (committed: String, volatile: String) {
+        var unusedActive: LiveCommittedCache?
+        return formatLiveTranscript(
+            rawCommitted: rawCommitted,
+            rawVolatile: rawVolatile,
+            pipeline: pipeline,
+            target: target,
+            locale: locale,
+            cleanup: cleanup,
+            committedCache: &committedCache,
+            activeCache: &unusedActive
+        )
     }
 
     private nonisolated static let liveSplitAbbreviations: Set<String> = [

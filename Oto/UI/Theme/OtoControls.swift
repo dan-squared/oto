@@ -94,11 +94,12 @@ struct OtoSegmented<Option: Hashable>: View {
             GeometryReader { geometry in
                 let segmentW = geometry.size.width / CGFloat(max(options.count, 1))
                 let rawOffset = segmentW * CGFloat(selectedIndex)
+                let resolvedOffset = layoutDirection == .rightToLeft ? -rawOffset : rawOffset
                 Capsule()
                     .fill(colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.94))
                     .shadow(color: .black.opacity(colorScheme == .dark ? 0 : 0.10), radius: 2, y: 1)
                     .frame(width: segmentW)
-                    .offset(x: rawOffset)
+                    .offset(x: resolvedOffset)
                     .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selection)
             }
             .allowsHitTesting(false)

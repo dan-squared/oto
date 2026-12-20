@@ -7,6 +7,22 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.2.1",
+    tag: "v1.2.1",
+    url: "https://github.com/dan-squared/oto/releases/tag/v1.2.1",
+    changes: [
+      "Eliminated the macOS Input Monitoring permission prompt by keeping Oto's background HID event tap on Accessibility only (Microphone + Accessibility, never Input Monitoring).",
+      "Accelerated hot paths without touching model weights or accuracy: 25.7x faster sound-alike vocabulary matching (56.4x at p95), 12.5x faster incremental Cohere mel spectrogram with zero per-poll buffer churn, 3.3x faster rule-based Speech Cleanup, 4.1x faster CleanupV3 BPE encoding, and parallel CleanupV3 tokenizer + CoreML cold loading.",
+      "Reduced Cohere live streaming lag by removing blind post-decode sleeps, eliminating redundant full-window copies, and reusing silence-verified streaming decodes on key-up.",
+      "Improved release-to-paste responsiveness in heavy apps (Chrome, Slack, VS Code, Electron) by unifying Accessibility focus and smart-spacing reads, bounding caret context reads to 200 ms, and raising MediaDuck restore priority.",
+      "Made Escape cancellation strictly win during cleaning and insertion so cancelled dictations never paste into the target app.",
+      "Fixed hands-free session desync swallowing subsequent Right Option holds, external-keyboard fn/Globe 150 ms cutoff, transform tap teardown, and Settings shortcut-recorder retain cycles.",
+      "Fixed oversized (>20 MB) and promised-file clipboard protection across replace, transform, and selection grab flows, plus MediaDuck rapid cancel/restart race conditions and AudioFeedBox/BufferConverter tail races.",
+      "Fixed text-quality edge cases: URL and path double periods, false-positive reversal/filler/question rewrites ('make that', 'no wait', 'err', '-5', 'turn right'), TechTerms ordinary-word overrides, compound punctuation/domain handling, CJK live preview & zh-Hant locale matching, and calendar/unit exclusions in Learn from corrections.",
+      "Polished Live Preview and UI: switched reveal coloring to TextKit temporary attributes, fixed chase-wave opacity wrap and Liquid Glass permission card contrast, fixed Light Mode muted contrast, RTL segmented controls, mixed BiDi carets, and non-blocking Settings/Onboarding startup.",
+    ],
+  },
+  {
     version: "1.2",
     tag: "v1.2",
     url: "https://github.com/dan-squared/oto/releases/tag/v1.2",

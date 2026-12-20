@@ -37,6 +37,8 @@ nonisolated enum ScreenVocabulary: Sendable {
     ]
 
     private static let commonShortEnglish: Set<String> = [
+        "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is",
+        "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we",
         "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her",
         "was", "one", "our", "out", "day", "get", "has", "him", "his", "how", "man",
         "now", "old", "see", "two", "way", "who", "did", "its", "let", "put", "say",
@@ -44,7 +46,7 @@ nonisolated enum ScreenVocabulary: Sendable {
         "they", "know", "want", "been", "good", "much", "some", "time", "very", "when",
         "come", "here", "just", "like", "long", "make", "many", "more", "only", "over",
         "such", "take", "than", "them", "well", "were", "what", "into", "year", "work",
-        "then", "also", "back", "even", "most", "give", "find", "here", "keep", "last",
+        "then", "also", "back", "even", "most", "give", "find", "keep", "last",
     ]
 
     private static let unitSuffixes: Set<String> = [
@@ -141,13 +143,20 @@ nonisolated enum ScreenVocabulary: Sendable {
         return Array(candidates.prefix(maxTerms).map(\.term))
     }
 
-    /// Short-TTL cache: back-to-back dictations into the same app reuse the
-    /// last capture (including empty results for opaque apps) instead of
-    /// re-walking the AX tree. Short 5 s TTL avoids long staleness across tabs.
-    private static let captureCache = Mutex<(
-        pid: pid_t, known: [String], takenAt: ContinuousClock.Instant, terms: [String]
-    )?>(nil)
+    /// Short-TTL 8-entry PID-keyed LRU cache: back-to-back dictations into
+    /// recently used apps reuse the last capture (including empty results for
+    /// opaque apps) instead of re-walking the AX tree. Short 5 s TTL avoids
+    /// long staleness across tabs.
+    private struct CacheEntry: Sendable {
+        let pid: pid_t
+        let known: [String]
+        let takenAt: ContinuousClock.Instant
+        let terms: [String]
+    }
+    private static let captureCache = Mutex<[CacheEntry]>([])
+    private static let captureCacheMaxEntries = 8
     private static let captureCacheLifetime: Duration = .seconds(5)
+    private static let maxTextReadChars = 1024
 
     private static let windowBatchAttrs: [String] = [
         kAXTitleAttribute,
@@ -156,17 +165,41 @@ nonisolated enum ScreenVocabulary: Sendable {
 
     private static let nodeBatchAttrs: [String] = [
         kAXSubroleAttribute,
-        kAXValueAttribute,
+        kAXNumberOfCharactersAttribute,
         kAXTitleAttribute,
         kAXDescriptionAttribute,
         kAXChildrenAttribute,
     ]
 
+    private static func cachedTerms(pid: pid_t, known: [String]) -> [String]? {
+        captureCache.withLock { entries in
+            guard let idx = entries.firstIndex(where: { $0.pid == pid }) else { return nil }
+            let entry = entries[idx]
+            guard entry.known == known, entry.takenAt.duration(to: .now) <= captureCacheLifetime else {
+                entries.remove(at: idx)
+                return nil
+            }
+            entries.remove(at: idx)
+            entries.append(entry)
+            return entry.terms
+        }
+    }
+
+    private static func storeCachedTerms(pid: pid_t, known: [String], terms: [String]) {
+        let entry = CacheEntry(pid: pid, known: known, takenAt: .now, terms: terms)
+        captureCache.withLock { entries in
+            entries.removeAll { $0.pid == pid }
+            if entries.count >= captureCacheMaxEntries {
+                entries.removeFirst()
+            }
+            entries.append(entry)
+        }
+    }
+
     /// Reads accessible text and window/document title from `pid`'s focused
     /// window within a strict 120 ms / 80-node budget using
-    /// `AXUIElementCopyMultipleAttributeValues` (1 Mach IPC per node instead
-    /// of 5). Never touches Screen Recording, never reads Oto itself, and skips
-    /// secure password fields.
+    /// `AXUIElementCopyMultipleAttributeValues`. Never touches Screen
+    /// Recording, never reads Oto itself, and skips secure password fields.
     static func captureForTarget(
         pid: pid_t,
         excluding known: [String] = []
@@ -176,11 +209,8 @@ nonisolated enum ScreenVocabulary: Sendable {
               AXIsProcessTrusted()
         else { return [] }
 
-        if let hit = captureCache.withLock({ $0 }),
-           hit.pid == pid, hit.known == known,
-           hit.takenAt.duration(to: .now) <= captureCacheLifetime
-        {
-            return hit.terms
+        if let hit = cachedTerms(pid: pid, known: known) {
+            return hit
         }
 
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(captureBudgetSeconds * 1000)))
@@ -194,7 +224,7 @@ nonisolated enum ScreenVocabulary: Sendable {
             let winRef = windowRaw,
             CFGetTypeID(winRef) == AXUIElementGetTypeID()
         else {
-            captureCache.withLock { $0 = (pid, known, .now, []) }
+            storeCachedTerms(pid: pid, known: known, terms: [])
             return []
         }
 
@@ -214,32 +244,63 @@ nonisolated enum ScreenVocabulary: Sendable {
             }
         }
 
+        // Seed BFS with the focused UI element before remaining window children
+        // so the active editor/text field is always sampled within budget.
+        var queue: [AXUIElement] = []
+        queue.reserveCapacity(32)
+        var focusedElement: AXUIElement?
+        var focusedRaw: CFTypeRef?
+        if AXUIElementCopyAttributeValue(
+            app, kAXFocusedUIElementAttribute as CFString, &focusedRaw
+        ) == .success,
+            let fRef = focusedRaw,
+            CFGetTypeID(fRef) == AXUIElementGetTypeID()
+        {
+            let focused = unsafeDowncast(fRef, to: AXUIElement.self)
+            focusedElement = focused
+            queue.append(focused)
+        }
+        queue.append(window)
+
         // BFS over accessible text nodes in the focused window (bounded nodes + bytes + deadline).
         var collected = ""
         collected.reserveCapacity(2048)
-        var queue: [AXUIElement] = [window]
+        var head = 0
         var visited = 0
 
-        while !queue.isEmpty,
+        while head < queue.count,
               visited < maxAXNodes,
               collected.utf8.count < maxAXTextBytes,
               ContinuousClock.now < deadline
         {
-            let node = queue.removeFirst()
+            if Task.isCancelled {
+                return []
+            }
+            let node = queue[head]
+            head += 1
             visited += 1
             AXUIElementSetMessagingTimeout(node, axTimeoutSeconds)
 
-            // Single batched Mach IPC for subrole + value + title + description + children.
+            // Single batched Mach IPC for subrole + char count + title + description + children.
             let vals = copyMultiple(node, attrs: nodeBatchAttrs)
             if (vals[0] as? String) == (kAXSecureTextFieldSubrole as String) {
                 continue
             }
 
-            for idx in 1...3 {
-                if let str = vals[idx] as? String, !str.isEmpty {
-                    if !collected.isEmpty { collected.append("\n") }
-                    collected.append(String(str.prefix(1024)))
-                    if collected.utf8.count >= maxAXTextBytes { break }
+            if let valueStr = readNodeValuePrefix(node, charCount: (vals[1] as? NSNumber)?.intValue),
+               !valueStr.isEmpty
+            {
+                if !collected.isEmpty { collected.append("\n") }
+                collected.append(String(valueStr.prefix(maxTextReadChars)))
+            }
+
+            if collected.utf8.count < maxAXTextBytes {
+                for idx in 2...3 {
+                    if let str = vals[idx] as? String, !str.isEmpty {
+                        if !collected.isEmpty { collected.append("\n") }
+                        collected.append(String(str.prefix(maxTextReadChars)))
+                        if collected.utf8.count >= maxAXTextBytes { break }
+                    }
                 }
             }
 
@@ -252,7 +313,11 @@ nonisolated enum ScreenVocabulary: Sendable {
                 for child in rawChildren {
                     guard added < remaining else { break }
                     if CFGetTypeID(child) == AXUIElementGetTypeID() {
-                        queue.append(unsafeDowncast(child, to: AXUIElement.self))
+                        let el = unsafeDowncast(child, to: AXUIElement.self)
+                        if let focusedElement, CFEqual(el, focusedElement) {
+                            continue
+                        }
+                        queue.append(el)
                         added += 1
                     }
                 }
@@ -260,8 +325,35 @@ nonisolated enum ScreenVocabulary: Sendable {
         }
 
         let terms = extract(from: collected, documentNames: documentNames, excluding: known)
-        captureCache.withLock { $0 = (pid, known, .now, terms) }
+        storeCachedTerms(pid: pid, known: known, terms: terms)
         return terms
+    }
+
+    private static func readNodeValuePrefix(_ element: AXUIElement, charCount: Int?) -> String? {
+        if let charCount {
+            if charCount <= 0 { return nil }
+            if charCount > maxTextReadChars {
+                var range = CFRange(location: 0, length: maxTextReadChars)
+                if let rangeValue = AXValueCreate(.cfRange, &range) {
+                    var sliceRaw: CFTypeRef?
+                    if AXUIElementCopyParameterizedAttributeValue(
+                        element,
+                        kAXStringForRangeParameterizedAttribute as CFString,
+                        rangeValue,
+                        &sliceRaw
+                    ) == .success,
+                        let slice = sliceRaw as? String
+                    {
+                        return slice
+                    }
+                }
+            }
+        }
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &raw) == .success else {
+            return nil
+        }
+        return raw as? String
     }
 
     private static func copyMultiple(_ element: AXUIElement, attrs: [String]) -> [AnyObject?] {
@@ -370,20 +462,5 @@ nonisolated enum ScreenVocabulary: Sendable {
             core = String(core.dropLast(2))
         }
         return (core, endsSentence)
-    }
-
-    private static func copyString(_ element: AXUIElement, attr: CFString) -> String? {
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attr, &raw) == .success else { return nil }
-        return raw as? String
-    }
-
-
-    private static func copyChildren(_ element: AXUIElement) -> [AXUIElement]? {
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &raw) == .success,
-              let list = raw as? [AXUIElement]
-        else { return nil }
-        return list
     }
 }

@@ -156,9 +156,30 @@ private struct SettingsPaneIconBadge: View {
 }
 
 private struct SidebarRowFramesKey: PreferenceKey {
-    nonisolated(unsafe) static var defaultValue: [SettingsPane: CGRect] = [:]
+    static let defaultValue: [SettingsPane: CGRect] = [:]
     static func reduce(value: inout [SettingsPane: CGRect], nextValue: () -> [SettingsPane: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// Reference box decoupling `RadianSettingsSidebarList`'s local arrow-key
+/// monitor from stale SwiftUI struct snapshots while keeping closure lifetimes
+/// broken on teardown.
+@MainActor
+private final class SidebarArrowMonitorBox {
+    var token: Any?
+    var onMove: ((Int) -> Void)?
+
+    isolated deinit {
+        remove()
+    }
+
+    func remove() {
+        onMove = nil
+        if let token {
+            NSEvent.removeMonitor(token)
+            self.token = nil
+        }
     }
 }
 
@@ -179,7 +200,7 @@ private struct RadianSettingsSidebarList: View {
     @State private var highlightedPane: SettingsPane?
     @State private var rowFrames: [SettingsPane: CGRect] = [:]
     @State private var hasPlacedSelector = false
-    @State private var arrowKeyMonitor: Any?
+    @State private var arrowMonitorBox = SidebarArrowMonitorBox()
 
     private var activeSelection: SettingsPane {
         highlightedPane ?? selection
@@ -253,6 +274,7 @@ private struct RadianSettingsSidebarList: View {
         }
         .onAppear {
             highlightedPane = selection
+            syncArrowMonitorHandler()
             installArrowKeyMonitor()
         }
         .onDisappear {
@@ -263,11 +285,19 @@ private struct RadianSettingsSidebarList: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             if (note.object as? NSWindow)?.title == SettingsWindowLocator.windowTitle {
+                syncArrowMonitorHandler()
                 installArrowKeyMonitor()
             }
         }
         .onChange(of: selection) { _, newValue in
             highlightedPane = newValue
+            syncArrowMonitorHandler()
+        }
+        .onChange(of: items) { _, _ in
+            syncArrowMonitorHandler()
+        }
+        .onChange(of: isSearching) { _, _ in
+            syncArrowMonitorHandler()
         }
         .accessibilityLabel("Settings sections")
     }
@@ -327,9 +357,16 @@ private struct RadianSettingsSidebarList: View {
     /// inputs, popups, sliders, or sheets. Because the sidebar list keeps
     /// `.focusable(false)`, SwiftUI's `.onKeyPress` alone never fires unless a
     /// row already owns focus.
+    private func syncArrowMonitorHandler() {
+        arrowMonitorBox.onMove = { delta in
+            moveSelection(by: delta)
+        }
+    }
+
     private func installArrowKeyMonitor() {
-        guard arrowKeyMonitor == nil else { return }
-        arrowKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [self] event in
+        guard arrowMonitorBox.token == nil else { return }
+        let box = arrowMonitorBox
+        box.token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak box] event in
             guard event.keyCode == 125 || event.keyCode == 126 else { return event }
             let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
             guard mods.isEmpty else { return event }
@@ -343,16 +380,13 @@ private struct RadianSettingsSidebarList: View {
             {
                 return event
             }
-            moveSelection(by: event.keyCode == 126 ? -1 : 1)
+            box?.onMove?(event.keyCode == 126 ? -1 : 1)
             return nil
         }
     }
 
     private func removeArrowKeyMonitor() {
-        if let monitor = arrowKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            arrowKeyMonitor = nil
-        }
+        arrowMonitorBox.remove()
     }
 }
 

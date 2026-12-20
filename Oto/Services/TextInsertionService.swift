@@ -20,6 +20,15 @@ protocol TextInserting: Sendable {
     /// mid-sentence lowercasing & trailing-period stripping so saved URLs,
     /// emails, and signatures land verbatim.
     func insert(_ text: String, into target: TargetApplication, locale: Locale?, isSnippet: Bool) async -> InsertionResult
+    /// Cancellation-aware insert: lets the coordinator abort before clipboard
+    /// write or keystroke posting if cancel wins while `.inserting`.
+    func insert(
+        _ text: String,
+        into target: TargetApplication,
+        locale: Locale?,
+        isSnippet: Bool,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> InsertionResult
     /// Actual post-SmartSpacing text from the most recent `.inserted` call,
     /// so `CorrectionWatcher` receives the exact text landed in the field.
     func lastInsertedText() async -> String?
@@ -43,6 +52,19 @@ extension TextInserting {
 
     func insert(_ text: String, into target: TargetApplication, locale: Locale?, isSnippet: Bool) async -> InsertionResult {
         await insert(text, into: target, locale: locale)
+    }
+
+    func insert(
+        _ text: String,
+        into target: TargetApplication,
+        locale: Locale?,
+        isSnippet: Bool,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> InsertionResult {
+        if isCancelled() {
+            return .recoverableFailure(reason: "Cancelled")
+        }
+        return await insert(text, into: target, locale: locale, isSnippet: isSnippet)
     }
 
     func lastInsertedText() async -> String? {

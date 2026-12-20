@@ -17,8 +17,6 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
     private(set) var committedWordCount: Int = 0
     /// Previous decode hypothesis words for LocalAgreement-2 comparison.
     private var previousWords: [String] = []
-    /// Most recent hypothesis words.
-    private var latestWords: [String] = []
 
     nonisolated init() {}
 
@@ -52,7 +50,6 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
         }
 
         previousWords = words
-        latestWords = words
 
         let windowCommitted = Self.joinTokens(words.prefix(committedWordCount))
         let windowVolatile = Self.joinTokens(words.dropFirst(committedWordCount))
@@ -69,7 +66,6 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
         }
         committedWordCount = 0
         previousWords = []
-        latestWords = []
     }
 
     /// Combines any pause-committed prefix with the authoritative final tail
@@ -82,7 +78,6 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
         lockedPrefix = ""
         committedWordCount = 0
         previousWords = []
-        latestWords = []
     }
 
     // MARK: - Pure helpers
@@ -110,18 +105,23 @@ nonisolated struct CohereStreamingStabilizer: Sendable {
     }
 
     /// True for characters whose scripts write without spaces (Han,
-    /// Hiragana, Katakana, Thai, CJK symbols/punctuation, fullwidth forms).
-    /// Korean uses spaces and is excluded.
+    /// Hiragana, Katakana, halfwidth Katakana, Thai, Lao, Khmer, Myanmar,
+    /// CJK symbols/punctuation, fullwidth forms). Korean uses spaces and is excluded.
     nonisolated static func isSpaceless(_ ch: Character) -> Bool {
         guard let scalar = ch.unicodeScalars.first else { return false }
         let v = scalar.value
-        return (0x3000...0x303F).contains(v)   // CJK Symbols & Punctuation (、。「」 etc.)
-            || (0x3040...0x30FF).contains(v)   // Hiragana + Katakana
-            || (0x3400...0x4DBF).contains(v)   // Han extension A
-            || (0x4E00...0x9FFF).contains(v)   // Han
-            || (0xF900...0xFAFF).contains(v)   // Han compatibility
-            || (0xFF01...0xFF60).contains(v)   // Fullwidth ASCII & punctuation (！？， etc.)
-            || (0x0E00...0x0E7F).contains(v)   // Thai
+        return (0x0E00...0x0E7F).contains(v)    // Thai
+            || (0x0E80...0x0EFF).contains(v)    // Lao
+            || (0x1000...0x109F).contains(v)    // Myanmar
+            || (0x1780...0x17FF).contains(v)    // Khmer
+            || (0x3000...0x303F).contains(v)    // CJK Symbols & Punctuation (、。「」 etc.)
+            || (0x3040...0x30FF).contains(v)    // Hiragana + Katakana
+            || (0x3400...0x4DBF).contains(v)    // Han extension A
+            || (0x4E00...0x9FFF).contains(v)    // Han
+            || (0xF900...0xFAFF).contains(v)    // Han compatibility
+            || (0xFF01...0xFF60).contains(v)    // Fullwidth ASCII & punctuation (！？， etc.)
+            || (0xFF61...0xFF9F).contains(v)    // Halfwidth Katakana
+            || (0x20000...0x323AF).contains(v)  // Han Extensions B–I
     }
 
     /// Whitespace-split for spaced scripts; each spaceless character is

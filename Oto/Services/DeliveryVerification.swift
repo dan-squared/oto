@@ -243,8 +243,7 @@ struct LiveDeliveryCheck: DeliveryChecking {
     nonisolated func probe(for pid: pid_t) -> DeliveryProbe {
         guard AXIsProcessTrusted(),
               let element = Self.focusedElement(pid: pid),
-              Self.isVerifiableTextElement(element),
-              let initial = Self.sample(element)
+              let initial = Self.verifiableInitialSample(element)
         else { return .unavailable }
         let box = CaretElementBox(element)
         return DeliveryProbe(
@@ -269,24 +268,39 @@ struct LiveDeliveryCheck: DeliveryChecking {
     ///   eliminates the "pasted AND also fired catcher" double-fire bug across
     ///   every browser and Electron app without hardcoding bundle IDs.
     nonisolated static func isVerifiableTextElement(_ element: AXUIElement) -> Bool {
+        verifiableInitialSample(element) != nil
+    }
+
+    /// Fetches role, DOM markers, document character count, AND initial
+    /// `AXSelectedTextRange` in a single `AXBatchRead` so `probe(for:)` builds
+    /// the initial `CaretSample` directly without a second `sample(element)` IPC.
+    nonisolated static func verifiableInitialSample(_ element: AXUIElement) -> CaretSample? {
         AXUIElementSetMessagingTimeout(element, Self.axTimeoutSeconds)
-        // One batched IPC for role, DOM markers and document length.
+        // One batched IPC for role, DOM markers, document length, and range.
         let batch = AXBatchRead.values(element, [
             kAXRoleAttribute,
             "AXDOMClassList",
             "AXDOMIdentifier",
             kAXEditableAncestorAttribute as String,
             kAXNumberOfCharactersAttribute,
+            kAXSelectedTextRangeAttribute,
         ])
         guard let role = batch[0] as? String,
               EditableFocus.textCapableRoles.contains(role)
-        else { return false }
+        else { return nil }
 
         // Reject web/Chromium/Electron DOM editors (async/virtualized AX caches).
         for index in 1...3 where !(batch[index] is NSNull) {
-            return false
+            return nil
         }
-        guard let characters = (batch[4] as? NSNumber)?.intValue else { return false }
+        guard let characters = (batch[4] as? NSNumber)?.intValue else { return nil }
+
+        let rangeObj = batch[5] as AnyObject
+        guard CFGetTypeID(rangeObj) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(unsafeDowncast(rangeObj, to: AXValue.self), .cfRange, &range) else {
+            return nil
+        }
 
         // Require BOTH AXValue and AXSelectedText settable AND a live character
         // count: native AppKit/SwiftUI text inputs satisfy all three; terminals
@@ -296,15 +310,14 @@ struct LiveDeliveryCheck: DeliveryChecking {
         guard AXUIElementIsAttributeSettable(
             element, kAXValueAttribute as CFString, &valueSettable
         ) == .success, valueSettable.boolValue else {
-            return false
+            return nil
         }
         var selectedSettable: DarwinBoolean = false
         guard AXUIElementIsAttributeSettable(
             element, kAXSelectedTextAttribute as CFString, &selectedSettable
         ) == .success, selectedSettable.boolValue else {
-            return false
+            return nil
         }
-        _ = characters
 
         // Also reject any element nested inside a web content container
         // (`AXWebArea` / `AXRootWebArea` / `AXBrowser`), catching plain HTML
@@ -321,7 +334,7 @@ struct LiveDeliveryCheck: DeliveryChecking {
             ])
             if let parentRole = values[1] as? String {
                 if EditableFocus.isWebContentRole(parentRole) {
-                    return false
+                    return nil
                 }
                 if parentRole == kAXWindowRole as String || parentRole == kAXApplicationRole as String {
                     break
@@ -330,7 +343,11 @@ struct LiveDeliveryCheck: DeliveryChecking {
             ancestor = AXBatchRead.element(values[0])
             hops += 1
         }
-        return true
+        return CaretSample(
+            location: range.location,
+            length: range.length,
+            characters: characters
+        )
     }
 
     /// Focused element, only when this pid owns it. Any error → nil (no

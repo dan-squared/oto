@@ -161,8 +161,15 @@ final class AppUpdater: NSObject {
 #if canImport(Sparkle)
     private let controller: SPUStandardUpdaterController
     private var canCheckObservation: NSKeyValueObservation?
+    private var startTask: Task<Void, Never>?
 #endif
     private let disabled: Bool
+
+    isolated deinit {
+#if canImport(Sparkle)
+        startTask?.cancel()
+#endif
+    }
 
     private static var defaultDisabled: Bool {
 #if DEBUG
@@ -180,8 +187,10 @@ final class AppUpdater: NSObject {
         let delegate = UpdaterDelegate(status: self.status)
         self.updaterDelegate = delegate
 #if canImport(Sparkle)
+        // Always defer `updater.start()` past launch so Sparkle never stalls
+        // startup; `hadSparkleLaunchedBefore` is captured in OtoApp before init.
         self.controller = SPUStandardUpdaterController(
-            startingUpdater: !disabled,
+            startingUpdater: false,
             updaterDelegate: delegate,
             userDriverDelegate: nil
         )
@@ -202,6 +211,10 @@ final class AppUpdater: NSObject {
                 Task { @MainActor in
                     statusRef.canCheck = value
                 }
+            }
+            self.startTask = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                try? self.controller.updater.start()
             }
         }
 #else

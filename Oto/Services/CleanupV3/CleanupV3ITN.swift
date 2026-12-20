@@ -84,26 +84,208 @@ nonisolated enum CleanupV3ITN {
         "ly", "gg", "xyz", "me", "uk", "ca", "de", "fr", "jp", "sh", "so", "to",
     ]
 
-    private static let integerRegex = try! NSRegularExpression(pattern: "^(?:\\d{1,3}(?:,\\d{3})+|\\d+)$")
-    private static let digitsRegex = try! NSRegularExpression(pattern: "^\\d+$")
-    private static let digitRegex = try! NSRegularExpression(pattern: "^\\d$")
-    private static let decimalRegex = try! NSRegularExpression(pattern: "^(?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d+$")
-    private static let writtenRegex = try! NSRegularExpression(
-        pattern: "^(?:[$\u{20ac}\u{a3}]?\\d[\\d,]*(?:\\.\\d+)?(?:%|k|st|nd|rd|th)?|\\d{1,2}:\\d{2}(?:am|pm)?)$"
-    )
-    private static let hostTLDRegex = try! NSRegularExpression(pattern: "[a-z0-9]\\.([a-z]{2,})$")
-    private static let codeMarkRegex = try! NSRegularExpression(pattern: "[_/\\-.:@#=~+]")
-    private static let identifierRegex = try! NSRegularExpression(pattern: "^[a-z][a-z0-9]*$")
-    private static let leadRegex = try! NSRegularExpression(pattern: "^[(\\[{\"'\u{201c}\u{2018}\u{2014}\u{2013}]+")
-    private static let trailRegex = try! NSRegularExpression(pattern: "[,.?!:;)\\]}\u{201d}\u{2019}'\"]+$")
-
     private static let quoteBracketScalars: Set<Unicode.Scalar> = [
         "\"", "'", "(", ")", "[", "]", "{", "}", "\u{201c}", "\u{201d}", "\u{2018}", "\u{2019}", "`",
     ]
     private static let trailingPunctScalars: Set<Unicode.Scalar> = [
         ",", ".", "?", "!", ";", ":",
     ]
+    private static let leadWrapScalars: Set<Unicode.Scalar> = [
+        "(", "[", "{", "\"", "'", "\u{201c}", "\u{2018}", "\u{2014}", "\u{2013}",
+    ]
+    private static let trailWrapScalars: Set<Unicode.Scalar> = [
+        ",", ".", "?", "!", ":", ";", ")", "]", "}", "\u{201d}", "\u{2019}", "'", "\"",
+    ]
     private static let clockAnchors: Set<String> = ["hours", "local", "utc", "gmt"]
+
+    @inline(__always)
+    private static func isAsciiDigit(_ b: UInt8) -> Bool {
+        b >= 0x30 && b <= 0x39
+    }
+
+    @inline(__always)
+    private static func isAsciiLower(_ b: UInt8) -> Bool {
+        b >= 0x61 && b <= 0x7A
+    }
+
+    @inline(__always)
+    private static func isAsciiQuoteBracket(_ b: UInt8) -> Bool {
+        switch b {
+        case 0x22, 0x27, 0x28, 0x29, 0x5B, 0x5D, 0x60, 0x7B, 0x7D: true
+        default: false
+        }
+    }
+
+    @inline(__always)
+    private static func isAsciiTrailingPunct(_ b: UInt8) -> Bool {
+        switch b {
+        case 0x21, 0x2C, 0x2E, 0x3A, 0x3B, 0x3F: true
+        default: false
+        }
+    }
+
+    @inline(__always)
+    private static func isAllDigits(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        return !utf8.isEmpty && utf8.allSatisfy(isAsciiDigit)
+    }
+
+    @inline(__always)
+    private static func isSingleDigit(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        return utf8.count == 1 && utf8.first.map(isAsciiDigit) == true
+    }
+
+    private static func isGroupedOrPlainInteger(_ text: String) -> Bool {
+        isGroupedOrPlainIntegerBytes(text.utf8)
+    }
+
+    private static func isGroupedOrPlainIntegerBytes<C: Collection>(_ bytes: C) -> Bool where C.Element == UInt8 {
+        guard !bytes.isEmpty else { return false }
+        var hasComma = false
+        for b in bytes {
+            if b == 0x2C {
+                hasComma = true
+                break
+            } else if !isAsciiDigit(b) {
+                return false
+            }
+        }
+        if !hasComma { return true }
+        var groupLen = 0
+        var firstGroup = true
+        for b in bytes {
+            if b == 0x2C {
+                if firstGroup {
+                    guard (1...3).contains(groupLen) else { return false }
+                    firstGroup = false
+                } else {
+                    guard groupLen == 3 else { return false }
+                }
+                groupLen = 0
+            } else if isAsciiDigit(b) {
+                groupLen += 1
+            } else {
+                return false
+            }
+        }
+        return !firstGroup && groupLen == 3
+    }
+
+    private static func isDecimal(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        guard let dot = utf8.firstIndex(of: 0x2E) else { return false }
+        let left = utf8[..<dot]
+        let right = utf8[utf8.index(after: dot)...]
+        return !right.isEmpty && isGroupedOrPlainIntegerBytes(left) && right.allSatisfy(isAsciiDigit)
+    }
+
+    private static func isWritten(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        guard !utf8.isEmpty else { return false }
+        // Time form: ^\d{1,2}:\d{2}(?:am|pm)?$
+        if let colon = utf8.firstIndex(of: 0x3A) {
+            let hh = utf8[..<colon]
+            guard (1...2).contains(hh.count), hh.allSatisfy(isAsciiDigit) else { return false }
+            let afterColon = utf8[utf8.index(after: colon)...]
+            guard afterColon.count >= 2 else { return false }
+            let m0 = afterColon.startIndex
+            let m1 = afterColon.index(after: m0)
+            guard isAsciiDigit(afterColon[m0]), isAsciiDigit(afterColon[m1]) else { return false }
+            let tail = afterColon[afterColon.index(after: m1)...]
+            if tail.isEmpty { return true }
+            if tail.count == 2 {
+                let s0 = tail[tail.startIndex]
+                let s1 = tail[tail.index(after: tail.startIndex)]
+                return (s0 == 0x61 || s0 == 0x70) && s1 == 0x6D
+            }
+            return false
+        }
+
+        // Number / currency / percent / ordinal / k form:
+        // ^[$€£]?\d[\d,]*(?:\.\d+)?(?:%|k|st|nd|rd|th)?$
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        let first = utf8[idx]
+        if first == 0x24 { // '$'
+            idx = utf8.index(after: idx)
+        } else if first == 0xE2 { // '€' = E2 82 AC
+            let i1 = utf8.index(after: idx)
+            guard i1 < end, utf8[i1] == 0x82 else { return false }
+            let i2 = utf8.index(after: i1)
+            guard i2 < end, utf8[i2] == 0xAC else { return false }
+            idx = utf8.index(after: i2)
+        } else if first == 0xC2 { // '£' = C2 A3
+            let i1 = utf8.index(after: idx)
+            guard i1 < end, utf8[i1] == 0xA3 else { return false }
+            idx = utf8.index(after: i1)
+        }
+        guard idx < end, isAsciiDigit(utf8[idx]) else { return false }
+        idx = utf8.index(after: idx)
+        while idx < end && (isAsciiDigit(utf8[idx]) || utf8[idx] == 0x2C) {
+            idx = utf8.index(after: idx)
+        }
+        if idx < end && utf8[idx] == 0x2E {
+            idx = utf8.index(after: idx)
+            let fracStart = idx
+            while idx < end && isAsciiDigit(utf8[idx]) {
+                idx = utf8.index(after: idx)
+            }
+            guard idx > fracStart else { return false }
+        }
+        let tail = utf8[idx...]
+        if tail.isEmpty { return true }
+        if tail.count == 1 {
+            let b = tail[tail.startIndex]
+            return b == 0x25 || b == 0x6B // '%' or 'k'
+        }
+        if tail.count == 2 {
+            let s0 = tail[tail.startIndex]
+            let s1 = tail[tail.index(after: tail.startIndex)]
+            return (s0 == 0x73 && s1 == 0x74)
+                || (s0 == 0x6E && s1 == 0x64)
+                || (s0 == 0x72 && s1 == 0x64)
+                || (s0 == 0x74 && s1 == 0x68)
+        }
+        return false
+    }
+
+    private static func extractHostTLD(_ host: String) -> Substring? {
+        let utf8 = host.utf8
+        guard utf8.count >= 4 else { return nil }
+        var idx = utf8.endIndex
+        var tldCount = 0
+        while idx > utf8.startIndex {
+            let prev = utf8.index(before: idx)
+            if isAsciiLower(utf8[prev]) {
+                idx = prev
+                tldCount += 1
+            } else {
+                break
+            }
+        }
+        guard tldCount >= 2, idx > utf8.startIndex else { return nil }
+        let dotIdx = utf8.index(before: idx)
+        guard utf8[dotIdx] == 0x2E, dotIdx > utf8.startIndex else { return nil }
+        let preDot = utf8[utf8.index(before: dotIdx)]
+        guard isAsciiLower(preDot) || isAsciiDigit(preDot) else { return nil }
+        return Substring(utf8[idx...])
+    }
+
+    private static func hasCodeMark(_ text: String) -> Bool {
+        text.utf8.contains { b in
+            switch b {
+            case 0x5F, 0x2F, 0x2D, 0x2E, 0x3A, 0x40, 0x23, 0x3D, 0x7E, 0x2B: true
+            default: false
+            }
+        }
+    }
+
+    private static func isIdentifier(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        guard let first = utf8.first, isAsciiLower(first) else { return false }
+        return utf8.dropFirst().allSatisfy { isAsciiLower($0) || isAsciiDigit($0) }
+    }
 
     static func isDigitWord(_ word: String) -> Bool {
         if let value = onesTable[word] { return value < 10 }
@@ -121,6 +303,48 @@ nonisolated enum CleanupV3ITN {
 
     /// Quotes and brackets off both ends, trailing punctuation off, lowercased (`itn.rs::norm`).
     static func norm(_ token: String) -> String {
+        let utf8 = token.utf8
+        guard !utf8.isEmpty else { return "" }
+        var isASCII = true
+        var hasUpper = false
+        for b in utf8 {
+            if b >= 0x80 {
+                isASCII = false
+                break
+            }
+            if b >= 0x41 && b <= 0x5A {
+                hasUpper = true
+            }
+        }
+        if isASCII {
+            var start = utf8.startIndex
+            var end = utf8.endIndex
+            while start < end && isAsciiQuoteBracket(utf8[start]) {
+                start = utf8.index(after: start)
+            }
+            while end > start && isAsciiQuoteBracket(utf8[utf8.index(before: end)]) {
+                end = utf8.index(before: end)
+            }
+            while end > start && isAsciiTrailingPunct(utf8[utf8.index(before: end)]) {
+                end = utf8.index(before: end)
+            }
+            guard start < end else { return "" }
+            if !hasUpper {
+                if start == utf8.startIndex && end == utf8.endIndex {
+                    return token
+                }
+                return String(Substring(utf8[start..<end]))
+            }
+            var lowered: [UInt8] = []
+            lowered.reserveCapacity(utf8.distance(from: start, to: end))
+            var idx = start
+            while idx < end {
+                let b = utf8[idx]
+                lowered.append((b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b)
+                idx = utf8.index(after: idx)
+            }
+            return String(decoding: lowered, as: UTF8.self)
+        }
         let scalars = Array(token.unicodeScalars)
         var start = 0
         while start < scalars.count && quoteBracketScalars.contains(scalars[start]) {
@@ -143,11 +367,6 @@ nonisolated enum CleanupV3ITN {
         tokens.map(norm).filter { !$0.isEmpty }
     }
 
-    private static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
-        let range = NSRange(location: 0, length: (text as NSString).length)
-        return regex.firstMatch(in: text, options: [], range: range) != nil
-    }
-
     private static func parseDigits(_ text: String) -> UInt64? {
         UInt64(text.replacingOccurrences(of: ",", with: ""))
     }
@@ -166,7 +385,7 @@ nonisolated enum CleanupV3ITN {
     }
 
     private static func isDigitString(_ words: [String]) -> Bool {
-        words.count >= 2 && words.allSatisfy { isDigitWord($0) || matches(digitRegex, $0) }
+        words.count >= 2 && words.allSatisfy { isDigitWord($0) || isSingleDigit($0) }
     }
 
     private static func digitString(_ words: [String]) -> String {
@@ -182,7 +401,7 @@ nonisolated enum CleanupV3ITN {
 
     private static func intWords(_ words: [String]) -> UInt64? {
         guard !words.isEmpty else { return nil }
-        if words.count == 1 && matches(integerRegex, words[0]) {
+        if words.count == 1 && isGroupedOrPlainInteger(words[0]) {
             return parseDigits(words[0])
         }
         if isDigitString(words) {
@@ -198,7 +417,7 @@ nonisolated enum CleanupV3ITN {
                 guard any, last == .hundred || last == .scale else { return nil }
                 continue
             }
-            if matches(digitsRegex, word) {
+            if isAllDigits(word) {
                 guard last == nil, let parsed = UInt64(word) else { return nil }
                 current = parsed
                 last = .num
@@ -252,7 +471,7 @@ nonisolated enum CleanupV3ITN {
 
     private static func numberValue(_ words: [String]) -> ParsedNumber? {
         guard !words.isEmpty else { return nil }
-        if words.count == 1 && matches(decimalRegex, words[0]) {
+        if words.count == 1 && isDecimal(words[0]) {
             return ParsedNumber(whole: nil, written: words[0].replacingOccurrences(of: ",", with: ""))
         }
         if let point = words.firstIndex(of: "point") {
@@ -270,7 +489,7 @@ nonisolated enum CleanupV3ITN {
             for word in right {
                 if let digit = digitWord(word) {
                     fraction.append(String(digit))
-                } else if matches(digitsRegex, word) {
+                } else if isAllDigits(word) {
                     fraction.append(word)
                 } else {
                     return nil
@@ -382,7 +601,7 @@ nonisolated enum CleanupV3ITN {
         let count = normalized.count
         guard count > 0 else { return nil }
 
-        if count == 1 && matches(writtenRegex, normalized[0]) {
+        if count == 1 && isWritten(normalized[0]) {
             return tokens.first(where: { !norm($0).isEmpty }) ?? tokens[0]
         }
         if count >= 4 && (normalized[count - 1] == "cent" || normalized[count - 1] == "cents") {
@@ -418,11 +637,19 @@ nonisolated enum CleanupV3ITN {
                 return "\(ordinal.value)\(ordinal.suffix)"
             }
             if let prefix = intWords(Array(normalized[..<(count - 1)])) {
-                let (sum, overflow) = prefix.addingReportingOverflow(ordinal.value)
-                if !overflow {
-                    // Suffix recomputed from the SUM, not the last word:
-                    // "...ten third" sums to 113 → "113th", never "113rd".
-                    return "\(sum)\(Self.ordinalSuffix(for: sum))"
+                // Reject non-compound combinations like "one second" or "five first"
+                // while preserving "twenty first" (21st), "one hundred and first" (101st),
+                // "one hundred eleventh" (111th), and "one hundred ten third" (113th).
+                let validPrefix = ordinal.value < 10
+                    ? (prefix >= 20 && prefix % 10 == 0)
+                    : (prefix >= 100 && prefix % 100 == 0)
+                if validPrefix {
+                    let (sum, overflow) = prefix.addingReportingOverflow(ordinal.value)
+                    if !overflow {
+                        // Suffix recomputed from the SUM, not the last word:
+                        // "...ten third" sums to 113 → "113th", never "113rd".
+                        return "\(sum)\(Self.ordinalSuffix(for: sum))"
+                    }
                 }
             }
         }
@@ -436,7 +663,7 @@ nonisolated enum CleanupV3ITN {
         }
         if count >= 3 && normalized[count - 2] == "oh" {
             let last = normalized[count - 1]
-            let digit: UInt64? = digitWord(last) ?? (matches(digitRegex, last) ? UInt64(last) : nil)
+            let digit: UInt64? = digitWord(last) ?? (isSingleDigit(last) ? UInt64(last) : nil)
             if let prefix = intWords(Array(normalized[..<(count - 2)])),
                let digit,
                (10...99).contains(prefix) {
@@ -532,12 +759,9 @@ nonisolated enum CleanupV3ITN {
         let joined = symbolJoin(normalized)
         let hasScheme = joined.hasPrefix("http://") || joined.hasPrefix("https://") || joined.hasPrefix("www.")
         let host = String(joined.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
-        let nsHost = host as NSString
         let bare: Bool
-        if let match = hostTLDRegex.firstMatch(in: host, options: [], range: NSRange(location: 0, length: nsHost.length)),
-           let tldRange = Range(match.range(at: 1), in: host) {
-            let tld = String(host[tldRange])
-            bare = webTLDs.contains(tld) && (joined.contains("/") || normalized.contains("dot"))
+        if let tld = extractHostTLD(host) {
+            bare = webTLDs.contains(String(tld)) && (joined.contains("/") || normalized.contains("dot"))
         } else {
             bare = false
         }
@@ -549,9 +773,9 @@ nonisolated enum CleanupV3ITN {
         guard !normalized.isEmpty else { return nil }
         if normalized.contains(where: { symbolsTable[$0] != nil || $0 == "forward" }) {
             let joined = symbolJoin(normalized)
-            return matches(codeMarkRegex, joined) ? joined : nil
+            return hasCodeMark(joined) ? joined : nil
         }
-        if (2...6).contains(normalized.count) && normalized.allSatisfy({ matches(identifierRegex, $0) }) {
+        if (2...6).contains(normalized.count) && normalized.allSatisfy(isIdentifier) {
             var out = normalized[0]
             for word in normalized.dropFirst() {
                 if let first = word.first {
@@ -579,22 +803,31 @@ nonisolated enum CleanupV3ITN {
         var cores = tokens
         var lead = ""
         let first = cores[0]
-        let nsFirst = first as NSString
-        if let found = leadRegex.firstMatch(in: first, options: [], range: NSRange(location: 0, length: nsFirst.length)),
-           found.range.length < nsFirst.length,
-           let range = Range(found.range, in: first) {
-            lead = String(first[range])
-            cores[0] = String(first[range.upperBound...])
+        let firstScalars = first.unicodeScalars
+        var leadEnd = firstScalars.startIndex
+        while leadEnd < firstScalars.endIndex && leadWrapScalars.contains(firstScalars[leadEnd]) {
+            leadEnd = firstScalars.index(after: leadEnd)
+        }
+        if leadEnd > firstScalars.startIndex && leadEnd < firstScalars.endIndex {
+            lead = String(firstScalars[..<leadEnd])
+            cores[0] = String(firstScalars[leadEnd...])
         }
         let lastIndex = cores.count - 1
         let last = cores[lastIndex]
-        let nsLast = last as NSString
+        let lastScalars = last.unicodeScalars
+        var trailStart = lastScalars.endIndex
+        while trailStart > lastScalars.startIndex {
+            let prev = lastScalars.index(before: trailStart)
+            if trailWrapScalars.contains(lastScalars[prev]) {
+                trailStart = prev
+            } else {
+                break
+            }
+        }
         var trail = ""
-        if let found = trailRegex.firstMatch(in: last, options: [], range: NSRange(location: 0, length: nsLast.length)),
-           found.range.length < nsLast.length,
-           let range = Range(found.range, in: last) {
-            trail = String(last[range])
-            cores[lastIndex] = String(last[..<range.lowerBound])
+        if trailStart < lastScalars.endIndex && trailStart > lastScalars.startIndex {
+            trail = String(lastScalars[trailStart...])
+            cores[lastIndex] = String(lastScalars[..<trailStart])
         }
         return format(kind, tokens: cores).map { "\(lead)\($0)\(trail)" }
     }

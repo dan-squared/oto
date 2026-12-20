@@ -261,14 +261,21 @@ struct IntelligencePane: View {
 
     // MARK: - Transforms
 
+    private func presetDisplayName(_ preset: TransformPreset) -> String {
+        guard preset == .custom else { return preset.displayName }
+        let trimmed = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Custom" : trimmed
+    }
+
     private func transformRow(for preset: TransformPreset) -> some View {
         let kind = shortcuts.kind(for: preset)
         let isRecording = recording == preset
         let othersRecording = recording != nil && !isRecording
+        let label = presetDisplayName(preset)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(preset.displayName)
+                    Text(label)
                         .font(.system(size: 13, weight: .medium))
                     Text(preset.tagline)
                         .font(.system(size: 11.5))
@@ -279,7 +286,7 @@ struct IntelligencePane: View {
                     chips: KeyNames.chips(for: kind),
                     isRecording: false,
                     active: recording == preset,
-                    recordLabel: "\(preset.displayName) shortcut, \(transformShortcutLabel(kind: kind)). Activate to record a new shortcut.",
+                    recordLabel: "\(label) shortcut, \(transformShortcutLabel(kind: kind)). Activate to record a new shortcut.",
                     onRecord: {
                         transforms.stop()
                         acceptedRecording = nil

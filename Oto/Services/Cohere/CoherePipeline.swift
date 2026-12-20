@@ -87,21 +87,29 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
     /// Prefix-stable cache for streaming growth: when a new call's audio
     /// extends the previous call's audio unchanged, every frame whose
     /// window lies entirely in the (left-pad + audio) region produces the
-    /// identical power/mel values, so only the tail frames re-run FFT +
-    /// SGEMM. Log + CMVN still recompute over the full window (their
-    /// statistics depend on the whole window), keeping output
-    /// bit-identical to a cold compute. Guarded by `incrementalLock`
-    /// (held for the whole compute; mel calls are CPU-bound anyway).
+    /// identical power/mel/log values, so only the tail frames re-run
+    /// preemphasis + FFT + SGEMM + log. Two-pass CMVN (`ddof=1`) still writes
+    /// directly over the full valid range into the caller's destination,
+    /// keeping output bit-identical to a cold compute while avoiding
+    /// intermediate allocations and copies. Guarded by `incrementalLock`.
     private struct IncrementalMelCache {
         var audio: [Float]
-        /// Post-SGEMM, pre-log mel, row-major `[nMels, nFrames]`.
-        var melFlat: [Float]
-        var nFrames: Int
+        var streamToken: UInt64?
+        var sampleCount: Int
+        /// Post-log mel, row-major `[nMels, capacityFrames]`.
+        var postLogMel: [Float]
+        var capacityFrames: Int
         var stableFrames: Int
     }
 
     private let incrementalLock = NSLock()
     private var incrementalCache: IncrementalMelCache?
+    private var scratchRealp: [Float] = []
+    private var scratchImagp: [Float] = []
+    private var scratchWindowed: [Float] = []
+    private var scratchTailPowerFrames: [Float] = []
+    private var scratchTailMel: [Float] = []
+    private var scratchPreemphTail: [Float] = []
 
     public init(config: Config = Config()) {
         self.config = config
@@ -144,6 +152,12 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
     public func clearCache() {
         incrementalLock.lock()
         incrementalCache = nil
+        scratchRealp.removeAll(keepingCapacity: false)
+        scratchImagp.removeAll(keepingCapacity: false)
+        scratchWindowed.removeAll(keepingCapacity: false)
+        scratchTailPowerFrames.removeAll(keepingCapacity: false)
+        scratchTailMel.removeAll(keepingCapacity: false)
+        scratchPreemphTail.removeAll(keepingCapacity: false)
         incrementalLock.unlock()
     }
 
@@ -155,161 +169,258 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
     }
 
     public func compute(audio: [Float]) -> Output {
-        let raw = computeFlatRaw(audio: audio)
-        var mel = [[Float]](repeating: [], count: config.nMels)
-        for m in 0..<config.nMels {
-            let base = m * raw.nFrames
-            mel[m] = Array(raw.melFlat[base..<(base + raw.nFrames)])
+        let padSize = nFFT / 2
+        let nFrames = 1 + (audio.count + 2 * padSize - nFFT) / config.hopLength
+        let nMels = config.nMels
+        var melFlat = [Float](repeating: 0, count: nMels * nFrames)
+        let validFrames = melFlat.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return 0 }
+            return computeInto(audio: audio, streamToken: nil, targetFrames: nFrames, destination: base)
         }
-        return Output(mel: mel, validFrames: raw.validFrames)
+        var mel = [[Float]](repeating: [], count: nMels)
+        for m in 0..<nMels {
+            let base = m * nFrames
+            mel[m] = Array(melFlat[base..<(base + nFrames)])
+        }
+        return Output(mel: mel, validFrames: validFrames)
     }
 
     /// Flat row-major `[nMels, fixedFrames]` mel directly padded/truncated for
     /// the encoder's fixed input. Equivalent to `compute` + `padOrTruncate`
     /// without the intermediate `[[Float]]` rows.
     public func computePaddedFlat(
-        audio: [Float], fixedFrames: Int = 3_500
+        audio: [Float],
+        streamToken: UInt64? = nil,
+        fixedFrames: Int = 3_500
     ) -> (mel: [Float], featureLength: Int) {
-        let raw = computeFlatRaw(audio: audio)
-        let nMels = config.nMels
-        let nFrames = raw.nFrames
-        let featureLength = min(raw.validFrames, fixedFrames)
-        if nFrames == fixedFrames {
-            return (raw.melFlat, featureLength)
-        }
-        if nFrames > fixedFrames {
-            var out = [Float](repeating: 0, count: nMels * fixedFrames)
-            raw.melFlat.withUnsafeBufferPointer { src in
-                out.withUnsafeMutableBufferPointer { dst in
-                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
-                    for m in 0..<nMels {
-                        d.advanced(by: m * fixedFrames).update(
-                            from: s.advanced(by: m * nFrames), count: fixedFrames)
-                    }
-                }
-            }
-            return (out, featureLength)
-        }
-        var out = [Float](repeating: 0, count: nMels * fixedFrames)
-        raw.melFlat.withUnsafeBufferPointer { src in
-            out.withUnsafeMutableBufferPointer { dst in
-                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
-                for m in 0..<nMels {
-                    d.advanced(by: m * fixedFrames).update(
-                        from: s.advanced(by: m * nFrames), count: nFrames)
-                }
-            }
+        var out = [Float](repeating: 0, count: config.nMels * fixedFrames)
+        let featureLength = out.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return 0 }
+            return computeInto(
+                audio: audio,
+                streamToken: streamToken,
+                targetFrames: fixedFrames,
+                destination: base
+            )
         }
         return (out, featureLength)
     }
 
-    /// Shared implementation: STFT → mel filterbank → log → CMVN on one flat
-    /// row-major `[nMels, nFrames]` buffer.
-    private func computeFlatRaw(
-        audio: [Float]
-    ) -> (melFlat: [Float], nFrames: Int, validFrames: Int) {
+    /// Writes normalized CMVN `[nMels, fixedFrames]` row-major mel directly
+    /// into `destination` (must hold at least `config.nMels * fixedFrames`
+    /// `Float` elements), avoiding an intermediate allocation and copy.
+    public func computePaddedInto(
+        audio: [Float],
+        streamToken: UInt64? = nil,
+        fixedFrames: Int = 3_500,
+        destination: UnsafeMutablePointer<Float>
+    ) -> Int {
+        computeInto(
+            audio: audio,
+            streamToken: streamToken,
+            targetFrames: fixedFrames,
+            destination: destination
+        )
+    }
+
+    /// Shared incremental implementation: caches post-log mel `[nMels, capacityFrames]`
+    /// and only runs preemphasis + FFT + SGEMM + log on `reuseFrames..<activeFrames`
+    /// (skipping discarded trailing frames `activeFrames..<targetFrames`).
+    /// Two-pass CMVN (`ddof=1`) writes directly into `destination`.
+    private func computeInto(
+        audio: [Float],
+        streamToken: UInt64?,
+        targetFrames: Int,
+        destination: UnsafeMutablePointer<Float>
+    ) -> Int {
         incrementalLock.lock()
         defer { incrementalLock.unlock() }
+
+        let nMels = config.nMels
         let sampleCount = audio.count
         let validFrames = validFrameCount(forSamples: sampleCount)
+        let activeFrames = min(validFrames, targetFrames)
+        guard activeFrames > 0, targetFrames > 0 else {
+            if nMels > 0, targetFrames > 0 {
+                memset(destination, 0, nMels * targetFrames * MemoryLayout<Float>.size)
+            }
+            return 0
+        }
 
-        // center=True, constant padding, with vectorized preemphasis (`vDSP_vsma`).
         let padSize = nFFT / 2
-        var padded = [Float](repeating: 0, count: sampleCount + 2 * padSize)
-        let doPreemph = config.preemph != 0 && sampleCount > 1
-        audio.withUnsafeBufferPointer { src in
-            padded.withUnsafeMutableBufferPointer { dst in
-                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
-                let base = d.advanced(by: padSize)
-                if doPreemph {
-                    base[0] = s[0]
-                    var negPre = -config.preemph
-                    vDSP_vsma(
-                        s, 1, &negPre,
-                        s.advanced(by: 1), 1,
-                        base.advanced(by: 1), 1,
-                        vDSP_Length(sampleCount - 1)
-                    )
-                } else {
-                    base.update(from: s, count: sampleCount)
+        let nBins = nFFT / 2 + 1
+
+        // Incremental prefix hit: O(1) via `streamToken` when supplied by an
+        // append-only caller, otherwise fast `memcmp` prefix check.
+        var cacheOpt = incrementalCache
+        incrementalCache = nil
+        var reuseFrames = 0
+        if let cache = cacheOpt {
+            if let token = streamToken {
+                if cache.streamToken == token, sampleCount >= cache.sampleCount {
+                    reuseFrames = min(cache.stableFrames, activeFrames)
+                }
+            } else if cache.streamToken == nil, !cache.audio.isEmpty, sampleCount >= cache.audio.count {
+                let prefixBytes = cache.audio.count * MemoryLayout<Float>.size
+                let matches = audio.withUnsafeBufferPointer { aBuf in
+                    cache.audio.withUnsafeBufferPointer { cBuf in
+                        guard let a = aBuf.baseAddress, let c = cBuf.baseAddress else { return false }
+                        return memcmp(a, c, prefixBytes) == 0
+                    }
+                }
+                if matches {
+                    reuseFrames = min(cache.stableFrames, activeFrames)
                 }
             }
         }
 
-        let nFrames = 1 + (padded.count - nFFT) / config.hopLength
-        let nBins = nFFT / 2 + 1
-
-        // Incremental reuse: identical audio prefix ⇒ identical stable
-        // frames (see IncrementalMelCache). Only tail frames recompute.
-        var reuseFrames = 0
-        var cachedMelFlat: [Float]?
-        var cachedNFrames = 0
-        if let cache = incrementalCache, sampleCount >= cache.audio.count,
-           !cache.audio.isEmpty, audio.starts(with: cache.audio)
+        // Reuse the cached post-log mel buffer in-place (refcount == 1 after
+        // clearing `incrementalCache`) to eliminate per-poll allocations.
+        let desiredCap = max(activeFrames, targetFrames)
+        var postLogMel: [Float]
+        var capacityFrames: Int
+        if reuseFrames > 0, var existing = cacheOpt {
+            if existing.capacityFrames >= activeFrames {
+                capacityFrames = existing.capacityFrames
+                postLogMel = existing.postLogMel
+                existing.postLogMel = []
+            } else {
+                capacityFrames = desiredCap
+                var grown = [Float](repeating: 0, count: nMels * capacityFrames)
+                existing.postLogMel.withUnsafeBufferPointer { src in
+                    grown.withUnsafeMutableBufferPointer { dst in
+                        guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                        for m in 0..<nMels {
+                            d.advanced(by: m * capacityFrames).update(
+                                from: s.advanced(by: m * existing.capacityFrames),
+                                count: reuseFrames
+                            )
+                        }
+                    }
+                }
+                postLogMel = grown
+            }
+            cacheOpt = nil
+        } else if var existing = cacheOpt,
+                  existing.capacityFrames >= desiredCap,
+                  existing.postLogMel.count >= nMels * existing.capacityFrames
         {
-            reuseFrames = min(cache.stableFrames, nFrames)
-            cachedMelFlat = cache.melFlat
-            cachedNFrames = cache.nFrames
+            reuseFrames = 0
+            capacityFrames = existing.capacityFrames
+            postLogMel = existing.postLogMel
+            existing.postLogMel = []
+            cacheOpt = nil
+        } else {
+            reuseFrames = 0
+            capacityFrames = desiredCap
+            postLogMel = [Float](repeating: 0, count: nMels * capacityFrames)
+            cacheOpt = nil
         }
 
-        // Store power spectrum in contiguous row-major `[nFrames, nBins]` so
-        // each FFT frame writes sequentially into L1 cache (eliminating the
-        // 14 KB column-stride thrash of `[nBins, nFrames]`).
-        var powerFrames = [Float](repeating: 0, count: nFrames * nBins)
+        let tailFrames = activeFrames - reuseFrames
+        if tailFrames > 0 {
+            let paddedStart = reuseFrames * config.hopLength
+            let paddedEnd = (activeFrames - 1) * config.hopLength + nFFT
+            let paddedTailCount = paddedEnd - paddedStart
+            if scratchPreemphTail.count < paddedTailCount {
+                scratchPreemphTail = [Float](repeating: 0, count: paddedTailCount)
+            }
 
-        let halfN = nFFT / 2
-        var realp = [Float](repeating: 0, count: halfN)
-        var imagp = [Float](repeating: 0, count: halfN)
-        var windowed = [Float](repeating: 0, count: nFFT)
-        let halfPower = config.magPower / 2
-        let isDefaultPower = (halfPower == 1)
+            let doPreemph = config.preemph != 0 && sampleCount > 1
+            let sStart = max(0, paddedStart - padSize)
+            let sEnd = min(sampleCount, paddedEnd - padSize)
+            audio.withUnsafeBufferPointer { src in
+                scratchPreemphTail.withUnsafeMutableBufferPointer { dst in
+                    guard let d = dst.baseAddress else { return }
+                    memset(d, 0, paddedTailCount * MemoryLayout<Float>.size)
+                    guard let s = src.baseAddress, sStart < sEnd else { return }
+                    if doPreemph {
+                        var negPre = -config.preemph
+                        if sStart == 0 {
+                            let baseOffset = padSize - paddedStart
+                            d[baseOffset] = s[0]
+                            if sEnd > 1 {
+                                vDSP_vsma(
+                                    s, 1, &negPre,
+                                    s.advanced(by: 1), 1,
+                                    d.advanced(by: baseOffset + 1), 1,
+                                    vDSP_Length(sEnd - 1)
+                                )
+                            }
+                        } else {
+                            let dstOffset = sStart + padSize - paddedStart
+                            vDSP_vsma(
+                                s.advanced(by: sStart - 1), 1, &negPre,
+                                s.advanced(by: sStart), 1,
+                                d.advanced(by: dstOffset), 1,
+                                vDSP_Length(sEnd - sStart)
+                            )
+                        }
+                    } else {
+                        let dstOffset = sStart + padSize - paddedStart
+                        d.advanced(by: dstOffset).update(from: s.advanced(by: sStart), count: sEnd - sStart)
+                    }
+                }
+            }
 
-        padded.withUnsafeBufferPointer { paddedBuf in
-            paddedWindow.withUnsafeBufferPointer { winBuf in
-                windowed.withUnsafeMutableBufferPointer { wBuf in
-                    realp.withUnsafeMutableBufferPointer { rBuf in
-                        imagp.withUnsafeMutableBufferPointer { iBuf in
-                            powerFrames.withUnsafeMutableBufferPointer { pBuf in
-                                guard let paddedBase = paddedBuf.baseAddress,
-                                      let winBase = winBuf.baseAddress,
-                                      let wBase = wBuf.baseAddress,
-                                      let rBase = rBuf.baseAddress,
-                                      let iBase = iBuf.baseAddress,
-                                      let pBase = pBuf.baseAddress
-                                else { return }
+            let halfN = nFFT / 2
+            if scratchRealp.count < halfN { scratchRealp = [Float](repeating: 0, count: halfN) }
+            if scratchImagp.count < halfN { scratchImagp = [Float](repeating: 0, count: halfN) }
+            if scratchWindowed.count < nFFT { scratchWindowed = [Float](repeating: 0, count: nFFT) }
+            let neededPower = tailFrames * nBins
+            if scratchTailPowerFrames.count < neededPower {
+                scratchTailPowerFrames = [Float](repeating: 0, count: neededPower)
+            }
+            let halfPower = config.magPower / 2
+            let isDefaultPower = (halfPower == 1)
 
-                                var split = DSPSplitComplex(realp: rBase, imagp: iBase)
-                                let nFFTLen = vDSP_Length(nFFT)
-                                let halfNLen = vDSP_Length(halfN)
-                                let interiorLen = vDSP_Length(halfN - 1)
+            scratchPreemphTail.withUnsafeBufferPointer { paddedBuf in
+                paddedWindow.withUnsafeBufferPointer { winBuf in
+                    scratchWindowed.withUnsafeMutableBufferPointer { wBuf in
+                        scratchRealp.withUnsafeMutableBufferPointer { rBuf in
+                            scratchImagp.withUnsafeMutableBufferPointer { iBuf in
+                                scratchTailPowerFrames.withUnsafeMutableBufferPointer { pBuf in
+                                    guard let paddedBase = paddedBuf.baseAddress,
+                                          let winBase = winBuf.baseAddress,
+                                          let wBase = wBuf.baseAddress,
+                                          let rBase = rBuf.baseAddress,
+                                          let iBase = iBuf.baseAddress,
+                                          let pBase = pBuf.baseAddress
+                                    else { return }
 
-                                wBase.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { cbuf in
-                                    for frame in reuseFrames..<nFrames {
-                                        let start = frame * config.hopLength
-                                        vDSP_vmul(paddedBase.advanced(by: start), 1, winBase, 1, wBase, 1, nFFTLen)
-                                        vDSP_ctoz(cbuf, 2, &split, 1, halfNLen)
-                                        fftSetup.forward(input: split, output: &split)
+                                    var split = DSPSplitComplex(realp: rBase, imagp: iBase)
+                                    let nFFTLen = vDSP_Length(nFFT)
+                                    let halfNLen = vDSP_Length(halfN)
+                                    let interiorLen = vDSP_Length(halfN - 1)
 
-                                        // vDSP packed: rBase[0] = DC, iBase[0] = Nyquist.
-                                        // 0.5 scale is already folded into `paddedWindow`.
-                                        let dst = pBase.advanced(by: frame * nBins)
-                                        let dcSq = rBase[0] * rBase[0]
-                                        let nySq = iBase[0] * iBase[0]
-                                        if isDefaultPower {
-                                            dst[0] = dcSq
-                                            dst[nBins - 1] = nySq
-                                            var interiorSplit = DSPSplitComplex(
-                                                realp: rBase.advanced(by: 1),
-                                                imagp: iBase.advanced(by: 1)
-                                            )
-                                            vDSP_zvmags(&interiorSplit, 1, dst.advanced(by: 1), 1, interiorLen)
-                                        } else {
-                                            dst[0] = pow(dcSq, halfPower)
-                                            dst[nBins - 1] = pow(nySq, halfPower)
-                                            for k in 1..<halfN {
-                                                let r = rBase[k]
-                                                let im = iBase[k]
-                                                dst[k] = pow(r * r + im * im, halfPower)
+                                    wBase.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { cbuf in
+                                        for t in 0..<tailFrames {
+                                            let start = t * config.hopLength
+                                            vDSP_vmul(paddedBase.advanced(by: start), 1, winBase, 1, wBase, 1, nFFTLen)
+                                            vDSP_ctoz(cbuf, 2, &split, 1, halfNLen)
+                                            fftSetup.forward(input: split, output: &split)
+
+                                            // vDSP packed: rBase[0] = DC, iBase[0] = Nyquist.
+                                            // 0.5 scale is already folded into `paddedWindow`.
+                                            let dst = pBase.advanced(by: t * nBins)
+                                            let dcSq = rBase[0] * rBase[0]
+                                            let nySq = iBase[0] * iBase[0]
+                                            if isDefaultPower {
+                                                dst[0] = dcSq
+                                                dst[nBins - 1] = nySq
+                                                var interiorSplit = DSPSplitComplex(
+                                                    realp: rBase.advanced(by: 1),
+                                                    imagp: iBase.advanced(by: 1)
+                                                )
+                                                vDSP_zvmags(&interiorSplit, 1, dst.advanced(by: 1), 1, interiorLen)
+                                            } else {
+                                                dst[0] = pow(dcSq, halfPower)
+                                                dst[nBins - 1] = pow(nySq, halfPower)
+                                                for k in 1..<halfN {
+                                                    let r = rBase[k]
+                                                    let im = iBase[k]
+                                                    dst[k] = pow(r * r + im * im, halfPower)
+                                                }
                                             }
                                         }
                                     }
@@ -319,100 +430,103 @@ nonisolated public final class CohereMelSpectrogram: @unchecked Sendable {
                     }
                 }
             }
-        }
 
-        // Mel filterbank via BLAS SGEMM: `[nMels, nBins] x [nFrames, nBins]^T -> [nMels, nFrames]`.
-        // With an incremental prefix hit, copy the stable columns and run
-        // SGEMM only for the tail columns (same per-frame math ⇒ identical
-        // values). Log + CMVN below still cover the full window.
-        var melFlat = [Float](repeating: 0, count: config.nMels * nFrames)
-        if reuseFrames > 0, let cachedMelFlat {
-            cachedMelFlat.withUnsafeBufferPointer { src in
-                melFlat.withUnsafeMutableBufferPointer { dst in
-                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
-                    for m in 0..<config.nMels {
-                        d.advanced(by: m * nFrames).update(
-                            from: s.advanced(by: m * cachedNFrames), count: reuseFrames)
-                    }
-                }
+            // Mel filterbank via BLAS SGEMM into contiguous L1-friendly scratch
+            // `[nMels, tailFrames]`, followed by a single vectorized guard +
+            // natural log pass and row-wise scatter into `postLogMel`.
+            let neededTailMel = nMels * tailFrames
+            if scratchTailMel.count < neededTailMel {
+                scratchTailMel = [Float](repeating: 0, count: neededTailMel)
             }
-        }
-        let tailFrames = nFrames - reuseFrames
-        if tailFrames > 0 {
+            var logGuard = config.logZeroGuard
+            var tailTotal32 = Int32(neededTailMel)
+            let tailTotalVDSP = vDSP_Length(neededTailMel)
             melFilterFlat.withUnsafeBufferPointer { fBuf in
-                powerFrames.withUnsafeBufferPointer { pBuf in
-                    melFlat.withUnsafeMutableBufferPointer { mBuf in
-                        guard let fBase = fBuf.baseAddress,
-                              let pBase = pBuf.baseAddress,
-                              let mBase = mBuf.baseAddress
-                        else { return }
-                        cblas_sgemm(
-                            CblasRowMajor,
-                            CblasNoTrans,
-                            CblasTrans,
-                            Int32(config.nMels),
-                            Int32(tailFrames),
-                            Int32(nBins),
-                            1.0,
-                            fBase, Int32(nBins),
-                            pBase.advanced(by: reuseFrames * nBins), Int32(nBins),
-                            0.0,
-                            mBase.advanced(by: reuseFrames), Int32(nFrames)
-                        )
+                scratchTailPowerFrames.withUnsafeBufferPointer { pBuf in
+                    scratchTailMel.withUnsafeMutableBufferPointer { tBuf in
+                        postLogMel.withUnsafeMutableBufferPointer { mBuf in
+                            guard let fBase = fBuf.baseAddress,
+                                  let pBase = pBuf.baseAddress,
+                                  let tBase = tBuf.baseAddress,
+                                  let mBase = mBuf.baseAddress
+                            else { return }
+                            cblas_sgemm(
+                                CblasRowMajor,
+                                CblasNoTrans,
+                                CblasTrans,
+                                Int32(nMels),
+                                Int32(tailFrames),
+                                Int32(nBins),
+                                1.0,
+                                fBase, Int32(nBins),
+                                pBase, Int32(nBins),
+                                0.0,
+                                tBase, Int32(tailFrames)
+                            )
+                            vDSP_vsadd(tBase, 1, &logGuard, tBase, 1, tailTotalVDSP)
+                            vvlogf(tBase, tBase, &tailTotal32)
+                            for m in 0..<nMels {
+                                mBase.advanced(by: m * capacityFrames + reuseFrames).update(
+                                    from: tBase.advanced(by: m * tailFrames),
+                                    count: tailFrames
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Save the pre-log prefix for the next (grown) call. Array COW
-        // keeps this snapshot intact when the log pass mutates `melFlat`.
+        // Two-pass per-feature CMVN (ddof=1) directly from immutable
+        // post-log cache into `destination`, plus zero-fill of invalid tail.
+        postLogMel.withUnsafeBufferPointer { srcBuf in
+            guard let srcBase = srcBuf.baseAddress else { return }
+            if activeFrames > 1 {
+                let vfLen = vDSP_Length(activeFrames)
+                let ddofScale = Float(activeFrames) / Float(activeFrames - 1)
+                let eps = config.cmvnEpsilon
+                for m in 0..<nMels {
+                    let srcRow = srcBase.advanced(by: m * capacityFrames)
+                    let dstRow = destination.advanced(by: m * targetFrames)
+                    var mean: Float = 0
+                    vDSP_meanv(srcRow, 1, &mean, vfLen)
+                    var negMean = -mean
+                    vDSP_vsadd(srcRow, 1, &negMean, dstRow, 1, vfLen)
+                    var meanSq: Float = 0
+                    vDSP_measqv(dstRow, 1, &meanSq, vfLen)
+                    var std = sqrt(meanSq * ddofScale)
+                    if !std.isFinite { std = 0.0 }
+                    var invDenom = 1.0 / (std + eps)
+                    vDSP_vsmul(dstRow, 1, &invDenom, dstRow, 1, vfLen)
+                }
+            } else {
+                for m in 0..<nMels {
+                    destination[m * targetFrames] = srcBase[m * capacityFrames]
+                }
+            }
+            if activeFrames < targetFrames {
+                let zeroBytes = (targetFrames - activeFrames) * MemoryLayout<Float>.size
+                for m in 0..<nMels {
+                    memset(destination.advanced(by: m * targetFrames + activeFrames), 0, zeroBytes)
+                }
+            }
+        }
+
         let stableFrames: Int
         if padSize + sampleCount >= nFFT {
-            stableFrames = min(nFrames, (padSize + sampleCount - nFFT) / config.hopLength + 1)
+            stableFrames = min(activeFrames, (padSize + sampleCount - nFFT) / config.hopLength + 1)
         } else {
             stableFrames = 0
         }
         incrementalCache = IncrementalMelCache(
-            audio: audio, melFlat: melFlat, nFrames: nFrames, stableFrames: stableFrames)
-
-        // Natural log with additive guard, in place.
-        var logGuard = config.logZeroGuard
-        var totalElements = Int32(melFlat.count)
-        melFlat.withUnsafeMutableBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            vDSP_vsadd(base, 1, &logGuard, base, 1, vDSP_Length(buf.count))
-            vvlogf(base, base, &totalElements)
-
-            // Vectorized per-feature CMVN (ddof=1) over valid frames.
-            if validFrames > 1 {
-                let vfLen = vDSP_Length(validFrames)
-                let ddofScale = Float(validFrames) / Float(validFrames - 1)
-                let eps = config.cmvnEpsilon
-                for m in 0..<config.nMels {
-                    let row = base.advanced(by: m * nFrames)
-                    var mean: Float = 0
-                    vDSP_meanv(row, 1, &mean, vfLen)
-                    var negMean = -mean
-                    vDSP_vsadd(row, 1, &negMean, row, 1, vfLen)
-                    var meanSq: Float = 0
-                    vDSP_measqv(row, 1, &meanSq, vfLen)
-                    var std = sqrt(meanSq * ddofScale)
-                    if !std.isFinite { std = 0.0 }
-                    var invDenom = 1.0 / (std + eps)
-                    vDSP_vsmul(row, 1, &invDenom, row, 1, vfLen)
-                }
-            }
-
-            // Zero invalid trailing frames.
-            if validFrames < nFrames {
-                let tailCount = nFrames - validFrames
-                for m in 0..<config.nMels {
-                    base.advanced(by: m * nFrames + validFrames).initialize(repeating: 0, count: tailCount)
-                }
-            }
-        }
-
-        return (melFlat, nFrames, validFrames)
+            audio: streamToken == nil ? audio : [],
+            streamToken: streamToken,
+            sampleCount: sampleCount,
+            postLogMel: postLogMel,
+            capacityFrames: capacityFrames,
+            stableFrames: stableFrames
+        )
+        return activeFrames
     }
 
     /// Pad or truncate mel to fixed frames for the encoder's fixed input.
@@ -571,28 +685,44 @@ public actor CoherePipeline {
             let mel: MLMultiArray
             let featLen: MLMultiArray
             let provider: MLDictionaryFeatureProvider
+            let generation: UInt64
         }
         private let lock = NSLock()
         private var available: [Slot] = []
+        private var generation: UInt64 = 0
 
         func acquire(nMels: Int, nFrames: Int) throws -> Slot {
+            let expectedShape: [NSNumber] = [1, NSNumber(value: nMels), NSNumber(value: nFrames)]
             lock.lock()
-            let reused = available.popLast()
+            let currentGen = generation
+            var reused: Slot?
+            while let candidate = available.popLast() {
+                if candidate.mel.shape == expectedShape {
+                    reused = candidate
+                    break
+                }
+            }
             lock.unlock()
-            if let reused { return reused }
-            let mel = try MLMultiArray(
-                shape: [1, NSNumber(value: nMels), NSNumber(value: nFrames)], dataType: .float32)
+            if let reused {
+                return Slot(
+                    mel: reused.mel,
+                    featLen: reused.featLen,
+                    provider: reused.provider,
+                    generation: currentGen
+                )
+            }
+            let mel = try MLMultiArray(shape: expectedShape, dataType: .float32)
             let featLen = try MLMultiArray(shape: [1], dataType: .int32)
             let provider = try MLDictionaryFeatureProvider(dictionary: [
                 "input_features": MLFeatureValue(multiArray: mel),
                 "feature_length": MLFeatureValue(multiArray: featLen),
             ])
-            return Slot(mel: mel, featLen: featLen, provider: provider)
+            return Slot(mel: mel, featLen: featLen, provider: provider, generation: currentGen)
         }
 
         func release(_ slot: Slot) {
             lock.lock()
-            if available.count < 2 {
+            if slot.generation == generation && available.count < 2 {
                 available.append(slot)
             }
             lock.unlock()
@@ -600,6 +730,7 @@ public actor CoherePipeline {
 
         func clear() {
             lock.lock()
+            generation &+= 1
             available.removeAll(keepingCapacity: false)
             lock.unlock()
         }
@@ -980,13 +1111,20 @@ public actor CoherePipeline {
         transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim,
         maxNewTokens: Int? = nil,
         repetitionPenalty: Float? = nil,
-        noRepeatNgram: Int? = nil
+        noRepeatNgram: Int? = nil,
+        streamToken: UInt64? = nil
     ) async throws -> TranscriptionResult {
         let settings = try WindowSettings(
             models: models, language: language, transcriptMode: transcriptMode,
             maxNewTokens: maxNewTokens, repetitionPenalty: repetitionPenalty, noRepeatNgram: noRepeatNgram)
         return try await Self.transcribeWindow(
-            audio: audio, models: models, settings: settings, melExtractor: melExtractor, label: nil)
+            audio: audio,
+            streamToken: streamToken,
+            models: models,
+            settings: settings,
+            melExtractor: melExtractor,
+            label: nil
+        )
     }
 
     /// Mel → encoder → cache-external decode → detokenize for one window of at
@@ -994,9 +1132,10 @@ public actor CoherePipeline {
     /// concurrent, go through here so they throw and log the same way. The
     /// actor's `CohereMelSpectrogram` is shared across windows (filterbank
     /// and FFT setup built once per pipeline; its incremental prefix cache
-    /// is lock-serialized inside `computeFlatRaw`).
+    /// is lock-serialized inside `computeInto`).
     private static func transcribeWindow(
         audio: [Float],
+        streamToken: UInt64? = nil,
         models: LoadedModels,
         settings: WindowSettings,
         melExtractor: CohereMelSpectrogram,
@@ -1008,19 +1147,19 @@ public actor CoherePipeline {
         // window nobody will read (key-up stopStreaming relies on this).
         try Task.checkCancellation()
 
-        // 1) Mel spectrogram + pad to 3500 (flat row-major, no [[Float]] rows)
-        let (paddedMelFlat, featureLength) = melExtractor.computePaddedFlat(
-            audio: audio, fixedFrames: 3_500)
-        guard featureLength > 0 else {
+        guard melExtractor.validFrameCount(forSamples: audio.count) > 0 else {
             throw CohereAsrError.invalidInput("Audio too short to extract mel features")
         }
-        try Task.checkCancellation()
 
-        // 2) Encoder
+        // 1+2) Mel spectrogram written directly into the pooled encoder input slot
         let enc0 = CFAbsoluteTimeGetCurrent()
         let (encoderHidden, encoderValid) = try await runEncoder(
-            paddedMelFlat: paddedMelFlat, featureLength: featureLength, encoder: models.encoder,
-            model: models.model)
+            audio: audio,
+            streamToken: streamToken,
+            melExtractor: melExtractor,
+            encoder: models.encoder,
+            model: models.model
+        )
         let encoderSecs = CFAbsoluteTimeGetCurrent() - enc0
         try Task.checkCancellation()
 
@@ -1481,7 +1620,11 @@ public actor CoherePipeline {
     // MARK: Encoder
 
     private static func runEncoder(
-        paddedMelFlat: [Float], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model
+        audio: [Float],
+        streamToken: UInt64?,
+        melExtractor: CohereMelSpectrogram,
+        encoder: MLModel,
+        model: CohereAsrConfig.Model
     ) async throws -> (hidden: MLMultiArray, encoderValidFrames: Int) {
         let nMels = CohereAsrConfig.numMelBins
         let nFrames = 3_500
@@ -1489,13 +1632,20 @@ public actor CoherePipeline {
         let slot = try encoderInputPool.acquire(nMels: nMels, nFrames: nFrames)
         defer { encoderInputPool.release(slot) }
 
+        var featureLength = 0
         slot.mel.withUnsafeMutableBytes { raw, _ in
-            guard let melPtr = raw.bindMemory(to: Float.self).baseAddress else { return }
-            paddedMelFlat.withUnsafeBufferPointer { src in
-                if let base = src.baseAddress {
-                    melPtr.update(from: base, count: nMels * nFrames)
-                }
-            }
+            guard raw.count >= nMels * nFrames * MemoryLayout<Float>.stride,
+                  let melPtr = raw.bindMemory(to: Float.self).baseAddress
+            else { return }
+            featureLength = melExtractor.computePaddedInto(
+                audio: audio,
+                streamToken: streamToken,
+                fixedFrames: nFrames,
+                destination: melPtr
+            )
+        }
+        guard featureLength > 0 else {
+            throw CohereAsrError.invalidInput("Audio too short to extract mel features")
         }
         slot.featLen[0] = NSNumber(value: featureLength)
 
@@ -1583,8 +1733,6 @@ public actor CoherePipeline {
         // rather than CPU outputBackings to avoid per-step ANE->CPU copies.
         let inputId = try MLMultiArray(shape: [1, 1], dataType: .int32)
         let positionId = try MLMultiArray(shape: [1, 1], dataType: .int32)
-        let inputIdPtr = inputId.dataPointer.bindMemory(to: Int32.self, capacity: 1)
-        let posIdPtr = positionId.dataPointer.bindMemory(to: Int32.self, capacity: 1)
         let inputIdVal = MLFeatureValue(multiArray: inputId)
         let positionIdVal = MLFeatureValue(multiArray: positionId)
         let encHiddenVal = MLFeatureValue(multiArray: encoderHidden)
@@ -1637,8 +1785,22 @@ public actor CoherePipeline {
             try Task.checkCancellation()
             if step < prompt.count { currentToken = prompt[step] }
 
-            inputIdPtr[0] = Int32(currentToken)
-            posIdPtr[0] = Int32(step)
+            let currentToken32 = Int32(currentToken)
+            let step32 = Int32(step)
+            inputId.withUnsafeMutableBytes { raw, _ in
+                if raw.count >= MemoryLayout<Int32>.stride,
+                   let ptr = raw.bindMemory(to: Int32.self).baseAddress
+                {
+                    ptr[0] = currentToken32
+                }
+            }
+            positionId.withUnsafeMutableBytes { raw, _ in
+                if raw.count >= MemoryLayout<Int32>.stride,
+                   let ptr = raw.bindMemory(to: Int32.self).baseAddress
+                {
+                    ptr[0] = step32
+                }
+            }
 
             if let mask = staticSelfMask {
                 // Slot `step` is written this step; every earlier slot is already open.
@@ -1708,16 +1870,18 @@ public actor CoherePipeline {
                 outputTokens.append(nextToken)
             }
 
-            for i in 0..<numLayers {
-                guard
-                    let kVal = out.featureValue(for: kOutNames[i]),
-                    let vVal = out.featureValue(for: vOutNames[i])
-                else {
-                    throw CohereAsrError.decodingFailed(
-                        "Missing updated cache for layer \(i)")
+            if step + 1 < effectiveMax {
+                for i in 0..<numLayers {
+                    guard
+                        let kVal = out.featureValue(for: kOutNames[i]),
+                        let vVal = out.featureValue(for: vOutNames[i])
+                    else {
+                        throw CohereAsrError.decodingFailed(
+                            "Missing updated cache for layer \(i)")
+                    }
+                    provider.set(kVal, for: kInNames[i])
+                    provider.set(vVal, for: vInNames[i])
                 }
-                provider.set(kVal, for: kInNames[i])
-                provider.set(vVal, for: vInNames[i])
             }
 
             currentToken = nextToken
@@ -1766,14 +1930,44 @@ public actor CoherePipeline {
     /// static-mask pre-fill and the per-step unmask all go through here).
     static func fill(_ mask: MLMultiArray, range: Range<Int>, with value: Float) {
         guard !range.isEmpty else { return }
+        let strideElem = isContiguous(mask) ? 1 : (mask.strides.last?.intValue ?? 0)
+        guard strideElem > 0 else {
+            for i in range {
+                mask[[0, 0, 0, NSNumber(value: i)] as [NSNumber]] = NSNumber(value: value)
+            }
+            return
+        }
+        let requiredElements = (range.upperBound - 1) * strideElem + 1
         switch mask.dataType {
         case .float32:
-            let ptr = mask.dataPointer.bindMemory(to: Float.self, capacity: range.upperBound)
-            for i in range { ptr[i] = value }
+            var wrote = false
+            mask.withUnsafeMutableBytes { raw, _ in
+                guard raw.count >= requiredElements * MemoryLayout<Float>.stride,
+                      let ptr = raw.bindMemory(to: Float.self).baseAddress
+                else { return }
+                for i in range { ptr[i * strideElem] = value }
+                wrote = true
+            }
+            if !wrote {
+                for i in range {
+                    mask[[0, 0, 0, NSNumber(value: i)] as [NSNumber]] = NSNumber(value: value)
+                }
+            }
         case .float16:
-            let ptr = mask.dataPointer.bindMemory(to: UInt16.self, capacity: range.upperBound)
             let bits = float16Bits(value)
-            for i in range { ptr[i] = bits }
+            var wrote = false
+            mask.withUnsafeMutableBytes { raw, _ in
+                guard raw.count >= requiredElements * MemoryLayout<UInt16>.stride,
+                      let ptr = raw.bindMemory(to: UInt16.self).baseAddress
+                else { return }
+                for i in range { ptr[i * strideElem] = bits }
+                wrote = true
+            }
+            if !wrote {
+                for i in range {
+                    mask[[0, 0, 0, NSNumber(value: i)] as [NSNumber]] = NSNumber(value: value)
+                }
+            }
         default:
             for i in range {
                 mask[[0, 0, 0, NSNumber(value: i)] as [NSNumber]] = NSNumber(value: value)
@@ -1822,12 +2016,15 @@ public actor CoherePipeline {
         let count = logits.count
         guard count > 0 else { return 0 }
         var bestIdx = 0
-        var bestVal = logits[0].floatValue
-        for i in 1..<count {
+        var bestVal: Float = .nan
+        var haveBest = false
+        for i in 0..<count {
             let v = logits[i].floatValue
-            if v > bestVal || bestVal.isNaN {
+            if v.isNaN { continue }
+            if !haveBest || v > bestVal {
                 bestVal = v
                 bestIdx = i
+                haveBest = true
             }
         }
         return bestIdx
@@ -2013,20 +2210,27 @@ public actor CoherePipeline {
 
     static func zeroFill(_ array: MLMultiArray) {
         let count = array.count
-        switch array.dataType {
-        case .float32:
-            let ptr = array.dataPointer.bindMemory(to: Float.self, capacity: count)
-            memset(ptr, 0, count * MemoryLayout<Float>.size)
-        case .float16:
-            let ptr = array.dataPointer.bindMemory(to: UInt16.self, capacity: count)
-            memset(ptr, 0, count * MemoryLayout<UInt16>.size)
-        case .int32:
-            let ptr = array.dataPointer.bindMemory(to: Int32.self, capacity: count)
-            memset(ptr, 0, count * MemoryLayout<Int32>.size)
-        default:
-            for i in 0..<count {
-                array[i] = NSNumber(value: 0)
+        guard count > 0 else { return }
+        if isContiguous(array) {
+            let elemSize: Int?
+            switch array.dataType {
+            case .float32, .int32: elemSize = 4
+            case .float16: elemSize = 2
+            default: elemSize = nil
             }
+            if let elemSize {
+                let needed = count * elemSize
+                var zeroed = false
+                array.withUnsafeMutableBytes { raw, _ in
+                    guard raw.count >= needed, let base = raw.baseAddress else { return }
+                    memset(base, 0, needed)
+                    zeroed = true
+                }
+                if zeroed { return }
+            }
+        }
+        for i in 0..<count {
+            array[i] = NSNumber(value: 0)
         }
     }
 

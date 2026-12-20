@@ -3,8 +3,10 @@
 //  Oto
 //
 //  First-run gate: versioned key, absent = show. Bumped versions re-show
-//  once (migration path for future onboarding content). Closing the window
-//  without Finish marks nothing — a red-close can never skip onboarding.
+//  once (migration path for future onboarding content). Since v1.1.2,
+//  dismissing via Escape or window close marks seen (in
+//  `OnboardingWindowController.windowWillClose`) so onboarding never re-pops
+//  on every launch; users can still re-run it explicitly or after a reset.
 //  `NoTargetModalSettings` precedent: the absent-key default is the
 //  teaching path.
 //

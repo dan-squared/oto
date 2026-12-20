@@ -126,22 +126,57 @@ nonisolated struct DictionaryRule: Sendable, Hashable, Codable, Identifiable {
         return "for \(InstalledApps.names(for: bundleIDs))"
     }
 
-    private static let whitespaceCollapseRegex = try! NSRegularExpression(pattern: "\\s+")
-
     /// Trim, collapse interior whitespace, NFC. The transcript is used as-is
     /// (renormalizing it would invalidate NSRange splicing), so rules store
     /// NFC and matching documents the residual NFD-miss edge.
     nonisolated static func normalizeSpoken(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let ns = trimmed as NSString
-        let collapsed = Self.whitespaceCollapseRegex.stringByReplacingMatches(
-            in: trimmed,
-            options: [],
-            range: NSRange(location: 0, length: ns.length),
-            withTemplate: " "
-        )
-        return collapsed.precomposedStringWithCanonicalMapping
+
+        var isASCII = true
+        for b in trimmed.utf8 where b >= 0x80 {
+            isASCII = false
+            break
+        }
+        if isASCII {
+            var out: [UInt8] = []
+            out.reserveCapacity(trimmed.utf8.count)
+            var inSpace = false
+            var sawCollapse = false
+            for b in trimmed.utf8 {
+                let isWS = b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+                if isWS {
+                    if !inSpace {
+                        out.append(0x20)
+                        inSpace = true
+                    } else {
+                        sawCollapse = true
+                    }
+                    if b != 0x20 { sawCollapse = true }
+                } else {
+                    out.append(b)
+                    inSpace = false
+                }
+            }
+            let collapsed = sawCollapse ? String(decoding: out, as: UTF8.self) : trimmed
+            return collapsed.precomposedStringWithCanonicalMapping
+        }
+
+        var out = ""
+        out.reserveCapacity(trimmed.count)
+        var inSpace = false
+        for ch in trimmed {
+            if ch.isWhitespace {
+                if !inSpace {
+                    out.append(" ")
+                    inSpace = true
+                }
+            } else {
+                out.append(ch)
+                inSpace = false
+            }
+        }
+        return out.precomposedStringWithCanonicalMapping
     }
 }
 
@@ -249,17 +284,44 @@ nonisolated func applyDictionaryRules(
     }
     guard !active.isEmpty, !text.isEmpty else { return text }
 
+    // Index ASCII-led rules by their first token so plain prose skips
+    // regex evaluation for rules whose leading token isn't present.
+    var rulesByFirstToken: [String: [Int]] = [:]
+    var unindexedIndices: [Int] = []
+    for (idx, rule) in active.enumerated() {
+        let normalized = DictionaryRule.normalizeSpoken(rule.spoken)
+        guard !normalized.isEmpty else { continue }
+        if let key = TranscriptPipeline.asciiLeadingWordKey(of: normalized) {
+            rulesByFirstToken[key, default: []].append(idx)
+        } else {
+            unindexedIndices.append(idx)
+        }
+    }
+    var candidateRuleIndices: [Int] = []
+    if !rulesByFirstToken.isEmpty {
+        let tokens = TranscriptPipeline.asciiWordTokens(in: text)
+        for token in tokens {
+            if let indices = rulesByFirstToken[token] {
+                candidateRuleIndices.append(contentsOf: indices)
+            }
+        }
+    }
+    if !unindexedIndices.isEmpty {
+        candidateRuleIndices.append(contentsOf: unindexedIndices)
+    }
+    guard !candidateRuleIndices.isEmpty else { return text }
+
     let nsText = text as NSString
     let fullRange = NSRange(location: 0, length: nsText.length)
 
     // Protected ranges: links (URLs, emails) + file paths (detector blind spot).
-    // Fast-skip NSDataDetector and pathRegex on plain prose that lacks any
-    // link/email/path trigger characters.
+    // Reuse TranscriptPipeline's tightened dot gate so sentences, decimals,
+    // versions, and abbreviations never pay for NSDataDetector.
     var protected: [NSRange] = []
-    let hasLinkMarker = text.utf8.contains { $0 == 0x40 }
+    let hasLinkMarker = text.utf8.contains(0x40)
         || text.contains("://")
         || text.contains("mailto:")
-        || text.utf8.contains { $0 == 0x2E }
+        || TranscriptPipeline.hasMidTokenDot(text)
     if hasLinkMarker {
         protected += DictionaryPatternCache.detector.withLock { detector in
             detector?.matches(in: text, options: [], range: fullRange).map(\.range) ?? []
@@ -277,7 +339,8 @@ nonisolated func applyDictionaryRules(
         let order: String
     }
     var candidates: [Candidate] = []
-    for rule in active {
+    for idx in candidateRuleIndices {
+        let rule = active[idx]
         guard let (_, regex) = DictionaryPatternCache.compiledRule(forSpoken: rule.spoken) else { continue }
         for match in regex.matches(in: text, options: [], range: fullRange) {
             let intersects = protected.contains { NSIntersectionRange($0, match.range).length > 0 }
@@ -310,7 +373,7 @@ nonisolated func applyDictionaryRules(
     }
 
     let result = NSMutableString(string: text)
-    for candidate in accepted.sorted(by: { $0.range.location > $1.range.location }) {
+    for candidate in accepted.reversed() {
         result.replaceCharacters(in: candidate.range, with: candidate.replacement)
     }
     return result as String
@@ -604,6 +667,7 @@ final class DictionaryStore {
             return report
         }
         var existingKeys = Set(rules.map { $0.duplicateKey() })
+        var existingIDs = Set(rules.map(\.id))
         var accepted: [DictionaryRule] = []
         for (offset, var rule) in file.rules.enumerated() {
             rule.spoken = DictionaryRule.normalizeSpoken(rule.spoken)
@@ -631,6 +695,16 @@ final class DictionaryStore {
                 report.rejected.append((row: offset + 1, reason: "Dictionary is full (500 rules)."))
                 continue
             }
+            if existingIDs.contains(rule.id) {
+                rule = DictionaryRule(
+                    id: UUID(),
+                    spoken: rule.spoken,
+                    replacement: rule.replacement,
+                    bundleIDs: rule.bundleIDs,
+                    isEnabled: rule.isEnabled
+                )
+            }
+            existingIDs.insert(rule.id)
             existingKeys.insert(rule.duplicateKey())
             accepted.append(rule)
         }

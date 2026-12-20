@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import zlib
 
@@ -199,7 +200,7 @@ nonisolated enum CleanupV3Archive {
                 throw ArchiveError.invalid("the archive is encrypted")
             }
             guard method == stored || method == deflated else {
-                throw ArchiveError.invalid("the archive is packed in a way Hex does not read")
+                throw ArchiveError.invalid("the archive is packed in a way Oto does not read")
             }
             guard !isDir || size == 0 else {
                 throw ArchiveError.invalid("the archive's directory is damaged")
@@ -258,14 +259,14 @@ nonisolated enum CleanupV3Archive {
                 from: archive,
                 compressedSize: entry.compressed,
                 expectedSize: entry.size,
-                into: outHandle
+                intoFD: fd
             )
         } else {
             (written, crc) = try inflateRawDeflate(
                 from: archive,
                 compressedSize: entry.compressed,
                 expectedSize: entry.size,
-                into: outHandle
+                intoFD: fd
             )
         }
 
@@ -275,11 +276,25 @@ nonisolated enum CleanupV3Archive {
         try outHandle.synchronize()
     }
 
+    private static func writeAll(fd: Int32, buffer: UnsafePointer<UInt8>, count: Int) throws {
+        var offset = 0
+        while offset < count {
+            let n = Darwin.write(fd, buffer + offset, count - offset)
+            if n > 0 {
+                offset += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                throw ArchiveError.invalid("the archive's files are damaged")
+            }
+        }
+    }
+
     private static func copyStored(
         from archive: FileHandle,
         compressedSize: UInt64,
         expectedSize: UInt64,
-        into outHandle: FileHandle
+        intoFD fd: Int32
     ) throws -> (UInt64, UInt32) {
         var remaining = compressedSize
         var written: UInt64 = 0
@@ -295,8 +310,11 @@ nonisolated enum CleanupV3Archive {
             if written > expectedSize {
                 throw ArchiveError.invalid("the archive holds more than it says")
             }
-            crc = updateCRC32(crc, data: chunk)
-            try outHandle.write(contentsOf: chunk)
+            try chunk.withUnsafeBytes { raw in
+                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress, !raw.isEmpty else { return }
+                crc = UInt32(zlib.crc32(uLong(crc), ptr, uInt(raw.count)))
+                try writeAll(fd: fd, buffer: ptr, count: raw.count)
+            }
         }
         return (written, crc)
     }
@@ -305,7 +323,7 @@ nonisolated enum CleanupV3Archive {
         from archive: FileHandle,
         compressedSize: UInt64,
         expectedSize: UInt64,
-        into outHandle: FileHandle
+        intoFD fd: Int32
     ) throws -> (UInt64, UInt32) {
         guard compressedSize > 0 else {
             throw ArchiveError.invalid("the archive's files are damaged")
@@ -344,20 +362,20 @@ nonisolated enum CleanupV3Archive {
                 while stream.avail_in > 0 && !reachedEnd {
                     var status: Int32 = Z_OK
                     var produced = 0
-                    outBuffer.withUnsafeMutableBufferPointer { outPtr in
-                        stream.next_out = outPtr.baseAddress
+                    try outBuffer.withUnsafeMutableBufferPointer { outPtr in
+                        let baseOut = outPtr.baseAddress!
+                        stream.next_out = baseOut
                         stream.avail_out = uInt(chunkSize)
                         status = inflate(&stream, Z_NO_FLUSH)
                         produced = chunkSize - Int(stream.avail_out)
-                    }
-                    if produced > 0 {
-                        written += UInt64(produced)
-                        if written > expectedSize {
-                            throw ArchiveError.invalid("the archive holds more than it says")
+                        if produced > 0 {
+                            written += UInt64(produced)
+                            if written > expectedSize {
+                                throw ArchiveError.invalid("the archive holds more than it says")
+                            }
+                            crc = UInt32(zlib.crc32(uLong(crc), baseOut, uInt(produced)))
+                            try writeAll(fd: fd, buffer: baseOut, count: produced)
                         }
-                        let data = Data(outBuffer[0..<produced])
-                        crc = updateCRC32(crc, data: data)
-                        try outHandle.write(contentsOf: data)
                     }
                     if status == Z_STREAM_END {
                         reachedEnd = true
@@ -369,20 +387,20 @@ nonisolated enum CleanupV3Archive {
                     // Continue draining if output buffer filled up even when avail_in hit 0.
                     while produced == chunkSize && !reachedEnd {
                         produced = 0
-                        outBuffer.withUnsafeMutableBufferPointer { outPtr in
-                            stream.next_out = outPtr.baseAddress
+                        try outBuffer.withUnsafeMutableBufferPointer { outPtr in
+                            let baseOut = outPtr.baseAddress!
+                            stream.next_out = baseOut
                             stream.avail_out = uInt(chunkSize)
                             status = inflate(&stream, Z_NO_FLUSH)
                             produced = chunkSize - Int(stream.avail_out)
-                        }
-                        if produced > 0 {
-                            written += UInt64(produced)
-                            if written > expectedSize {
-                                throw ArchiveError.invalid("the archive holds more than it says")
+                            if produced > 0 {
+                                written += UInt64(produced)
+                                if written > expectedSize {
+                                    throw ArchiveError.invalid("the archive holds more than it says")
+                                }
+                                crc = UInt32(zlib.crc32(uLong(crc), baseOut, uInt(produced)))
+                                try writeAll(fd: fd, buffer: baseOut, count: produced)
                             }
-                            let data = Data(outBuffer[0..<produced])
-                            crc = updateCRC32(crc, data: data)
-                            try outHandle.write(contentsOf: data)
                         }
                         if status == Z_STREAM_END {
                             reachedEnd = true

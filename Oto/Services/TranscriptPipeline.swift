@@ -61,6 +61,7 @@ struct TranscriptPipeline: Sendable {
     private let rulesByFirstToken: [String: [Int]]
     private let unindexedRuleIndices: [Int]
     private let voiceSnippetsByTrigger: [String: [Snippet]]
+    private let maxNormalizedTriggerUTF8Count: Int
 
     nonisolated var dictionaryRules: [DictionaryRule] { dictionaryRulesStorage }
     nonisolated var snippets: [Snippet] { snippetsStorage }
@@ -108,7 +109,9 @@ struct TranscriptPipeline: Sendable {
         self.compiledRules = compiled
         self.rulesByFirstToken = byToken
         self.unindexedRuleIndices = unindexed
-        self.voiceSnippetsByTrigger = Self.buildVoiceSnippetIndex(snippets)
+        let (snippetIndex, maxTriggerLen) = Self.buildVoiceSnippetIndex(snippets)
+        self.voiceSnippetsByTrigger = snippetIndex
+        self.maxNormalizedTriggerUTF8Count = maxTriggerLen
     }
 
     private nonisolated init(
@@ -125,7 +128,9 @@ struct TranscriptPipeline: Sendable {
         self.compiledRules = compiledRules
         self.rulesByFirstToken = rulesByFirstToken
         self.unindexedRuleIndices = unindexedRuleIndices
-        self.voiceSnippetsByTrigger = Self.buildVoiceSnippetIndex(snippets)
+        let (snippetIndex, maxTriggerLen) = Self.buildVoiceSnippetIndex(snippets)
+        self.voiceSnippetsByTrigger = snippetIndex
+        self.maxNormalizedTriggerUTF8Count = maxTriggerLen
     }
 
     /// Updates snippets without recompiling dictionary regexes.
@@ -140,11 +145,15 @@ struct TranscriptPipeline: Sendable {
         )
     }
 
-    private nonisolated static func buildVoiceSnippetIndex(_ snippets: [Snippet]) -> [String: [Snippet]] {
+    private nonisolated static func buildVoiceSnippetIndex(_ snippets: [Snippet]) -> ([String: [Snippet]], Int) {
         var index: [String: [Snippet]] = [:]
+        var maxLen = 0
         for snippet in snippets where snippet.voiceTriggerEnabled {
             let key = normalizeTriggerPhrase(snippet.name)
             guard !key.isEmpty else { continue }
+            if key.utf8.count > maxLen {
+                maxLen = key.utf8.count
+            }
             index[key, default: []].append(snippet)
         }
         for key in index.keys {
@@ -155,7 +164,7 @@ struct TranscriptPipeline: Sendable {
                 return lhs.id.uuidString < rhs.id.uuidString
             }
         }
-        return index
+        return (index, maxLen)
     }
 
     /// Extracts the leading pure-ASCII `[a-z0-9]+` token of a normalized spoken
@@ -163,7 +172,7 @@ struct TranscriptPipeline: Sendable {
     /// starting with non-ASCII letters or symbols returns `nil` and goes into
     /// `unindexedRuleIndices` so Unicode case-folding / punctuation rules stay
     /// 100% exact.
-    private nonisolated static func asciiLeadingWordKey(of spoken: String) -> String? {
+    nonisolated static func asciiLeadingWordKey(of spoken: String) -> String? {
         let bytes = Array(spoken.utf8)
         guard let first = bytes.first, isASCIIAlphaNum(first) else { return nil }
         var out: [UInt8] = []
@@ -184,11 +193,16 @@ struct TranscriptPipeline: Sendable {
     }
 
     @inline(__always)
-    private nonisolated static func isASCIIAlphaNum(_ b: UInt8) -> Bool {
-        (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+    private nonisolated static func isASCIIAlpha(_ b: UInt8) -> Bool {
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
     }
 
-    private nonisolated static func asciiWordTokens(in text: String) -> Set<String> {
+    @inline(__always)
+    private nonisolated static func isASCIIAlphaNum(_ b: UInt8) -> Bool {
+        (b >= 0x30 && b <= 0x39) || isASCIIAlpha(b)
+    }
+
+    nonisolated static func asciiWordTokens(in text: String) -> Set<String> {
         var tokens = Set<String>()
         var current: [UInt8] = []
         current.reserveCapacity(24)
@@ -206,16 +220,18 @@ struct TranscriptPipeline: Sendable {
         return tokens
     }
 
-    /// True when `.` appears between two non-whitespace characters (potential
-    /// domain/URL like `example.com`), avoiding expensive `NSDataDetector` runs
-    /// on ordinary sentence-ending periods.
-    private nonisolated static func hasMidTokenDot(_ text: String) -> Bool {
+    /// True when `.` appears after an ASCII alphanumeric byte and before at
+    /// least two ASCII letters (`example.com`, `foo.io`), avoiding expensive
+    /// `NSDataDetector` runs on sentence periods, decimals (`3.14`), versions
+    /// (`v1.2`), abbreviations (`e.g.`, `a.p.i.`), and ellipses (`...`).
+    nonisolated static func hasMidTokenDot(_ text: String) -> Bool {
         let bytes = Array(text.utf8)
-        guard bytes.count >= 3 else { return false }
-        for i in 1..<(bytes.count - 1) where bytes[i] == 0x2E {
-            let prev = bytes[i - 1]
-            let next = bytes[i + 1]
-            if prev > 0x20 && next > 0x20 {
+        guard bytes.count >= 4 else { return false }
+        for i in 1..<(bytes.count - 2) where bytes[i] == 0x2E {
+            if isASCIIAlphaNum(bytes[i - 1])
+                && isASCIIAlpha(bytes[i + 1])
+                && isASCIIAlpha(bytes[i + 2])
+            {
                 return true
             }
         }
@@ -274,7 +290,9 @@ struct TranscriptPipeline: Sendable {
     ) -> String? {
         guard !voiceSnippetsByTrigger.isEmpty else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= maxNormalizedTriggerUTF8Count + 64
+        else { return nil }
         let effectiveCleanup = cleanupSettings ?? defaultCleanupSettings
 
         let snippetCandidates: [String]

@@ -140,6 +140,11 @@ struct InsertionEvents: Sendable {
     /// for Smart Spacing + cursor-aware mid-sentence insertion. Nil in legacy
     /// scripted tests so `charBeforeCaret` mocks continue to work identically.
     var caretContext: (@Sendable (pid_t) -> CaretContext?)? = nil
+    /// Bounded async caret context read accepting an optional `CaretElementSeed`
+    /// captured during `LiveFocusCheck` (saves redundant AX IPCs while keeping
+    /// a ~200 ms `ClaimGate` timeout). Default nil so scripted test fakes keep
+    /// using `caretContext` / `charBeforeCaret` unchanged.
+    var caretContextSeeded: (@Sendable (pid_t, CaretElementSeed?) async -> CaretContext?)? = nil
     var sleep: @Sendable (UInt64) async -> Void
 
     static var live: InsertionEvents {
@@ -180,6 +185,10 @@ struct InsertionEvents: Sendable {
                 guard SmartSpacing.isEnabled() else { return nil }
                 return SmartSpacing.caretContext(pid: pid)
             },
+            caretContextSeeded: { pid, seed in
+                guard SmartSpacing.isEnabled() else { return nil }
+                return await SmartSpacing.caretContextAsync(pid: pid, seed: seed)
+            },
             sleep: { try? await Task.sleep(nanoseconds: $0) }
         )
     }
@@ -208,7 +217,7 @@ struct InsertionEvents: Sendable {
     /// Every event carries the Oto synthetic marker (`kCGEventSourceUserData`)
     /// so device trails and the HID tap distinguish Oto keystrokes from hardware.
     nonisolated static let syntheticMarker: Int64 = 0x4F54_4F // "OTO"
-    static func postFullCommandV(
+    nonisolated static func postFullCommandV(
         key: CGKeyCode = CGKeyCode(kVK_ANSI_V),
         step: UInt64 = 10_000_000,
         source: SyntheticEventSource = .privateState
@@ -392,21 +401,45 @@ final class RealTextInsertion: TextInserting {
         locale: Locale?,
         isSnippet: Bool
     ) async -> InsertionResult {
+        await insert(text, into: target, locale: locale, isSnippet: isSnippet, isCancelled: { false })
+    }
+
+    func insert(
+        _ text: String,
+        into target: TargetApplication,
+        locale: Locale?,
+        isSnippet: Bool,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> InsertionResult {
+        if isCancelled() {
+            log.info("cancelled: aborting insert before pre-post gates")
+            return .recoverableFailure(reason: "Cancelled")
+        }
         // Same gates, same tail, same words as always — now shared so
         // replaceLast cannot drift from the proven policy. Covered by the
         // unchanged 02 recovery table.
         switch await readyPID(into: target, context: .insert) {
         case .refused(let result):
             return result
-        case .ready(let pid):
+        case .ready(let pid, let caretSeed):
+            if isCancelled() {
+                log.info("cancelled: aborting insert after focus gate")
+                return .recoverableFailure(reason: "Cancelled")
+            }
             let caretOpaque = CaretOpaqueApps.isOpaque(target.bundleIdentifier)
             let formatted: String
             if caretOpaque {
                 formatted = text
+            } else if let seededProvider = events.caretContextSeeded {
+                let context = await seededProvider(pid, caretSeed)
+                formatted = SmartSpacing.apply(
+                    to: text,
+                    context: context,
+                    locale: locale,
+                    preserveCaseAndPunctuation: isSnippet
+                )
             } else if let contextProvider = events.caretContext {
-                let context = await Task.detached(priority: .userInitiated) {
-                    contextProvider(pid)
-                }.value
+                let context = await SmartSpacing.caretContextAsync(provider: contextProvider, pid: pid)
                 formatted = SmartSpacing.apply(
                     to: text,
                     context: context,
@@ -423,24 +456,22 @@ final class RealTextInsertion: TextInserting {
                     characterBeforeCaret: previous
                 )
             }
-            if let direct = await postDirectIfPreferred(formatted, pid: pid, context: .insert) {
+            if isCancelled() {
+                log.info("cancelled: aborting insert before delivery")
+                return .recoverableFailure(reason: "Cancelled")
+            }
+            if let direct = await postDirectIfPreferred(
+                formatted, pid: pid, context: .insert, isCancelled: isCancelled
+            ) {
                 if case .inserted = direct { lastFormattedInsertedText = formatted }
                 return direct
             }
-            let saved = captureOriginalClipboard()
-            // Never wipe a >20 MB or promised-file clipboard when direct
-            // Unicode typing is available to deliver the text without touching
-            // the pasteboard at all.
-            if saved.wasTruncatedOrSkipped,
-               let direct = await postDirectUnconditionally(formatted, pid: pid, context: .insert)
-            {
-                if case .inserted = direct { lastFormattedInsertedText = formatted }
-                return direct
-            }
-            let receipt = placeOnClipboard(formatted)
-            let result = await postPlacedText(
-                formatted, pid: pid, saved: saved, receipt: receipt, context: .insert,
-                caretOpaque: caretOpaque
+            let result = await placeOrDirectType(
+                formatted,
+                pid: pid,
+                context: .insert,
+                caretOpaque: caretOpaque,
+                isCancelled: isCancelled
             )
             if case .inserted = result { lastFormattedInsertedText = formatted }
             return result
@@ -457,7 +488,7 @@ final class RealTextInsertion: TextInserting {
         switch await readyPID(into: target, context: .replace) {
         case .refused(let result):
             return result
-        case .ready(let pid):
+        case .ready(let pid, _):
             guard events.frontmostPID() == pid else {
                 log.error("replace: focus left target \(pid, privacy: .public) before undo, failing closed")
                 return .recoverableFailure(reason: focusFailureReason(switchedReason:
@@ -472,14 +503,15 @@ final class RealTextInsertion: TextInserting {
                 )
             }
             await events.sleep(timings.reactivateSettle)
-            if let direct = await postDirectIfPreferred(text, pid: pid, context: .replace) {
+            if let direct = await postDirectIfPreferred(text, pid: pid, context: .replace, isCancelled: { false }) {
                 return direct
             }
-            let saved = captureOriginalClipboard()
-            let receipt = placeOnClipboard(text)
-            return await postPlacedText(
-                text, pid: pid, saved: saved, receipt: receipt, context: .replace,
-                caretOpaque: CaretOpaqueApps.isOpaque(target.bundleIdentifier)
+            return await placeOrDirectType(
+                text,
+                pid: pid,
+                context: .replace,
+                caretOpaque: CaretOpaqueApps.isOpaque(target.bundleIdentifier),
+                isCancelled: { false }
             )
         }
     }
@@ -492,17 +524,55 @@ final class RealTextInsertion: TextInserting {
         switch await readyPID(into: target, context: .replaceSelection) {
         case .refused(let result):
             return result
-        case .ready(let pid):
-            if let direct = await postDirectIfPreferred(text, pid: pid, context: .replaceSelection) {
+        case .ready(let pid, _):
+            if let direct = await postDirectIfPreferred(text, pid: pid, context: .replaceSelection, isCancelled: { false }) {
                 return direct
             }
-            let saved = captureOriginalClipboard()
-            let receipt = placeOnClipboard(text)
-            return await postPlacedText(
-                text, pid: pid, saved: saved, receipt: receipt, context: .replaceSelection,
-                caretOpaque: CaretOpaqueApps.isOpaque(target.bundleIdentifier)
+            return await placeOrDirectType(
+                text,
+                pid: pid,
+                context: .replaceSelection,
+                caretOpaque: CaretOpaqueApps.isOpaque(target.bundleIdentifier),
+                isCancelled: { false }
             )
         }
+    }
+
+    /// Captures the original clipboard and refuses to overwrite it when
+    /// `wasTruncatedOrSkipped` (>20 MB or promised files): tries direct
+    /// Unicode typing first, and fails closed without calling
+    /// `placeOnClipboard` / `clearContents()` if direct typing is unavailable
+    /// or fails.
+    private func placeOrDirectType(
+        _ text: String,
+        pid: pid_t,
+        context: PostContext,
+        caretOpaque: Bool,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> InsertionResult {
+        let saved = captureOriginalClipboard()
+        if isCancelled() {
+            log.info("cancelled: aborting before clipboard write")
+            return .recoverableFailure(reason: "Cancelled")
+        }
+        if saved.wasTruncatedOrSkipped {
+            if let direct = await postDirectUnconditionally(
+                text, pid: pid, context: context, isCancelled: isCancelled
+            ) {
+                return direct
+            }
+            log.error("clipboard truncated/skipped and direct typing unavailable; failing closed without touching clipboard")
+            return .recoverableFailure(reason: truncatedClipboardReason(context))
+        }
+        if isCancelled() {
+            log.info("cancelled: aborting before placeOnClipboard")
+            return .recoverableFailure(reason: "Cancelled")
+        }
+        let receipt = placeOnClipboard(text)
+        return await postPlacedText(
+            text, pid: pid, saved: saved, receipt: receipt, context: context,
+            caretOpaque: caretOpaque, isCancelled: isCancelled
+        )
     }
 
     /// Direct Unicode burst typing path (borrowed from Hex): bypasses clipboard
@@ -513,7 +583,8 @@ final class RealTextInsertion: TextInserting {
     private func postDirectIfPreferred(
         _ text: String,
         pid: pid_t,
-        context: PostContext
+        context: PostContext,
+        isCancelled: @escaping @Sendable () -> Bool
     ) async -> InsertionResult? {
         guard events.typeText != nil else { return nil }
         let check = events.prefersDirectTyping
@@ -521,16 +592,21 @@ final class RealTextInsertion: TextInserting {
             check(pid)
         }.value
         guard prefersDirect else { return nil }
-        return await postDirectUnconditionally(text, pid: pid, context: context)
+        return await postDirectUnconditionally(text, pid: pid, context: context, isCancelled: isCancelled)
     }
 
     private func postDirectUnconditionally(
         _ text: String,
         pid: pid_t,
-        context: PostContext
+        context: PostContext,
+        isCancelled: @escaping @Sendable () -> Bool
     ) async -> InsertionResult? {
         guard let typeText = events.typeText else {
             return nil
+        }
+        if isCancelled() {
+            log.info("cancelled: aborting before direct Unicode burst")
+            return .recoverableFailure(reason: "Cancelled")
         }
         guard events.frontmostPID() == pid else {
             log.error("race: focus left target \(pid, privacy: .public) pre-type, failing closed")
@@ -557,6 +633,10 @@ final class RealTextInsertion: TextInserting {
         guard events.postingAuthorized() else {
             return .recoverableFailure(reason: postingBlockedReason(context, undoAlreadyRan: context == .replace))
         }
+        if isCancelled() {
+            log.info("cancelled: aborting right before postBurst")
+            return .recoverableFailure(reason: "Cancelled")
+        }
         guard await typeText(text) else {
             log.error("direct-type: failed to create unicode keystrokes for target \(pid, privacy: .public)")
             return .recoverableFailure(reason:
@@ -577,7 +657,7 @@ final class RealTextInsertion: TextInserting {
 
     /// Outcome of the shared pre-post gates.
     private enum PostReady {
-        case ready(pid: pid_t)
+        case ready(pid: pid_t, caretSeed: CaretElementSeed?)
         case refused(InsertionResult)
     }
 
@@ -656,7 +736,8 @@ final class RealTextInsertion: TextInserting {
         await waitForReadiness(pid: pid, alreadyFrontmost: alreadyFrontmost)
         await waitForModifiersToClear()
 
-        switch await focusCheck.editableFocus(for: pid) {
+        let focusResult = await focusCheck.editableFocusWithCaretSeed(for: pid)
+        switch focusResult.verdict {
         case .editable, .unknown:
             break
         case .noField:
@@ -681,7 +762,7 @@ final class RealTextInsertion: TextInserting {
                 ))
             }
         }
-        return .ready(pid: pid)
+        return .ready(pid: pid, caretSeed: focusResult.caretSeed)
     }
 
     /// Shared post tail: pre-paste breather → write-verify → single-read
@@ -692,12 +773,19 @@ final class RealTextInsertion: TextInserting {
         _ text: String, pid: pid_t,
         saved: PasteboardSnapshot.CaptureResult,
         receipt: PasteboardReceipt, context: PostContext,
-        caretOpaque: Bool
+        caretOpaque: Bool,
+        isCancelled: @escaping @Sendable () -> Bool = { false }
     ) async -> InsertionResult {
         // One poll tick only: waitForClipboard below polls visibility with a
         // 300 ms budget — the old blind 30 ms pre-sleep was pure latency
         // whenever the write landed instantly (the common case).
         await events.sleep(min(timings.prePasteDelay, timings.verifyPoll))
+
+        if isCancelled() {
+            log.info("cancelled: restoring clipboard before verify")
+            restoreIfStillOwned(saved: saved, receipt: receipt)
+            return .recoverableFailure(reason: "Cancelled")
+        }
 
         guard await waitForClipboard(text: text, marker: receipt.marker) else {
             log.error("verify: clipboard write never visible, failing closed")
@@ -716,6 +804,12 @@ final class RealTextInsertion: TextInserting {
                     "The clipboard was unavailable. The replacement was not pasted — your text stands as it was."
                 )
             }
+        }
+
+        if isCancelled() {
+            log.info("cancelled: restoring clipboard after verify")
+            restoreIfStillOwned(saved: saved, receipt: receipt)
+            return .recoverableFailure(reason: "Cancelled")
         }
 
         guard events.frontmostPID() == pid else {
@@ -792,6 +886,12 @@ final class RealTextInsertion: TextInserting {
                     "The target app lost focus just before pasting. The replacement was not pasted — your text stands as it was."
                 ))
             }
+        }
+
+        if isCancelled() {
+            log.info("cancelled: restoring clipboard before postPaste")
+            restoreIfStillOwned(saved: saved, receipt: receipt)
+            return .recoverableFailure(reason: "Cancelled")
         }
 
         PasteKeycodeResolver.warmLayoutCacheOnMainThread()
@@ -918,6 +1018,19 @@ final class RealTextInsertion: TextInserting {
             }
         }
         let saved = captureOriginalClipboard()
+        if saved.wasTruncatedOrSkipped {
+            if let frontPID, let typeText = events.typeText,
+               events.isTrusted(), events.postingAuthorized(),
+               !events.otoFrontmost(), events.frontmostPID() == frontPID
+            {
+                if await typeText(text) {
+                    log.info("retry: posted direct Unicode burst to protect oversized clipboard \(frontPID, privacy: .public) chars=\(text.count, privacy: .public)")
+                    return .posted
+                }
+            }
+            log.error("retry: clipboard truncated/skipped and direct typing unavailable; leaving clipboard untouched")
+            return .clipboardUnavailable
+        }
         let receipt = placeOnClipboard(text)
         await events.sleep(min(timings.prePasteDelay, timings.verifyPoll))
         guard await waitForClipboard(text: text, marker: receipt.marker) else {
@@ -1133,10 +1246,24 @@ final class RealTextInsertion: TextInserting {
         }
     }
 
+    /// Failure words when the clipboard cannot be losslessly snapshotted
+    /// (>20 MB or promised files) and direct typing is unavailable/fails.
+    private func truncatedClipboardReason(_ context: PostContext) -> String {
+        switch context {
+        case .insert:
+            return "Your clipboard holds oversized or promised-file content that Oto will not overwrite. Nothing was pasted — the transcript is kept for recovery."
+        case .replace:
+            return "Your clipboard holds oversized or promised-file content that Oto will not overwrite. The previous paste may have been undone — press ⌘⇧Z to restore it, or copy the kept text."
+        case .replaceSelection:
+            return "Your clipboard holds oversized or promised-file content that Oto will not overwrite. Your text stands as it was — the transcript is kept."
+        }
+    }
+
     private func restoreNow(
         saved: PasteboardSnapshot.CaptureResult, receipt: PasteboardReceipt
     ) {
-        scheduleRestore(saved: saved, receipt: receipt, delay: 0)
+        clipboardOwner.cancelPending()
+        restoreIfStillOwned(saved: saved, receipt: receipt)
     }
 
     /// One bounded Task per insertion (not per event): restores the previous
@@ -1356,6 +1483,70 @@ nonisolated struct CaretContext: Equatable, Sendable {
 enum SmartSpacing: Sendable {
     nonisolated static let defaultsKey = "app.Oto.smartSpacing"
     nonisolated static let axTimeoutSeconds: Float = 0.20
+    nonisolated static let caretContextTimeoutNanoseconds: UInt64 = 200_000_000
+
+    private nonisolated final class ClaimGate: Sendable {
+        private let claimed = Mutex(false)
+        nonisolated init() {}
+        nonisolated func claim() -> Bool {
+            claimed.withLock { value in
+                guard !value else { return false }
+                value = true
+                return true
+            }
+        }
+    }
+
+    nonisolated static func caretContextAsync(
+        pid: pid_t,
+        seed: CaretElementSeed? = nil,
+        timeoutNanoseconds: UInt64 = caretContextTimeoutNanoseconds
+    ) async -> CaretContext? {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        return await withCheckedContinuation { continuation in
+            let gate = ClaimGate()
+            let timeoutTask = Task {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                guard !Task.isCancelled else { return }
+                if gate.claim() {
+                    continuation.resume(returning: nil)
+                }
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = caretContext(pid: pid, seed: seed)
+                timeoutTask.cancel()
+                if gate.claim() {
+                    continuation.resume(returning: result)
+                }
+            }
+        }
+    }
+
+    nonisolated static func caretContextAsync(
+        provider: @escaping @Sendable (pid_t) -> CaretContext?,
+        pid: pid_t,
+        timeoutNanoseconds: UInt64 = caretContextTimeoutNanoseconds
+    ) async -> CaretContext? {
+        await withCheckedContinuation { continuation in
+            let gate = ClaimGate()
+            let timeoutTask = Task {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                guard !Task.isCancelled else { return }
+                if gate.claim() {
+                    continuation.resume(returning: nil)
+                }
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = provider(pid)
+                timeoutTask.cancel()
+                if gate.claim() {
+                    continuation.resume(returning: result)
+                }
+            }
+        }
+    }
 
     nonisolated static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
         guard defaults.object(forKey: defaultsKey) != nil else { return true }
@@ -1530,10 +1721,11 @@ enum SmartSpacing: Sendable {
     }
 
     /// Reads up to 32 UTF-16 units before and 8 UTF-16 units after the caret
-    /// in a single focused-element AX lookup. Returns `nil` for Oto's own
-    /// process, secure password fields, non-zero selections, or apps that do
-    /// not expose `AXStringForRange`.
-    nonisolated static func caretContext(pid: pid_t) -> CaretContext? {
+    /// in a single focused-element AX lookup. When `seed` matches `pid`,
+    /// reuses the already-fetched element and role/subrole/selection range from
+    /// `LiveFocusCheck`. Returns `nil` for Oto's own process, secure password
+    /// fields, non-zero selections, or apps that do not expose `AXStringForRange`.
+    nonisolated static func caretContext(pid: pid_t, seed: CaretElementSeed? = nil) -> CaretContext? {
         guard pid > 0,
               pid != ProcessInfo.processInfo.processIdentifier,
               AXIsProcessTrusted()
@@ -1551,46 +1743,91 @@ enum SmartSpacing: Sendable {
             return unsafeDowncast(raw, to: AXUIElement.self)
         }
 
-        let app = AXUIElementCreateApplication(pid)
-        var focused = focusedElement(from: app)
-        if focused == nil {
-            // Some apps answer the system-wide read but not their own
-            // app-element focused read (same Shape D asymmetry the focus
-            // gate reconciles). Accept the system-wide element ONLY when
-            // its owner pid verifies — never inspect another app's caret.
-            let wide = AXUIElementCreateSystemWide()
-            if let wideFocused = focusedElement(from: wide) {
-                var owner: pid_t = 0
-                if AXUIElementGetPid(wideFocused, &owner) == .success, owner == pid {
-                    focused = wideFocused
-                }
-            }
-        }
-        guard let focused else { return nil }
-        AXUIElementSetMessagingTimeout(focused, axTimeoutSeconds)
+        let focused: AXUIElement
+        let role: String?
+        let subrole: String?
+        let selection: CFRange
+        let documentLength: Int?
 
-        // One batched IPC for role/subrole/selection/document length.
-        let batch = AXBatchRead.values(focused, [
-            kAXRoleAttribute,
-            kAXSubroleAttribute,
-            kAXSelectedTextRangeAttribute,
-            kAXNumberOfCharactersAttribute,
-        ])
-
-        // Never inspect secure password fields.
-        if (batch[0] as? String) == (kAXSecureTextFieldSubrole as String)
-            || (batch[1] as? String) == (kAXSecureTextFieldSubrole as String)
+        if let seed, seed.pid == pid,
+           let seedLoc = seed.selectionLocation,
+           let seedLen = seed.selectionLength
         {
-            return nil
-        }
+            // Reuse focus element + role/subrole/selection already fetched by
+            // `LiveFocusCheck`, paying only `kAXNumberOfCharactersAttribute`.
+            focused = seed.element.element
+            AXUIElementSetMessagingTimeout(focused, axTimeoutSeconds)
+            role = seed.role
+            subrole = seed.subrole
+            if role == (kAXSecureTextFieldSubrole as String)
+                || subrole == (kAXSecureTextFieldSubrole as String)
+            {
+                return nil
+            }
+            guard seedLoc >= 0, seedLoc != kCFNotFound, seedLen == 0 else { return nil }
+            selection = CFRange(location: seedLoc, length: seedLen)
+            var lenRaw: CFTypeRef?
+            if AXUIElementCopyAttributeValue(
+                focused, kAXNumberOfCharactersAttribute as CFString, &lenRaw
+            ) == .success {
+                documentLength = (lenRaw as? NSNumber)?.intValue
+            } else {
+                documentLength = nil
+            }
+        } else {
+            let resolved: AXUIElement?
+            if let seed, seed.pid == pid {
+                resolved = seed.element.element
+            } else {
+                let app = AXUIElementCreateApplication(pid)
+                var candidate = focusedElement(from: app)
+                if candidate == nil {
+                    // Some apps answer the system-wide read but not their own
+                    // app-element focused read (same Shape D asymmetry the focus
+                    // gate reconciles). Accept the system-wide element ONLY when
+                    // its owner pid verifies — never inspect another app's caret.
+                    let wide = AXUIElementCreateSystemWide()
+                    if let wideFocused = focusedElement(from: wide) {
+                        var owner: pid_t = 0
+                        if AXUIElementGetPid(wideFocused, &owner) == .success, owner == pid {
+                            candidate = wideFocused
+                        }
+                    }
+                }
+                resolved = candidate
+            }
+            guard let el = resolved else { return nil }
+            focused = el
+            AXUIElementSetMessagingTimeout(focused, axTimeoutSeconds)
 
-        let rangeObj = batch[2] as AnyObject
-        guard CFGetTypeID(rangeObj) == AXValueGetTypeID() else { return nil }
-        var selection = CFRange()
-        guard AXValueGetValue(unsafeDowncast(rangeObj, to: AXValue.self), .cfRange, &selection),
-              selection.length == 0
-        else { return nil }
-        let documentLength = (batch[3] as? NSNumber)?.intValue
+            // One batched IPC for role/subrole/selection/document length.
+            let batch = AXBatchRead.values(focused, [
+                kAXRoleAttribute,
+                kAXSubroleAttribute,
+                kAXSelectedTextRangeAttribute,
+                kAXNumberOfCharactersAttribute,
+            ])
+
+            role = batch[0] as? String
+            subrole = batch[1] as? String
+            // Never inspect secure password fields.
+            if role == (kAXSecureTextFieldSubrole as String)
+                || subrole == (kAXSecureTextFieldSubrole as String)
+            {
+                return nil
+            }
+
+            let rangeObj = batch[2] as AnyObject
+            guard CFGetTypeID(rangeObj) == AXValueGetTypeID() else { return nil }
+            var decoded = CFRange()
+            guard AXValueGetValue(unsafeDowncast(rangeObj, to: AXValue.self), .cfRange, &decoded),
+                  decoded.location >= 0,
+                  decoded.location != kCFNotFound,
+                  decoded.length == 0
+            else { return nil }
+            selection = decoded
+            documentLength = (batch[3] as? NSNumber)?.intValue
+        }
 
         var prefix = ""
         var stringRangeUnsupported = false

@@ -150,7 +150,7 @@ final class FeedbackSoundPlayer: FeedbackSounding {
             urls[cue] = url
             if cue == .listening {
                 let rate = file.processingFormat.sampleRate
-                if rate > 0 {
+                if file.length > 0 && rate > 0 {
                     startCueDuration = .seconds(Double(file.length) / rate)
                 }
             }

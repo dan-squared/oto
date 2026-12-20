@@ -22,6 +22,7 @@
 //
 
 import Foundation
+import Synchronization
 import os
 
 nonisolated struct CohereModelFileSpec: Equatable, Sendable {
@@ -73,6 +74,7 @@ actor CohereModelManager {
     }
 
     private var observers: [UUID: AsyncStream<CohereModelState>.Continuation] = [:]
+    private let cachedInstalledDir = Mutex<URL?>(nil)
     private var activeTask: Task<Void, Never>?
     private var cancelledByUser = false
     /// Actor-isolated high-water mark so out-of-order async progress Tasks
@@ -109,7 +111,12 @@ actor CohereModelManager {
             config.waitsForConnectivity = false
             self.sessionConfiguration = config
         }
-        self.state = Self.inspectDiskState(modelsRoot: self.modelsRoot, manifest: manifest)
+        let initialState = Self.inspectDiskState(modelsRoot: self.modelsRoot, manifest: manifest)
+        self.state = initialState
+        if case .installed = initialState {
+            let dir = self.modelsRoot.appendingPathComponent(CohereModelManifest.modelDirectoryName, isDirectory: true)
+            self.cachedInstalledDir.withLock { $0 = dir }
+        }
     }
 
     func setWillDeleteHandler(_ handler: (@Sendable () async -> Void)?) {
@@ -134,8 +141,17 @@ actor CohereModelManager {
     }
 
     nonisolated func installedModelDirectoryIfReady() -> URL? {
+        if let cached = cachedInstalledDir.withLock({ $0 }) {
+            let marker = cached.appendingPathComponent(CohereModelManifest.readyMarkerFilename)
+            if FileManager.default.fileExists(atPath: marker.path) {
+                return cached
+            }
+            cachedInstalledDir.withLock { $0 = nil }
+        }
         if case .installed = Self.inspectDiskState(modelsRoot: modelsRoot, manifest: manifest) {
-            return finalModelDirectory
+            let dir = finalModelDirectory
+            cachedInstalledDir.withLock { $0 = dir }
+            return dir
         }
         return nil
     }
@@ -158,7 +174,12 @@ actor CohereModelManager {
 
     func refreshStateFromDisk() -> CohereModelState {
         guard activeTask == nil else { return state }
+        cachedInstalledDir.withLock { $0 = nil }
         let inspected = Self.inspectDiskState(modelsRoot: modelsRoot, manifest: manifest)
+        if case .installed = inspected {
+            let dir = finalModelDirectory
+            cachedInstalledDir.withLock { $0 = dir }
+        }
         state = inspected
         return inspected
     }
@@ -206,6 +227,7 @@ actor CohereModelManager {
         await onWillDeleteModel?()
         Self.removeDirectoryIfExists(stagingDirectory)
         Self.removeDirectoryIfExists(finalModelDirectory)
+        cachedInstalledDir.withLock { $0 = nil }
         state = .notInstalled
         log.info("cohere model deleted from disk")
     }
@@ -286,6 +308,8 @@ actor CohereModelManager {
                 await onOptimizeModel(finalModelDirectory)
             }
             guard !Task.isCancelled, !cancelledByUser else { return }
+            let installedDir = finalModelDirectory
+            cachedInstalledDir.withLock { $0 = installedDir }
             state = .installed(diskBytes: installedBytes)
             log.info("cohere model verified, optimized, and installed (\(installedBytes, privacy: .public) bytes)")
         } catch {
@@ -639,10 +663,28 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
         activeTask = nil
         lock.unlock()
 
-        try? handle?.synchronize()
-        try? handle?.close()
-        sess?.finishTasksAndInvalidate()
-        cont?.resume(with: result)
+        struct FinalizeBox: @unchecked Sendable {
+            let handle: FileHandle?
+            let session: URLSession?
+            let continuation: CheckedContinuation<Int64, Error>?
+            let result: Result<Int64, Error>
+            func run() {
+                try? handle?.synchronize()
+                try? handle?.close()
+                session?.finishTasksAndInvalidate()
+                continuation?.resume(with: result)
+            }
+        }
+        let box = FinalizeBox(handle: handle, session: sess, continuation: cont, result: result)
+        // `handle.write` runs on `queue` (maxConcurrentOperationCount == 1)
+        // outside `lock`, so closing on `queue` guarantees zero concurrent
+        // FileHandle access while keeping completion synchronous when already
+        // on `queue`.
+        if OperationQueue.current === queue || handle == nil {
+            box.run()
+        } else {
+            queue.addOperation { box.run() }
+        }
     }
 
     func urlSession(
@@ -660,7 +702,20 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
         let appendMode: Bool
         switch http.statusCode {
         case 206:
-            appendMode = existingBytes > 0
+            let contentRange = http.value(forHTTPHeaderField: "Content-Range") ?? ""
+            let expectedPrefix = "bytes \(existingBytes)-"
+            let fm = FileManager.default
+            if existingBytes > 0,
+               contentRange.hasPrefix(expectedPrefix),
+               fm.fileExists(atPath: partURL.path)
+            {
+                appendMode = true
+            } else {
+                try? fm.removeItem(at: partURL)
+                completionHandler(.cancel)
+                complete(with: .failure(CohereDownloadError.interrupted("Resume range mismatch; retrying from start.")))
+                return
+            }
         case 200:
             appendMode = false
         case 416:
@@ -709,7 +764,14 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
             lock.unlock()
             let handle = try FileHandle(forWritingTo: partURL)
             if appendMode {
-                try handle.seekToEnd()
+                let endOffset = try handle.seekToEnd()
+                guard endOffset == UInt64(existingBytes) else {
+                    try? handle.close()
+                    try? fm.removeItem(at: partURL)
+                    completionHandler(.cancel)
+                    complete(with: .failure(CohereDownloadError.interrupted("Partial file size mismatch; retrying from start.")))
+                    return
+                }
             }
             lock.lock()
             if finished {
@@ -728,17 +790,32 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        var shouldEmit = false
-        var bytesSnapshot: Int64 = 0
-        var writeError: Error?
-
         lock.lock()
         guard !finished, let handle = fileHandle else {
             lock.unlock()
             return
         }
+        lock.unlock()
+
+        // Serialized on `queue` (maxConcurrentOperationCount == 1); write
+        // outside `lock` so cancellation and progress reads never stall on I/O.
+        var writeError: Error?
         do {
             try handle.write(contentsOf: data)
+        } catch {
+            writeError = error
+        }
+
+        if let writeError {
+            dataTask.cancel()
+            complete(with: .failure(CohereDownloadError.fatal("Disk write failed: \(writeError.localizedDescription)")))
+            return
+        }
+
+        var shouldEmit = false
+        var bytesSnapshot: Int64 = 0
+        lock.lock()
+        if !finished {
             totalWritten += Int64(data.count)
             maxProgressReported = max(maxProgressReported, totalWritten)
             let now = ContinuousClock.now
@@ -747,15 +824,10 @@ nonisolated private final class ResumableFileStream: NSObject, URLSessionDataDel
                 shouldEmit = true
                 bytesSnapshot = maxProgressReported
             }
-        } catch {
-            writeError = error
         }
         lock.unlock()
 
-        if let writeError {
-            dataTask.cancel()
-            complete(with: .failure(CohereDownloadError.fatal("Disk write failed: \(writeError.localizedDescription)")))
-        } else if shouldEmit {
+        if shouldEmit {
             onProgress(bytesSnapshot)
         }
     }

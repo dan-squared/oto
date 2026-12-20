@@ -86,25 +86,29 @@ enum InstalledApps {
             .joined(separator: ", ")
     }
 
-    private static func runningRegularApps() -> [InstalledApp] {
-        var result: [InstalledApp] = []
+    private struct RunningAppSnapshot: Sendable {
+        let bundleID: String
+        let localizedName: String
+        let path: String
+    }
+
+    private static func runningRegularApps() -> [RunningAppSnapshot] {
+        var result: [RunningAppSnapshot] = []
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular,
                   let bundleID = app.bundleIdentifier, !bundleID.isEmpty,
-                  let url = app.bundleURL,
-                  let bundle = Bundle(url: url),
-                  isUserFacingApp(bundle, path: url.path)
+                  let url = app.bundleURL
             else { continue }
-            result.append(InstalledApp(
+            result.append(RunningAppSnapshot(
                 bundleID: bundleID,
-                name: app.localizedName ?? bundleID,
+                localizedName: app.localizedName ?? bundleID,
                 path: url.path
             ))
         }
         return result
     }
 
-    nonisolated private static func scanFilesystem(runningApps: [InstalledApp]) -> [InstalledApp] {
+    nonisolated private static func scanFilesystem(runningApps: [RunningAppSnapshot]) -> [InstalledApp] {
         let roots = [
             "/Applications",
             "/Applications/Utilities",
@@ -119,32 +123,52 @@ enum InstalledApps {
             let entries = (try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []
             for entry in entries where entry.hasSuffix(".app") {
                 let path = root + "/" + entry
-                guard let bundle = Bundle(path: path),
-                      let bundleID = bundle.bundleIdentifier,
+                guard let info = readInfoPlist(atAppPath: path),
+                      let bundleID = info["CFBundleIdentifier"] as? String,
                       !bundleID.isEmpty,
-                      isUserFacingApp(bundle, path: path),
+                      isUserFacingApp(info: info, path: path),
                       seen.insert(bundleID).inserted
                 else { continue }
-                let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-                    ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                let name = (info["CFBundleDisplayName"] as? String)
+                    ?? (info["CFBundleName"] as? String)
                     ?? (entry as NSString).deletingPathExtension
                 apps.append(InstalledApp(bundleID: bundleID, name: name, path: path))
             }
         }
 
         // Running apps cover anything launched outside the folders above.
-        for app in runningApps where seen.insert(app.bundleID).inserted {
-            apps.append(app)
+        for snapshot in runningApps where !seen.contains(snapshot.bundleID) {
+            guard let info = readInfoPlist(atAppPath: snapshot.path),
+                  isUserFacingApp(info: info, path: snapshot.path),
+                  seen.insert(snapshot.bundleID).inserted
+            else { continue }
+            apps.append(InstalledApp(
+                bundleID: snapshot.bundleID,
+                name: snapshot.localizedName,
+                path: snapshot.path
+            ))
         }
 
         return apps.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    /// Reads `Contents/Info.plist` directly off-main without populating the
+    /// process-global `CFBundle` cache.
+    nonisolated private static func readInfoPlist(atAppPath path: String) -> [String: Any]? {
+        let plistURL = URL(fileURLWithPath: path)
+            .appendingPathComponent("Contents/Info.plist", isDirectory: false)
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(
+                from: data, options: [], format: nil
+              ) as? [String: Any]
+        else { return nil }
+        return plist
+    }
+
     /// Apps only: no background agents, daemons, widgets, or app extensions.
     /// Those carry the same icon and a plausible name, which is exactly why
     /// they must never reach the picker.
-    nonisolated private static func isUserFacingApp(_ bundle: Bundle, path: String) -> Bool {
-        let info = bundle.infoDictionary ?? [:]
+    nonisolated private static func isUserFacingApp(info: [String: Any], path: String) -> Bool {
         guard (info["CFBundlePackageType"] as? String) == "APPL" else { return false }
         // Extensions, widget providers and Quick Look plugins.
         if info["NSExtension"] != nil { return false }

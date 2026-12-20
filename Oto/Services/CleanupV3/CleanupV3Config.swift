@@ -138,14 +138,58 @@ nonisolated struct CleanupV3Decode: Equatable, Sendable, Decodable {
 
 /// Surviving-pair punctuation readout weights `[9, 131]` + `bias[9]`.
 nonisolated struct CleanupV3PairReadout: Equatable, Sendable, Decodable {
-    var weight: [[Float]]
+    static let rows = 9
+    static let cols = 131
+
+    var weight: [[Float]] {
+        didSet {
+            flatWeight = Self.flatten(weight)
+        }
+    }
     var bias: [Float]
+    private(set) var flatWeight: [Float]
+
+    private enum CodingKeys: String, CodingKey {
+        case weight
+        case bias
+    }
+
+    init(weight: [[Float]], bias: [Float]) {
+        self.weight = weight
+        self.bias = bias
+        self.flatWeight = Self.flatten(weight)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let weight = try c.decode([[Float]].self, forKey: .weight)
+        let bias = try c.decode([Float].self, forKey: .bias)
+        self.weight = weight
+        self.bias = bias
+        self.flatWeight = Self.flatten(weight)
+    }
+
+    static func == (lhs: CleanupV3PairReadout, rhs: CleanupV3PairReadout) -> Bool {
+        lhs.weight == rhs.weight && lhs.bias == rhs.bias
+    }
 
     var isValid: Bool {
-        weight.count == 9
-            && bias.count == 9
-            && weight.allSatisfy { row in row.count == 131 && row.allSatisfy(\.isFinite) }
+        weight.count == Self.rows
+            && bias.count == Self.rows
+            && weight.allSatisfy { row in row.count == Self.cols && row.allSatisfy(\.isFinite) }
             && bias.allSatisfy(\.isFinite)
+    }
+
+    private static func flatten(_ weight: [[Float]]) -> [Float] {
+        guard weight.count == Self.rows, weight.allSatisfy({ $0.count == Self.cols }) else {
+            return []
+        }
+        var flat = [Float]()
+        flat.reserveCapacity(Self.rows * Self.cols)
+        for row in weight {
+            flat.append(contentsOf: row)
+        }
+        return flat
     }
 }
 
@@ -209,14 +253,87 @@ nonisolated struct CleanupV3Config: Equatable, Sendable {
         let heads: [String: [String]]
     }
 
+    struct CompiledActionCRFs: Sendable {
+        let qwen3: CleanupV3CRF.CompiledCRF
+        let parakeet: CleanupV3CRF.CompiledCRF
+        let apple: CleanupV3CRF.CompiledCRF
+
+        func crf(for asr: CleanupV3Asr) -> CleanupV3CRF.CompiledCRF {
+            switch asr {
+            case .qwen3: qwen3
+            case .parakeet: parakeet
+            case .apple: apple
+            }
+        }
+    }
+
     var schemaVersion: UInt32
     var maxSeqLen: Int
     var expectedFoldedMatmuls: Int
-    var actionCRF: CleanupV3CRF
+    var actionCRF: CleanupV3CRF {
+        didSet { compiledActionCRFs = Self.compileCRFs(base: actionCRF, decode: decode, byAsr: decodeByAsr) }
+    }
     var punctPair: CleanupV3PairReadout
     var prefixTokens: Bool
-    var decode: CleanupV3Decode
-    var decodeByAsr: [String: CleanupV3Decode]
+    var decode: CleanupV3Decode {
+        didSet { compiledActionCRFs = Self.compileCRFs(base: actionCRF, decode: decode, byAsr: decodeByAsr) }
+    }
+    var decodeByAsr: [String: CleanupV3Decode] {
+        didSet { compiledActionCRFs = Self.compileCRFs(base: actionCRF, decode: decode, byAsr: decodeByAsr) }
+    }
+    private(set) var compiledActionCRFs: CompiledActionCRFs
+
+    init(
+        schemaVersion: UInt32,
+        maxSeqLen: Int,
+        expectedFoldedMatmuls: Int,
+        actionCRF: CleanupV3CRF,
+        punctPair: CleanupV3PairReadout,
+        prefixTokens: Bool,
+        decode: CleanupV3Decode,
+        decodeByAsr: [String: CleanupV3Decode]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.maxSeqLen = maxSeqLen
+        self.expectedFoldedMatmuls = expectedFoldedMatmuls
+        self.actionCRF = actionCRF
+        self.punctPair = punctPair
+        self.prefixTokens = prefixTokens
+        self.decode = decode
+        self.decodeByAsr = decodeByAsr
+        self.compiledActionCRFs = Self.compileCRFs(base: actionCRF, decode: decode, byAsr: decodeByAsr)
+    }
+
+    static func == (lhs: CleanupV3Config, rhs: CleanupV3Config) -> Bool {
+        lhs.schemaVersion == rhs.schemaVersion
+            && lhs.maxSeqLen == rhs.maxSeqLen
+            && lhs.expectedFoldedMatmuls == rhs.expectedFoldedMatmuls
+            && lhs.actionCRF == rhs.actionCRF
+            && lhs.punctPair == rhs.punctPair
+            && lhs.prefixTokens == rhs.prefixTokens
+            && lhs.decode == rhs.decode
+            && lhs.decodeByAsr == rhs.decodeByAsr
+    }
+
+    private static func compileCRFs(
+        base: CleanupV3CRF,
+        decode: CleanupV3Decode,
+        byAsr: [String: CleanupV3Decode]
+    ) -> CompiledActionCRFs {
+        let canCompile = base.start.count == 15
+            && base.end.count == 15
+            && base.trans.count == 15
+            && base.trans.allSatisfy { $0.count == 15 }
+        guard canCompile else {
+            let empty = CleanupV3CRF.zeros(size: 15).compiled()
+            return CompiledActionCRFs(qwen3: empty, parakeet: empty, apple: empty)
+        }
+        return CompiledActionCRFs(
+            qwen3: CleanupV3CRF.actionCRF(base, keepBias: (byAsr[CleanupV3Asr.qwen3.name] ?? decode).keepBias).compiled(),
+            parakeet: CleanupV3CRF.actionCRF(base, keepBias: (byAsr[CleanupV3Asr.parakeet.name] ?? decode).keepBias).compiled(),
+            apple: CleanupV3CRF.actionCRF(base, keepBias: (byAsr[CleanupV3Asr.apple.name] ?? decode).keepBias).compiled()
+        )
+    }
 
     static func parse(_ json: String) throws -> CleanupV3Config {
         try parse(Data(json.utf8))
@@ -322,6 +439,72 @@ nonisolated struct CleanupV3Logits: Equatable, Sendable {
                 casing: row(heads[3], i, 4),
                 span: row(heads[4], i, 11)
             )
+        }
+    }
+}
+
+/// Contiguous flat representation of all five schema-3 heads for a full line of words.
+/// Eliminates allocating `5 * wordCount` tiny `[Float]` arrays on the Core ML hot path.
+nonisolated struct ScoredWindowLogits: Sendable {
+    let count: Int
+    var action: [Float]  // count * 15
+    var left: [Float]    // count * 64
+    var right: [Float]   // count * 64
+    var casing: [Float]  // count * 4
+    var span: [Float]    // count * 11
+
+    init(count: Int) {
+        self.count = count
+        self.action = [Float](repeating: 0, count: count * 15)
+        self.left = [Float](repeating: 0, count: count * 64)
+        self.right = [Float](repeating: 0, count: count * 64)
+        self.casing = [Float](repeating: 0, count: count * 4)
+        self.span = [Float](repeating: 0, count: count * 11)
+    }
+
+    init(from logits: [CleanupV3Logits]) {
+        let count = logits.count
+        self.count = count
+        var action = [Float]()
+        var left = [Float]()
+        var right = [Float]()
+        var casing = [Float]()
+        var span = [Float]()
+        action.reserveCapacity(count * 15)
+        left.reserveCapacity(count * 64)
+        right.reserveCapacity(count * 64)
+        casing.reserveCapacity(count * 4)
+        span.reserveCapacity(count * 11)
+        for item in logits {
+            action.append(contentsOf: item.action)
+            left.append(contentsOf: item.left)
+            right.append(contentsOf: item.right)
+            casing.append(contentsOf: item.casing)
+            span.append(contentsOf: item.span)
+        }
+        self.action = action
+        self.left = left
+        self.right = right
+        self.casing = casing
+        self.span = span
+    }
+
+    mutating func writeWord(at wordIndex: Int, from heads: [[Float]], tokenIndex: Int) {
+        Self.copyRow(src: heads[0], srcIndex: tokenIndex, dst: &action, dstIndex: wordIndex, width: 15)
+        Self.copyRow(src: heads[1], srcIndex: tokenIndex, dst: &left, dstIndex: wordIndex, width: 64)
+        Self.copyRow(src: heads[2], srcIndex: tokenIndex, dst: &right, dstIndex: wordIndex, width: 64)
+        Self.copyRow(src: heads[3], srcIndex: tokenIndex, dst: &casing, dstIndex: wordIndex, width: 4)
+        Self.copyRow(src: heads[4], srcIndex: tokenIndex, dst: &span, dstIndex: wordIndex, width: 11)
+    }
+
+    @inline(__always)
+    private static func copyRow(src: [Float], srcIndex: Int, dst: inout [Float], dstIndex: Int, width: Int) {
+        let srcOffset = srcIndex * width
+        let dstOffset = dstIndex * width
+        src.withUnsafeBufferPointer { srcBuf in
+            dst.withUnsafeMutableBufferPointer { dstBuf in
+                (dstBuf.baseAddress! + dstOffset).update(from: srcBuf.baseAddress! + srcOffset, count: width)
+            }
         }
     }
 }

@@ -200,7 +200,7 @@ final class FlowBarPanel {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleScreenParametersChanged()
             }
         }
@@ -298,15 +298,20 @@ final class FlowBarPanel {
     /// Re-slot a live pill (setting flip while visible). Compensates panel
     /// origin for the canvas anchor flip (`canvasHeight - currentHeight`) so
     /// switching Top↔Bottom glides continuously with zero 69.6 pt teleport.
-    func moveToSlot(_ position: FlowBarPosition, animated: Bool = true) {
+    func moveToSlot(
+        _ position: FlowBarPosition,
+        animated: Bool = true,
+        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    ) {
         guard !isDragging, let screen = pinnedScreen else { return }
-        if animated {
+        let shouldAnimate = animated && !reduceMotion
+        if shouldAnimate {
             compensateAnchorFlip(to: position)
         } else {
             content.anchorPosition = position
             content.layout(width: currentWidth, height: currentHeight, animated: false)
         }
-        setFrame(for: currentWidth, on: screen, position: position, animated: animated)
+        setFrame(for: currentWidth, on: screen, position: position, animated: shouldAnimate, reduceMotion: reduceMotion)
     }
 
     /// Keeps the capsule at the exact same screen Y when `anchorPosition` flips
@@ -360,7 +365,12 @@ final class FlowBarPanel {
         animated: Bool
     ) {
         content.show(visual: .streaming, animated: animated)
-        content.layout(width: currentWidth, height: currentHeight, animated: animated)
+        content.layout(
+            width: currentWidth,
+            height: currentHeight,
+            animated: animated,
+            deferCaptionPaint: true
+        )
         content.updateStreaming(
             committed: committed,
             volatile: volatile,
@@ -451,6 +461,7 @@ final class FlowBarPanel {
     /// resize-only re-show of a hidden panel would never repaint —
     /// the repeat-transform invisibility class).
     func hideNow() {
+        cancelSnapFeedback()
         cancelDragIfNeeded()
         setLiveValues(nil)
         content.suspendAnimations()
@@ -464,6 +475,7 @@ final class FlowBarPanel {
     func hide() {
         // Cancel-before-orderOut invariant (09 §2.2 class): tasks die in
         // the controller before this runs; orderOut is the last step.
+        cancelSnapFeedback()
         cancelDragIfNeeded()
         setLiveValues(nil)
         content.suspendAnimations()
@@ -494,7 +506,13 @@ final class FlowBarPanel {
         )
     }
 
-    private func setFrame(for width: CGFloat, on screen: NSScreen, position: FlowBarPosition, animated: Bool) {
+    private func setFrame(
+        for width: CGFloat,
+        on screen: NSScreen,
+        position: FlowBarPosition,
+        animated: Bool,
+        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    ) {
         let windowWidth = Self.canvasWidth
         let windowHeight = Self.canvasHeight
         let safeTop = FlowBarPosition.additionalSafeTopInset(for: screen)
@@ -506,7 +524,7 @@ final class FlowBarPanel {
             safeTopInset: safeTop
         )
         currentSlot = position
-        if animated {
+        if animated && !reduceMotion {
             NSAnimationContext.runAnimationGroup { context in
                 // Liquid-quick (v6, v8b): easeOut over snapDuration — the
                 // window lands fast with a soft settle, matched by the
@@ -630,11 +648,17 @@ extension FlowBarPanel: PillDragDelegate {
         lastTickedSlot = dragStartSlot
         // Ghosts at both slots, sized like the live pill; the slot under
         // the grab glows first — the user sees the choice immediately.
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         positionGhosts(on: screen)
         for (ghost, _, _) in ghostPanels() {
-            ghost.alphaValue = 0
-            ghost.orderFront(nil)
-            ghost.animator().alphaValue = 1
+            if reduceMotion {
+                ghost.alphaValue = 1
+                ghost.orderFront(nil)
+            } else {
+                ghost.alphaValue = 0
+                ghost.orderFront(nil)
+                ghost.animator().alphaValue = 1
+            }
         }
         highlightGhosts(centerY: pillFrame.midY, on: screen)
         // Stay above the ghosts for the whole drag.
@@ -668,17 +692,22 @@ extension FlowBarPanel: PillDragDelegate {
         dragTargetScreen = nil
         // Generation-guarded fade: a grab-drop-grab inside 0.12s must not
         // let the stale completion orderOut a live new drag (audit).
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let generation = ghostGeneration
         for (ghost, _, _) in ghostPanels() {
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.12
-                ghost.animator().alphaValue = 0
-            }, completionHandler: { [weak self, weak ghost] in
-                MainActor.assumeIsolated {
-                    guard self?.ghostGeneration == generation else { return }
-                    ghost?.orderOut(nil)
-                }
-            })
+            if reduceMotion {
+                ghost.orderOut(nil)
+            } else {
+                NSAnimationContext.runAnimationGroup({ context in
+                    context.duration = 0.12
+                    ghost.animator().alphaValue = 0
+                }, completionHandler: { [weak self, weak ghost] in
+                    MainActor.assumeIsolated {
+                        guard self?.ghostGeneration == generation else { return }
+                        ghost?.orderOut(nil)
+                    }
+                })
+            }
         }
         defer { onDragEnded?() }
         guard moved,
@@ -688,8 +717,13 @@ extension FlowBarPanel: PillDragDelegate {
         let target = FlowBarPosition.nearest(
             dropCenterY: pillFrame.midY, on: screen.visibleFrame
         )
-        compensateAnchorFlip(to: target)
-        setFrame(for: currentWidth, on: screen, position: target, animated: true)
+        if reduceMotion {
+            content.anchorPosition = target
+            content.layout(width: currentWidth, height: currentHeight, animated: false)
+        } else {
+            compensateAnchorFlip(to: target)
+        }
+        setFrame(for: currentWidth, on: screen, position: target, animated: true, reduceMotion: reduceMotion)
         // Land tick on ARRIVAL (v8b F1): the glide above runs snapDuration,
         // so this fires exactly as the pill settles — never at finger lift.
         // Same-slot drops still tick: the placement registered, felt.

@@ -36,7 +36,7 @@ enum SpeechReadiness: Error, Equatable, Sendable {
 }
 
 extension SpeechReadiness: LocalizedError {
-    var errorDescription: String? {
+    nonisolated var errorDescription: String? {
         switch self {
         case .unsupportedLocale:
             return "This language is unavailable offline."

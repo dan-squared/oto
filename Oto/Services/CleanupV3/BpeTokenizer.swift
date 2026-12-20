@@ -35,74 +35,6 @@ nonisolated final class BpeTokenizer: Sendable {
         let firstTokenPositions: [Int]
     }
 
-    private struct TokenizerFile: Decodable {
-        let added_tokens: [AddedToken]?
-        let normalizer: TypedComponent?
-        let pre_tokenizer: PreTokenizerComponent?
-        let model: ModelComponent
-    }
-
-    private struct AddedToken: Decodable {
-        let id: UInt32
-        let content: String
-    }
-
-    private struct TypedComponent: Decodable {
-        let type: String
-    }
-
-    private struct PreTokenizerComponent: Decodable {
-        let type: String
-        let add_prefix_space: Bool?
-        let use_regex: Bool?
-    }
-
-    private struct ModelComponent: Decodable {
-        let type: String
-        let vocab: [String: UInt32]
-        let merges: [MergeEntry]
-
-        private enum CodingKeys: String, CodingKey { case type, vocab, merges }
-
-        // Array-level merge decoding: probing the element type per entry
-        // (try? decode [String], catch, try String) threw a DecodingError
-        // for every one of ~50k string-form merges. Decode the whole field
-        // as [String] first (joined form), else [[String]] (pair form) —
-        // at most ONE failed decode for the entire tokenizer file.
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            type = try container.decode(String.self, forKey: .type)
-            vocab = try container.decode([String: UInt32].self, forKey: .vocab)
-            if let joined = try? container.decode([String].self, forKey: .merges) {
-                merges = joined.map(MergeEntry.joined)
-            } else {
-                let pairs = try container.decode([[String]].self, forKey: .merges)
-                merges = pairs.compactMap { pair in
-                    pair.count == 2 ? MergeEntry.pair(pair[0], pair[1]) : nil
-                }
-            }
-        }
-    }
-
-    private enum MergeEntry: Decodable {
-        case pair(String, String)
-        case joined(String)
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.singleValueContainer()
-            if let pair = try? container.decode([String].self), pair.count == 2 {
-                self = .pair(pair[0], pair[1])
-            } else if let joined = try? container.decode(String.self) {
-                self = .joined(joined)
-            } else {
-                throw DecodingError.dataCorruptedError(
-                    in: container,
-                    debugDescription: "Expected merge pair or space-joined string"
-                )
-            }
-        }
-    }
-
     private struct MergeResult: Sendable {
         let rank: UInt32
         let merged: UInt32
@@ -168,27 +100,61 @@ nonisolated final class BpeTokenizer: Sendable {
     }
 
     static func fromJSON(_ data: Data) throws -> BpeTokenizer {
-        let file: TokenizerFile
+        let parsed: Any
         do {
-            file = try JSONDecoder().decode(TokenizerFile.self, from: data)
+            parsed = try JSONSerialization.jsonObject(with: data, options: [])
         } catch {
             throw TokenizerError.unreadable(error.localizedDescription)
         }
-
-        guard file.model.type == "BPE" else {
+        guard let root = parsed as? [String: Any] else {
+            throw TokenizerError.unreadable("expected top-level JSON object")
+        }
+        guard let model = root["model"] as? [String: Any],
+              let modelType = model["type"] as? String else {
+            throw TokenizerError.unreadable("missing model.type")
+        }
+        guard modelType == "BPE" else {
             throw TokenizerError.unsupported("model")
         }
-        if let normalizer = file.normalizer, normalizer.type != "NFC" {
-            throw TokenizerError.unsupported("normalizer")
+        if let normalizerObj = root["normalizer"], !(normalizerObj is NSNull) {
+            guard let normalizer = normalizerObj as? [String: Any],
+                  let normalizerType = normalizer["type"] as? String else {
+                throw TokenizerError.unreadable("invalid normalizer")
+            }
+            if normalizerType != "NFC" {
+                throw TokenizerError.unsupported("normalizer")
+            }
         }
-        guard let pre = file.pre_tokenizer,
-              pre.type == "ByteLevel",
-              (pre.add_prefix_space ?? false) == false,
-              (pre.use_regex ?? true) == true else {
+        guard let pre = root["pre_tokenizer"] as? [String: Any],
+              let preType = pre["type"] as? String else {
+            throw TokenizerError.unreadable("missing pre_tokenizer")
+        }
+        let addPrefixSpace = (pre["add_prefix_space"] as? Bool) ?? false
+        let useRegex = (pre["use_regex"] as? Bool) ?? true
+        guard preType == "ByteLevel",
+              addPrefixSpace == false,
+              useRegex == true else {
             throw TokenizerError.unsupported("pre-tokenizer")
         }
+        guard let rawVocab = model["vocab"] as? [String: Any] else {
+            throw TokenizerError.unreadable("missing model.vocab")
+        }
+        var vocab: [String: UInt32] = [:]
+        vocab.reserveCapacity(rawVocab.count)
+        for (token, value) in rawVocab {
+            guard let num = value as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID(),
+                  let id = UInt32(exactly: num.int64Value),
+                  Double(id) == num.doubleValue else {
+                throw TokenizerError.unreadable("invalid vocab token ID")
+            }
+            vocab[token] = id
+        }
 
-        let vocab = file.model.vocab
+        guard let rawMerges = model["merges"] as? [Any] else {
+            throw TokenizerError.unreadable("missing model.merges")
+        }
+
         var byteTokenIDs = [UInt32?](repeating: nil, count: 256)
         for byte in 0..<256 {
             byteTokenIDs[byte] = vocab[String(byteChars[byte])]
@@ -198,18 +164,19 @@ nonisolated final class BpeTokenizer: Sendable {
         }
 
         var merges: [UInt64: MergeResult] = [:]
-        merges.reserveCapacity(file.model.merges.count)
-        for (rank, entry) in file.model.merges.enumerated() {
+        merges.reserveCapacity(rawMerges.count)
+        for (rank, entry) in rawMerges.enumerated() {
             let left: String
             let right: String
-            switch entry {
-            case .pair(let l, let r):
-                left = l
-                right = r
-            case .joined(let joined):
+            if let joined = entry as? String {
                 guard let space = joined.firstIndex(of: " ") else { continue }
                 left = String(joined[..<space])
                 right = String(joined[joined.index(after: space)...])
+            } else if let pair = entry as? [String], pair.count == 2 {
+                left = pair[0]
+                right = pair[1]
+            } else {
+                throw TokenizerError.unreadable("invalid merge entry")
             }
             let mergedText = left + right
             if let leftID = vocab[left],
@@ -222,7 +189,24 @@ nonisolated final class BpeTokenizer: Sendable {
             }
         }
 
-        let allAdded = file.added_tokens ?? []
+        var allAdded: [(content: String, id: UInt32)] = []
+        if let rawAddedObj = root["added_tokens"], !(rawAddedObj is NSNull) {
+            guard let rawAdded = rawAddedObj as? [[String: Any]] else {
+                throw TokenizerError.unreadable("invalid added_tokens")
+            }
+            allAdded.reserveCapacity(rawAdded.count)
+            for item in rawAdded {
+                guard let content = item["content"] as? String,
+                      let num = item["id"] as? NSNumber,
+                      CFGetTypeID(num) != CFBooleanGetTypeID(),
+                      let id = UInt32(exactly: num.int64Value),
+                      Double(id) == num.doubleValue else {
+                    throw TokenizerError.unreadable("invalid added token entry")
+                }
+                allAdded.append((content: content, id: id))
+            }
+        }
+
         func special(_ name: String) throws -> UInt32 {
             guard let token = allAdded.first(where: { $0.content == name }) else {
                 throw TokenizerError.missingSpecialToken(name)
@@ -234,7 +218,6 @@ nonisolated final class BpeTokenizer: Sendable {
 
         let addedTokens = allAdded
             .filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map { (content: $0.content, id: $0.id) }
             .sorted { $0.content.utf8.count > $1.content.utf8.count }
 
         return BpeTokenizer(
@@ -295,7 +278,7 @@ nonisolated final class BpeTokenizer: Sendable {
             var bestLength = 0
 
             for (content, id) in addedTokens {
-                guard let range = rest.range(of: content) else { continue }
+                guard let range = rest.range(of: content, options: .literal) else { continue }
                 let length = content.utf8.count
                 if let current = bestRange {
                     if range.lowerBound < current.lowerBound
@@ -373,20 +356,61 @@ nonisolated final class BpeTokenizer: Sendable {
 
     private func encodeText(_ text: String, isASCII: Bool, into ids: inout [UInt32]) {
         guard !text.isEmpty else { return }
-        // Fast path for single-piece pure-ASCII letter or digit words (90%+ of English tokens),
-        // skipping NSString bridging and ICU piecesRegex entirely.
+        // Fast path for pure-ASCII letter/digit words with optional trailing ASCII
+        // punctuation (e.g. "hello", "hello,", "2026."), skipping NSString bridging
+        // and ICU piecesRegex entirely.
         if isASCII {
-            let bytes = text.utf8
-            var allLetters = true
-            var allDigits = true
-            for b in bytes {
-                if !((b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)) { allLetters = false }
-                if !(b >= 0x30 && b <= 0x39) { allDigits = false }
-                if !allLetters && !allDigits { break }
-            }
-            if allLetters || allDigits {
-                encodePiece(text[...], into: &ids)
-                return
+            let utf8 = text.utf8
+            var idx = utf8.startIndex
+            let end = utf8.endIndex
+            let first = utf8[idx]
+            let isLetterHead = (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A)
+            let isDigitHead = first >= 0x30 && first <= 0x39
+            if isLetterHead || isDigitHead {
+                idx = utf8.index(after: idx)
+                if isLetterHead {
+                    while idx < end {
+                        let b = utf8[idx]
+                        if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) {
+                            idx = utf8.index(after: idx)
+                        } else {
+                            break
+                        }
+                    }
+                } else {
+                    while idx < end {
+                        let b = utf8[idx]
+                        if b >= 0x30 && b <= 0x39 {
+                            idx = utf8.index(after: idx)
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if idx == end {
+                    encodePiece(text[...], into: &ids)
+                    return
+                }
+                // Check if remainder is solely ASCII punctuation (0x21...0x7E excluding alnum).
+                let splitIdx = idx
+                var allPunct = true
+                while idx < end {
+                    let b = utf8[idx]
+                    let isAsciiPrint = b >= 0x21 && b <= 0x7E
+                    let isAlnum = (b >= 0x30 && b <= 0x39)
+                        || (b >= 0x41 && b <= 0x5A)
+                        || (b >= 0x61 && b <= 0x7A)
+                    if !isAsciiPrint || isAlnum {
+                        allPunct = false
+                        break
+                    }
+                    idx = utf8.index(after: idx)
+                }
+                if allPunct {
+                    encodePiece(text[..<splitIdx], into: &ids)
+                    encodePiece(text[splitIdx...], into: &ids)
+                    return
+                }
             }
         }
         let nsText = text as NSString
@@ -398,6 +422,66 @@ nonisolated final class BpeTokenizer: Sendable {
         for match in matches {
             guard let range = Range(match.range, in: text) else { continue }
             encodePiece(text[range], into: &ids)
+        }
+    }
+
+    private struct MergeHeapEntry {
+        let rank: UInt32
+        let left: Int
+        let right: Int
+        let leftVer: UInt32
+        let rightVer: UInt32
+        let merged: UInt32
+
+        @inline(__always)
+        static func precedes(_ a: MergeHeapEntry, _ b: MergeHeapEntry) -> Bool {
+            a.rank < b.rank || (a.rank == b.rank && a.left < b.left)
+        }
+    }
+
+    private struct MergeMinHeap {
+        private var storage: [MergeHeapEntry] = []
+
+        mutating func reserveCapacity(_ n: Int) { storage.reserveCapacity(n) }
+
+        mutating func push(_ entry: MergeHeapEntry) {
+            storage.append(entry)
+            var i = storage.count - 1
+            while i > 0 {
+                let parent = (i - 1) >> 1
+                if MergeHeapEntry.precedes(storage[i], storage[parent]) {
+                    storage.swapAt(i, parent)
+                    i = parent
+                } else {
+                    break
+                }
+            }
+        }
+
+        mutating func pop() -> MergeHeapEntry? {
+            guard !storage.isEmpty else { return nil }
+            let top = storage[0]
+            let last = storage.removeLast()
+            if !storage.isEmpty {
+                storage[0] = last
+                var i = 0
+                let count = storage.count
+                while true {
+                    let left = (i << 1) + 1
+                    let right = left + 1
+                    var smallest = i
+                    if left < count && MergeHeapEntry.precedes(storage[left], storage[smallest]) {
+                        smallest = left
+                    }
+                    if right < count && MergeHeapEntry.precedes(storage[right], storage[smallest]) {
+                        smallest = right
+                    }
+                    if smallest == i { break }
+                    storage.swapAt(i, smallest)
+                    i = smallest
+                }
+            }
+            return top
         }
     }
 
@@ -414,21 +498,81 @@ nonisolated final class BpeTokenizer: Sendable {
                 symbols.append(id)
             }
         }
-        while symbols.count >= 2 {
-            var bestRank = UInt32.max
-            var bestIndex = -1
-            var bestMerged: UInt32 = 0
-            for index in 0..<(symbols.count - 1) {
-                if let candidate = merges[Self.pairKey(symbols[index], symbols[index + 1])],
-                   candidate.rank < bestRank {
-                    bestRank = candidate.rank
-                    bestIndex = index
-                    bestMerged = candidate.merged
+        if symbols.count > 32 {
+            // Linked-list + min-heap BPE merge: O(L log L), breaking equal-rank
+            // ties strictly by leftmost node index.
+            let m = symbols.count
+            var prev = [Int](repeating: -1, count: m)
+            var next = [Int](repeating: -1, count: m)
+            var alive = [Bool](repeating: true, count: m)
+            var ver = [UInt32](repeating: 0, count: m)
+            var heap = MergeMinHeap()
+            heap.reserveCapacity(m * 2)
+            for i in 0..<m {
+                prev[i] = i - 1
+                next[i] = (i + 1 < m) ? (i + 1) : -1
+                if i + 1 < m, let cand = merges[Self.pairKey(symbols[i], symbols[i + 1])] {
+                    heap.push(MergeHeapEntry(
+                        rank: cand.rank, left: i, right: i + 1,
+                        leftVer: 0, rightVer: 0, merged: cand.merged
+                    ))
                 }
             }
-            guard bestIndex >= 0 else { break }
-            symbols[bestIndex] = bestMerged
-            symbols.remove(at: bestIndex + 1)
+            while let entry = heap.pop() {
+                let l = entry.left
+                let r = entry.right
+                guard alive[l], alive[r], next[l] == r,
+                      ver[l] == entry.leftVer, ver[r] == entry.rightVer else {
+                    continue
+                }
+                symbols[l] = entry.merged
+                ver[l] &+= 1
+                alive[r] = false
+                ver[r] &+= 1
+                let after = next[r]
+                next[l] = after
+                if after != -1 {
+                    prev[after] = l
+                }
+                let before = prev[l]
+                if before != -1, let cand = merges[Self.pairKey(symbols[before], symbols[l])] {
+                    heap.push(MergeHeapEntry(
+                        rank: cand.rank, left: before, right: l,
+                        leftVer: ver[before], rightVer: ver[l], merged: cand.merged
+                    ))
+                }
+                if after != -1, let cand = merges[Self.pairKey(symbols[l], symbols[after])] {
+                    heap.push(MergeHeapEntry(
+                        rank: cand.rank, left: l, right: after,
+                        leftVer: ver[l], rightVer: ver[after], merged: cand.merged
+                    ))
+                }
+            }
+            var compacted: [UInt32] = []
+            compacted.reserveCapacity(m)
+            var cur = 0
+            while cur != -1 {
+                compacted.append(symbols[cur])
+                cur = next[cur]
+            }
+            symbols = compacted
+        } else {
+            while symbols.count >= 2 {
+                var bestRank = UInt32.max
+                var bestIndex = -1
+                var bestMerged: UInt32 = 0
+                for index in 0..<(symbols.count - 1) {
+                    if let candidate = merges[Self.pairKey(symbols[index], symbols[index + 1])],
+                       candidate.rank < bestRank {
+                        bestRank = candidate.rank
+                        bestIndex = index
+                        bestMerged = candidate.merged
+                    }
+                }
+                guard bestIndex >= 0 else { break }
+                symbols[bestIndex] = bestMerged
+                symbols.remove(at: bestIndex + 1)
+            }
         }
         pieceCache.withLock { cache in
             if cache.count >= Self.pieceCacheLimit {

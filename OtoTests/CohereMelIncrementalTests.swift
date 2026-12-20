@@ -50,7 +50,42 @@ struct CohereMelIncrementalTests {
         _ = incremental.computePaddedFlat(audio: Array(audio.prefix(4_800)))
         let got = incremental.computePaddedFlat(audio: audio)
         #expect(got.featureLength == cold.featureLength)
-        #expect(got.mel == cold.mel)
+        #expect(got.mel.count == cold.mel.count)
+        // AMX/NEON BLAS SGEMM tile sizes (N=51 vs N=80) can differ by ~1–2 FP32 ULPs
+        // (~1e-6 after CMVN), 500x tighter than FP16 encoder precision; padded tail is exact 0.
+        var maxDiff: Float = 0
+        for i in 0..<cold.mel.count {
+            let d = abs(got.mel[i] - cold.mel[i])
+            if d > maxDiff { maxDiff = d }
+        }
+        #expect(maxDiff < 2e-6)
+        let fixedFrames = 3_500
+        for m in 0..<128 {
+            for f in got.featureLength..<fixedFrames {
+                #expect(got.mel[m * fixedFrames + f] == 0)
+            }
+        }
+    }
+
+    @Test("incremental streamToken and computePaddedInto match cold compute")
+    func incrementalStreamTokenAndIntoMatchCold() {
+        let audio = makeAudio(count: 16_000)
+        let cold = CohereMelSpectrogram().computePaddedFlat(audio: audio)
+        let mel = CohereMelSpectrogram()
+        var dst = [Float](repeating: -99, count: 128 * 3_500)
+        _ = dst.withUnsafeMutableBufferPointer { buf in
+            mel.computePaddedInto(audio: Array(audio.prefix(6_400)), streamToken: 7, destination: buf.baseAddress!)
+        }
+        let featureLength = dst.withUnsafeMutableBufferPointer { buf in
+            mel.computePaddedInto(audio: audio, streamToken: 7, destination: buf.baseAddress!)
+        }
+        #expect(featureLength == cold.featureLength)
+        var maxDiff: Float = 0
+        for i in 0..<cold.mel.count {
+            let d = abs(dst[i] - cold.mel[i])
+            if d > maxDiff { maxDiff = d }
+        }
+        #expect(maxDiff < 2e-6)
     }
 
     @Test("quietest window includes the final full window")

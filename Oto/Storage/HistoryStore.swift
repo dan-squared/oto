@@ -92,6 +92,8 @@ final class HistoryStore {
     private var saveGeneration: UInt64 = 0
     private var pendingSaveTask: Task<Void, Never>?
 
+    var hasPendingSaves: Bool { pendingSaveTask != nil }
+
     init(persistence: LocalPersistence, defaults: UserDefaults = .standard) {
         self.persistence = persistence
         self.defaults = defaults
@@ -176,19 +178,21 @@ final class HistoryStore {
         guard enabled() else { return }
         let clean = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        let cutoff = Date().addingTimeInterval(TimeInterval(-Self.maxAgeDays * 24 * 3600))
+        guard date > cutoff else { return }
         let raw = rawText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedRaw: String? = (raw?.isEmpty == false)
+            ? raw.map { String($0.prefix(HistoryEntry.maxTextLength)) }
+            : nil
         hasLocalMutations = true
         let newEntry = HistoryEntry(
             finalText: String(clean.prefix(HistoryEntry.maxTextLength)),
             createdAt: date,
             bundleIdentifier: bundleID,
-            rawText: raw.flatMap { String($0.prefix(HistoryEntry.maxTextLength)) },
-            wasCleaned: wasCleaned && !(raw?.isEmpty ?? true)
+            rawText: normalizedRaw,
+            wasCleaned: wasCleaned && normalizedRaw != nil
         )
-        let cutoff = Date().addingTimeInterval(TimeInterval(-Self.maxAgeDays * 24 * 3600))
-        if newEntry.createdAt > cutoff,
-           entries.isEmpty || newEntry.createdAt > entries[0].createdAt
-        {
+        if entries.isEmpty || newEntry.createdAt > entries[0].createdAt {
             entries.insert(newEntry, at: 0)
             if entries.count > Self.maxEntries {
                 entries.removeSubrange(Self.maxEntries...)
@@ -206,9 +210,16 @@ final class HistoryStore {
         await persist(awaitCompletion: false)
     }
 
-    /// Awaits any in-flight asynchronous history write (used on app quit).
+    /// Awaits all in-flight and chained asynchronous history writes (used on app quit).
     func flushPendingSaves() async {
-        await pendingSaveTask?.value
+        while let task = pendingSaveTask {
+            let gen = saveGeneration
+            await task.value
+            if saveGeneration == gen {
+                pendingSaveTask = nil
+                break
+            }
+        }
     }
 
     /// Undo AI edit (E1): restores the raw wording on a cleaned entry,
@@ -229,8 +240,10 @@ final class HistoryStore {
 
     func remove(id: UUID) async {
         await waitForLoadIfNeeded()
-        hasLocalMutations = true
+        let beforeCount = entries.count
         entries.removeAll { $0.id == id }
+        guard entries.count != beforeCount else { return }
+        hasLocalMutations = true
         entriesVersion &+= 1
         await persist()
     }
@@ -285,6 +298,11 @@ final class HistoryStore {
         let task = Task {
             await previous?.value
             guard generation == self.saveGeneration else { return }
+            defer {
+                if generation == self.saveGeneration {
+                    self.pendingSaveTask = nil
+                }
+            }
             do {
                 try await VersionedStoreFile.save(snapshot, filename: Self.filename, via: self.persistence)
                 if generation == self.saveGeneration {

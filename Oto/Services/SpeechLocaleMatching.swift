@@ -38,8 +38,9 @@ enum SpeechLocaleMatching: Sendable {
 
         // `locale.language.region`, not `locale.region`: the latter reports
         // the regional override rather than the region of the language.
-        if let region = locale.language.region?.identifier {
-            if let script,
+        let region = locale.language.region?.identifier
+        if let script {
+            if let region,
                let scriptRegional = ordered.first(where: {
                    $0.language.languageCode?.identifier == language
                        && $0.language.script?.identifier == script
@@ -48,23 +49,31 @@ enum SpeechLocaleMatching: Sendable {
             {
                 return scriptRegional
             }
-            if let regional = ordered.first(where: {
+            // Prefer matching script over same-region with a mismatched script
+            // (e.g., `zh-Hant-HK` picks `zh-Hant-TW`, not `zh-Hans-HK`, and
+            // `zh-Hant` picks `zh-Hant-TW` / `zh_TW` rather than `zh_CN`).
+            if let scriptMatch = ordered.first(where: {
                 $0.language.languageCode?.identifier == language
-                    && $0.language.region?.identifier == region
+                    && $0.language.script?.identifier == script
             }) {
-                return regional
+                return scriptMatch
             }
         }
 
-        // Respect script before falling back across scripts (e.g., `zh-Hant`
-        // should match `zh-Hant-TW` / `zh_TW` rather than `zh-Hans-CN` / `zh_CN`).
-        if let script,
-           let scriptMatch = ordered.first(where: {
-               $0.language.languageCode?.identifier == language
-                   && $0.language.script?.identifier == script
+        if let region,
+           let regional = ordered.first(where: { candidate in
+               guard candidate.language.languageCode?.identifier == language,
+                     candidate.language.region?.identifier == region
+               else { return false }
+               if let script, let candidateScript = candidate.language.script?.identifier,
+                  candidateScript != script
+               {
+                   return false
+               }
+               return true
            })
         {
-            return scriptMatch
+            return regional
         }
 
         return ordered.first { $0.language.languageCode?.identifier == language }

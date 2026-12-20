@@ -225,6 +225,11 @@ final class SnippetStore {
         self.persistence = persistence
     }
 
+    private static func duplicateKey(for name: String) -> String {
+        let normalized = TranscriptPipeline.normalizeTriggerPhrase(name)
+        return normalized.isEmpty ? name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : normalized
+    }
+
     func load() async {
         if let existing = loadTask {
             await existing.value
@@ -253,9 +258,9 @@ final class SnippetStore {
                     self.snippets = diskSnippets
                 } else {
                     let localIDs = Set(self.snippets.map(\.id))
-                    let localNames = Set(self.snippets.map { $0.name.lowercased() })
+                    let localNames = Set(self.snippets.map { Self.duplicateKey(for: $0.name) })
                     let merged = self.snippets + diskSnippets.filter {
-                        !localIDs.contains($0.id) && !localNames.contains($0.name.lowercased())
+                        !localIDs.contains($0.id) && !localNames.contains(Self.duplicateKey(for: $0.name))
                     }
                     self.snippets = Array(merged.prefix(Snippet.maxSnippets))
                     if !diskSnippets.isEmpty {
@@ -352,7 +357,8 @@ final class SnippetStore {
             return .failure(.emptyAppScope)
         }
         guard snippets.count < Snippet.maxSnippets else { return .failure(.storeFull) }
-        if snippets.contains(where: { $0.name.lowercased() == cleanName.lowercased() }) {
+        let nameKey = Self.duplicateKey(for: cleanName)
+        if snippets.contains(where: { Self.duplicateKey(for: $0.name) == nameKey }) {
             return .failure(.duplicateName)
         }
         let snippet = Snippet(
@@ -398,7 +404,8 @@ final class SnippetStore {
             return .failure(.emptyAppScope)
         }
         fixed.bundleIDs = cleanScopes
-        if snippets.contains(where: { $0.id != fixed.id && $0.name.lowercased() == fixed.name.lowercased() }) {
+        let nameKey = Self.duplicateKey(for: fixed.name)
+        if snippets.contains(where: { $0.id != fixed.id && Self.duplicateKey(for: $0.name) == nameKey }) {
             return .failure(.duplicateName)
         }
         hasLocalMutations = true

@@ -250,8 +250,8 @@ actor AppleAudioCapture: AudioCaptureServing {
         // A leftover observer would stack listeners that race to rebuild.
         removeConfigObserver()
         if let old = engine {
-            old.stop()
             old.inputNode.removeTap(onBus: 0)
+            old.stop()
             engine = nil
         }
         let fresh = AVAudioEngine()
@@ -337,10 +337,12 @@ actor AppleAudioCapture: AudioCaptureServing {
     }
 
     private func addConfigObserver() {
+        removeConfigObserver()
+        guard let engine else { return }
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
             Task { await self?.handleConfigurationChange() }
         }
@@ -399,11 +401,9 @@ actor AppleAudioCapture: AudioCaptureServing {
             rebuildFailureCount += 1
             if rebuildFailureCount == 1 {
                 // Transient device-switch error (e.g. Bluetooth SCO bring-up
-                // reporting 0 Hz): keep the observer alive and retry once after
-                // the quiet window instead of abandoning the session.
-                // restart() removed the observer on its way out — re-add it
-                // so changes during the retry window are still observed.
-                addConfigObserver()
+                // reporting 0 Hz): retry once after the quiet window instead
+                // of abandoning the session. Do not register a wildcard
+                // observer when `engine == nil`.
                 log.info("audio rebuild transient failure; scheduling retry after quiet window")
                 let quiet = debounce.quietNanoseconds
                 pendingRebuild?.cancel()

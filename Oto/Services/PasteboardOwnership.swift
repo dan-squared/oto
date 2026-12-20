@@ -277,6 +277,16 @@ final class SharedClipboardOwner {
     /// Adopts the still-owned original snapshot if an in-flight Oto restore
     /// owns `pasteboard`; otherwise snapshots `pasteboard` fresh.
     func adoptOrCapture(from pasteboard: NSPasteboard) -> PasteboardSnapshot.CaptureResult {
+        adoptOrCaptureDetailed(from: pasteboard).snapshot
+    }
+
+    /// Detailed variant returning the adopted `PasteboardReceipt` when a
+    /// pending Oto restore was taken over, so callers whose subsequent Cmd+C
+    /// fails or times out can still restore the user's true original clipboard
+    /// instead of leaving Oto's transient marker behind.
+    func adoptOrCaptureDetailed(
+        from pasteboard: NSPasteboard
+    ) -> (snapshot: PasteboardSnapshot.CaptureResult, adoptedReceipt: PasteboardReceipt?) {
         if let pendingSaved = pendingRestoreSaved,
            let pendingReceipt = pendingRestoreReceipt,
            pendingReceipt.stillOwned(by: pasteboard)
@@ -285,13 +295,13 @@ final class SharedClipboardOwner {
             pendingRestoreTask = nil
             pendingRestoreSaved = nil
             pendingRestoreReceipt = nil
-            return pendingSaved
+            return (pendingSaved, pendingReceipt)
         }
         pendingRestoreTask?.cancel()
         pendingRestoreTask = nil
         pendingRestoreSaved = nil
         pendingRestoreReceipt = nil
-        return PasteboardSnapshot.captureDetailed(pasteboard)
+        return (PasteboardSnapshot.captureDetailed(pasteboard), nil)
     }
 
     func scheduleRestore(

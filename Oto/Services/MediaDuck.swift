@@ -227,10 +227,14 @@ final class MediaDuck: MediaDucking {
     /// Monotonic generation guarding async `duck()` / `restore()` suspensions
     /// so a rapid cancel + new session can never race or corrupt state.
     private var operationGeneration: UInt64 = 0
+    /// Single FIFO serialization chain for ALL CoreAudio HAL duck / restore /
+    /// rollback operations so detached HAL writes never race each other and a
+    /// stale cancelled session can never unmute a newer active session.
+    private var halChain: Task<Void, Never>?
 
-    private enum DuckOutcome {
-        case noControl, silent, inactive, setFailed
-        case ducked(volume: Float32, device: AudioObjectID, uid: String?)
+    private enum DuckReadOutcome: Sendable {
+        case noControl, silent, inactive
+        case ready(volume: Float32, device: AudioObjectID, uid: String?)
     }
 
     private enum RestoreOutcome {
@@ -314,6 +318,19 @@ final class MediaDuck: MediaDucking {
         }
     }
 
+    private func runSerializedHAL(_ work: @escaping @MainActor () async -> Void) async {
+        let prior = halChain
+        let task = Task { @MainActor in
+            await prior?.value
+            await work()
+        }
+        halChain = task
+        await task.value
+        if halChain == task {
+            halChain = nil
+        }
+    }
+
     func duck(sessionID: UUID) async {
         guard isEnabled else {
             pendingSampleTask?.cancel()
@@ -322,7 +339,9 @@ final class MediaDuck: MediaDucking {
             // Heal any stranded slot left behind by a prior failed restore
             // even if the user subsequently toggled MediaDuck off.
             if let stranded = duckedSessionID {
-                await finishRestore(sessionID: stranded)
+                await runSerializedHAL { [weak self] in
+                    await self?.finishRestoreSerialized(sessionID: stranded)
+                }
             }
             return
         }
@@ -353,58 +372,79 @@ final class MediaDuck: MediaDucking {
         }
         guard operationGeneration == gen, duckedSessionID == nil else { return }
 
-        let hal = self.hal
-        let outcome = await Task.detached(priority: .userInitiated) { () -> DuckOutcome in
-            guard let current = hal.currentVolume(),
-                  hal.deviceHasVolumeControl(current.device)
-            else { return .noControl }
-            guard current.volume > 0.001 else { return .silent }
-            let active = sample ?? hal.isOutputActive(onDevice: current.device)
-            guard active else { return .inactive }
-            guard hal.setVolume(0.0, onDevice: current.device) else { return .setFailed }
-            return .ducked(
-                volume: current.volume, device: current.device,
-                uid: hal.deviceUID(for: current.device))
-        }.value
+        await runSerializedHAL { [weak self] in
+            guard let self else { return }
+            guard self.operationGeneration == gen,
+                  self.duckedSessionID == nil,
+                  self.isEnabled
+            else { return }
 
-        // If `restore()` or a newer session's `duck()` superseded us while the
-        // detached HAL write was in flight, immediately undo the mute so we
-        // never leave the user's audio stuck muted or clobber a newer session.
-        if operationGeneration != gen {
-            if case .ducked(let volume, let device, _) = outcome {
-                _ = await Task.detached(priority: .userInitiated) {
-                    hal.setVolume(volume, onDevice: device)
+            let hal = self.hal
+            let readOutcome = await Task.detached(priority: .userInitiated) { () -> DuckReadOutcome in
+                guard let current = hal.currentVolume(),
+                      hal.deviceHasVolumeControl(current.device)
+                else { return .noControl }
+                guard current.volume > 0.001 else { return .silent }
+                let active = sample ?? hal.isOutputActive(onDevice: current.device)
+                guard active else { return .inactive }
+                return .ready(
+                    volume: current.volume,
+                    device: current.device,
+                    uid: hal.deviceUID(for: current.device)
+                )
+            }.value
+
+            // Re-check ownership before touching HAL volume: if `restore()`
+            // invalidated this session while querying volume, skip muting
+            // completely (zero rollback needed).
+            guard self.operationGeneration == gen, self.duckedSessionID == nil else { return }
+
+            switch readOutcome {
+            case .noControl:
+                self.log.info("duck skipped — no vmvc control on default output")
+                return
+            case .silent:
+                self.log.info("duck skipped — output already silent")
+                return
+            case .inactive:
+                self.log.info("duck skipped — no audio playing on default output")
+                return
+            case .ready(let volume, let device, let uid):
+                // Persist crash-recovery state BEFORE calling `setVolume(0.0)`
+                // so a kill during the HAL syscall still restores on relaunch.
+                self.defaults.set(true, forKey: MediaDuckSettings.crashedKey)
+                self.defaults.set(volume, forKey: MediaDuckSettings.savedVolumeKey)
+                self.defaults.set(Int(device), forKey: MediaDuckSettings.savedDeviceKey)
+                if let uid {
+                    self.defaults.set(uid, forKey: MediaDuckSettings.savedDeviceUIDKey)
+                } else {
+                    self.defaults.removeObject(forKey: MediaDuckSettings.savedDeviceUIDKey)
+                }
+
+                let didMute = await Task.detached(priority: .userInitiated) {
+                    hal.setVolume(0.0, onDevice: device)
                 }.value
-            }
-            return
-        }
 
-        switch outcome {
-        case .noControl:
-            log.info("duck skipped — no vmvc control on default output")
-            return
-        case .silent:
-            log.info("duck skipped — output already silent")
-            return
-        case .inactive:
-            log.info("duck skipped — no audio playing on default output")
-            return
-        case .setFailed:
-            log.error("duck set failed — leaving volume untouched")
-            return
-        case .ducked(let volume, let device, let uid):
-            duckedSessionID = sessionID
-            savedVolume = volume
-            savedDevice = device
-            defaults.set(true, forKey: MediaDuckSettings.crashedKey)
-            defaults.set(volume, forKey: MediaDuckSettings.savedVolumeKey)
-            defaults.set(Int(device), forKey: MediaDuckSettings.savedDeviceKey)
-            if let uid {
-                defaults.set(uid, forKey: MediaDuckSettings.savedDeviceUIDKey)
-            } else {
-                defaults.removeObject(forKey: MediaDuckSettings.savedDeviceUIDKey)
+                guard didMute else {
+                    self.defaults.set(false, forKey: MediaDuckSettings.crashedKey)
+                    self.defaults.removeObject(forKey: MediaDuckSettings.savedDeviceUIDKey)
+                    self.log.error("duck set failed — leaving volume untouched")
+                    return
+                }
+
+                self.duckedSessionID = sessionID
+                self.savedVolume = volume
+                self.savedDevice = device
+
+                // If `restore()` arrived during the exact window `setVolume(0.0)`
+                // was in flight, undo inline while still holding `halChain` so no
+                // newer session can interleave between mute and rollback.
+                if self.operationGeneration != gen {
+                    await self.finishRestoreSerialized(sessionID: sessionID)
+                    return
+                }
+                self.log.info("ducked \(sessionID.uuidString.prefix(8), privacy: .public)")
             }
-            log.info("ducked \(sessionID.uuidString.prefix(8), privacy: .public)")
         }
     }
 
@@ -415,21 +455,24 @@ final class MediaDuck: MediaDucking {
         pendingSampleTask?.cancel()
         pendingSampleTask = nil
         preToneActiveSample = nil
-        // Session-scoped: never clear another owner's duck.
-        guard savedVolume != nil, savedDevice != nil,
-              duckedSessionID == sessionID
-        else { return }
-        await finishRestore(sessionID: sessionID)
+        // Fast path: nothing ducked and no in-flight HAL chain.
+        if halChain == nil, duckedSessionID == nil { return }
+        // Session-scoped when already settled: never clear another owner's duck.
+        if let holder = duckedSessionID, holder != sessionID { return }
+        await runSerializedHAL { [weak self] in
+            await self?.finishRestoreSerialized(sessionID: sessionID)
+        }
     }
 
-    /// Performs the HAL set. Ownership re-checked: a stale restore is a
-    /// no-op, never an early unduck of another session.
-    private func finishRestore(sessionID: UUID) async {
+    /// Performs the HAL restore while holding the FIFO `halChain`. Ownership
+    /// is re-checked: a stale restore is a no-op, never an early unduck of
+    /// another session.
+    private func finishRestoreSerialized(sessionID: UUID) async {
         guard let volume = savedVolume, let device = savedDevice,
               duckedSessionID == sessionID
         else { return }
         let hal = self.hal
-        let outcome = await Task.detached(priority: .utility) { () -> RestoreOutcome in
+        let outcome = await Task.detached(priority: .userInitiated) { () -> RestoreOutcome in
             // Prefer the ducked device (it may no longer be default after a
             // mid-session switch); fall back to the current default output.
             // Either way the user gets sound back — the target is logged.

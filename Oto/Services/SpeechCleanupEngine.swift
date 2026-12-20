@@ -36,7 +36,7 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         options: []
     )
     private static let pathRegex = try! NSRegularExpression(
-        pattern: "(?:~|\\.{1,2})?/[\\p{L}\\p{N}._\\-+%@:,/]+",
+        pattern: "(?<![\\p{L}\\p{N}_])(?:~|\\.{1,2})?/[\\p{L}\\p{N}._\\-+%@:,/]+",
         options: []
     )
     private static let backtickRegex = try! NSRegularExpression(
@@ -55,10 +55,10 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     )
 
     // English Tier-1 unambiguous vocal fillers (never load-bearing content words).
-    // Note: "uh-huh" / "mm-hmm" (affirmative), "mm" (millimeters), and uppercase
-    // "ER" (Emergency Room) are intentionally excluded.
+    // Note: "uh-huh" / "mm-hmm" (affirmative), "mm" (millimeters), exact verb
+    // "err", and uppercase "ER" (Emergency Room) are intentionally excluded.
     private static let englishPrimaryFillerRegex = try! NSRegularExpression(
-        pattern: "(?i)(?<![\\p{L}\\p{N}'\\-])(?-i:(?!ER(?![\\p{L}\\p{N}'\\-])))(?:u+m+h*|u+h+(?!-huh)|e+r+m*|a+h+(?!a)|h+m+|m+m+m+)(?![\\p{L}\\p{N}'\\-])(?:\\s*[,\\-—])?",
+        pattern: "(?i)(?<![\\p{L}\\p{N}'\\-])(?-i:(?!ER(?![\\p{L}\\p{N}'\\-])))(?!err(?![\\p{L}\\p{N}'\\-]))(?:u+m+h*|u+h+(?!-huh)|e+r+m*|a+h+(?!a)|h+m+|m+m+m+)(?![\\p{L}\\p{N}'\\-])(?:\\s*[,\\-—])?",
         options: []
     )
     // Conservative multi-language fillers (avoids German "er"/"um", Portuguese "um", "mm", etc.)
@@ -82,15 +82,11 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         options: []
     )
     // Boundary-isolated "I mean" cue: only fires after punctuation (comma/period/dash)
-    // so normal prose like "What I mean is..." is never altered.
+    // so normal prose like "What I mean is..." is never altered. Sentence-ending
+    // `.`/`!`/`?` is matched via lookbehind so it stays in `prefix` and never
+    // causes earlier sentences to be dropped.
     private static let iMeanCueRegex = try! NSRegularExpression(
-        pattern: "(?i)(?:[,;—–\\-]|\\.\\.\\.|[.!?])\\s*(i\\s+mean)(?:\\s*[,;—–:\\-])?(?=\\s)",
-        options: []
-    )
-
-    // Immediate stutter / duplicate-word repetition: "the the", "I, I", "we we".
-    private static let stutterRegex = try! NSRegularExpression(
-        pattern: "(?i)(?<![\\p{L}\\p{N}'\\-])([\\p{L}]+(?:'[\\p{L}]+)?)\\s*,?\\s+\\1(?![\\p{L}\\p{N}'\\-])",
+        pattern: "(?i)(?:[,;—–\\-]|(?<=[.!?]))\\s*(i\\s+mean)(?:\\s*[,;—–:\\-])?(?=\\s)",
         options: []
     )
 
@@ -145,6 +141,18 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     private static let trailingQuestionTags: [String] = [
         "right", "isn't it", "aren't they", "don't you", "didn't you",
         "won't you", "can't we", "shouldn't we", "you know",
+    ]
+    private static let commaRequiredQuestionTags: Set<String> = [
+        "right", "you know",
+    ]
+    private static let makeThatRejectPrecedingWords: Set<String> = [
+        "to", "can", "will", "would", "could", "should", "let's", "might", "may", "don't", "won't",
+    ]
+    private static let noWaitRejectFollowingWords: Set<String> = [
+        "time", "list", "period", "required",
+    ]
+    private static let waitNoRejectFollowingWords: Set<String> = [
+        "worries", "problem",
     ]
 
     // MARK: - Public API
@@ -238,9 +246,35 @@ nonisolated enum SpeechCleanupEngine: Sendable {
 
     // MARK: - Stage 1: Span Protection
 
+    private nonisolated static func trimTrailingPunctuation(from range: NSRange, in ns: NSString) -> NSRange {
+        guard range.length > 0 else { return range }
+        let matched = ns.substring(with: range)
+        var end = matched.endIndex
+        var openParens = 0
+        var closeParens = 0
+        for ch in matched {
+            if ch == "(" { openParens += 1 }
+            else if ch == ")" { closeParens += 1 }
+        }
+        while end > matched.startIndex {
+            let prev = matched.index(before: end)
+            let ch = matched[prev]
+            if ch == "." || ch == "," || ch == ";" || ch == ":" || ch == "!" || ch == "?" {
+                end = prev
+            } else if ch == ")" && closeParens > openParens {
+                closeParens -= 1
+                end = prev
+            } else {
+                break
+            }
+        }
+        let trimmedLen = matched[..<end].utf16.count
+        return NSRange(location: range.location, length: trimmedLen)
+    }
+
     private nonisolated static func protectSpans(in text: String) -> (String, [String]) {
-        guard text.contains("://") || text.contains("www.") || text.contains("@")
-            || text.contains("/") || text.contains("`")
+        guard text.contains("://") || text.contains("www.") || text.contains("WWW.")
+            || text.contains("@") || text.contains("/") || text.contains("`")
         else {
             return (text, [])
         }
@@ -250,14 +284,20 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         if text.contains("`") {
             matches += backtickRegex.matches(in: text, options: [], range: full).map(\.range)
         }
-        if text.contains("://") || text.contains("www.") {
-            matches += urlRegex.matches(in: text, options: [], range: full).map(\.range)
+        if text.contains("://") || text.contains("www.") || text.contains("WWW.") {
+            for m in urlRegex.matches(in: text, options: [], range: full) {
+                let r = trimTrailingPunctuation(from: m.range, in: ns)
+                if r.length > 0 { matches.append(r) }
+            }
         }
         if text.contains("@") {
             matches += emailRegex.matches(in: text, options: [], range: full).map(\.range)
         }
         if text.contains("/") {
-            matches += pathRegex.matches(in: text, options: [], range: full).map(\.range)
+            for m in pathRegex.matches(in: text, options: [], range: full) {
+                let r = trimTrailingPunctuation(from: m.range, in: ns)
+                if r.length > 0 { matches.append(r) }
+            }
         }
         guard !matches.isEmpty else { return (text, []) }
 
@@ -296,6 +336,7 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     // MARK: - Stage 2: Spoken Formatting
 
     private nonisolated static func applySpokenFormatting(_ text: String) -> String {
+        guard containsASCIIKeyword(text, "new") else { return text }
         var out = replace(newParagraphRegex, in: text, with: "\n\n")
         out = replace(newLineRegex, in: out, with: "\n")
         return out
@@ -384,26 +425,126 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         nextReversalMatch(in: text, from: 0)
     }
 
-    private nonisolated static func nextReversalMatch(in text: String, from start: Int) -> ReversalMatch? {
-        let ns = text as NSString
-        let clampedStart = min(max(0, start), ns.length)
-        let full = NSRange(location: clampedStart, length: ns.length - clampedStart)
-        let primary = reversalCueRegex.firstMatch(in: text, options: [], range: full)
-        let iMean = iMeanCueRegex.firstMatch(in: text, options: [], range: full)
-
-        let chosen: NSTextCheckingResult?
-        switch (primary, iMean) {
-        case (let a?, let b?):
-            chosen = a.range.location <= b.range.location ? a : b
-        case (let a?, nil):
-            chosen = a
-        case (nil, let b?):
-            chosen = b
-        case (nil, nil):
-            return nil
+    private nonisolated static func isRejectedReversal(
+        cueLower: String,
+        prefix: String,
+        suffix: String
+    ) -> Bool {
+        if cueLower == "make that" {
+            let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let lastWord = lastWordLower(in: trimmed),
+               makeThatRejectPrecedingWords.contains(lastWord)
+            {
+                return true
+            }
+        } else if cueLower == "no wait" {
+            if let nextWord = firstWordLower(in: suffix),
+               noWaitRejectFollowingWords.contains(nextWord)
+            {
+                return true
+            }
+        } else if cueLower.hasPrefix("wait"), cueLower.hasSuffix("no") {
+            let inner = cueLower.dropFirst(4).dropLast(2)
+            if inner.allSatisfy({ $0.isWhitespace || $0 == "," }),
+               let nextWord = firstWordLower(in: suffix),
+               waitNoRejectFollowingWords.contains(nextWord)
+            {
+                return true
+            }
         }
-        guard let chosen, chosen.numberOfRanges >= 2 else { return nil }
-        return ReversalMatch(range: chosen.range, cueRange: chosen.range(at: 1))
+        return false
+    }
+
+    private nonisolated static func lastWordLower(in text: String) -> String? {
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            let ch = text[prev]
+            if isWordChar(ch) || ch == "'" || ch == "’" {
+                break
+            }
+            end = prev
+        }
+        var start = end
+        while start > text.startIndex {
+            let prev = text.index(before: start)
+            let ch = text[prev]
+            if isWordChar(ch) || ch == "'" || ch == "’" {
+                start = prev
+            } else {
+                break
+            }
+        }
+        guard start < end else { return nil }
+        return String(text[start..<end]).lowercased().replacingOccurrences(of: "’", with: "'")
+    }
+
+    private nonisolated static func firstWordLower(in text: String) -> String? {
+        var start = text.startIndex
+        while start < text.endIndex {
+            let ch = text[start]
+            if isWordChar(ch) { break }
+            start = text.index(after: start)
+        }
+        var end = start
+        while end < text.endIndex {
+            let ch = text[end]
+            if isWordChar(ch) || ch == "'" || ch == "’" {
+                end = text.index(after: end)
+            } else {
+                break
+            }
+        }
+        guard start < end else { return nil }
+        return String(text[start..<end]).lowercased().replacingOccurrences(of: "’", with: "'")
+    }
+
+    private nonisolated static func hasReversalKeyword(_ text: String) -> Bool {
+        containsASCIIKeyword(text, "wait")
+            || containsASCIIKeyword(text, "actually")
+            || containsASCIIKeyword(text, "sorry")
+            || containsASCIIKeyword(text, "scratch")
+            || containsASCIIKeyword(text, "never")
+            || containsASCIIKeyword(text, "make")
+            || containsASCIIKeyword(text, "rather")
+    }
+
+    private nonisolated static func nextReversalMatch(in text: String, from start: Int) -> ReversalMatch? {
+        let canPrimary = hasReversalKeyword(text)
+        let canIMean = containsASCIIKeyword(text, "mean")
+        guard canPrimary || canIMean else { return nil }
+
+        let ns = text as NSString
+        var cursor = min(max(0, start), ns.length)
+
+        while cursor < ns.length {
+            let searchRange = NSRange(location: cursor, length: ns.length - cursor)
+            let primary = canPrimary ? reversalCueRegex.firstMatch(in: text, options: [], range: searchRange) : nil
+            let iMean = canIMean ? iMeanCueRegex.firstMatch(in: text, options: [], range: searchRange) : nil
+
+            let chosen: NSTextCheckingResult?
+            switch (primary, iMean) {
+            case (let a?, let b?):
+                chosen = a.range.location <= b.range.location ? a : b
+            case (let a?, nil):
+                chosen = a
+            case (nil, let b?):
+                chosen = b
+            case (nil, nil):
+                return nil
+            }
+            guard let chosen, chosen.numberOfRanges >= 2 else { return nil }
+            let cueRange = chosen.range(at: 1)
+            let cueLower = ns.substring(with: cueRange).lowercased()
+            let prefix = ns.substring(to: chosen.range.location)
+            let suffix = ns.substring(from: chosen.range.location + chosen.range.length)
+            if isRejectedReversal(cueLower: cueLower, prefix: prefix, suffix: suffix) {
+                cursor = cueRange.location + cueRange.length
+                continue
+            }
+            return ReversalMatch(range: chosen.range, cueRange: cueRange)
+        }
+        return nil
     }
 
     private nonisolated static func dropLastClauseIfMultiple(in prefix: String) -> String? {
@@ -421,6 +562,15 @@ nonisolated enum SpeechCleanupEngine: Sendable {
         cue: String,
         suffix: String
     ) -> String {
+        // When `i mean` followed a sentence terminator (`.`/`!`/`?`), the
+        // lookbehind preserved that terminator in `prefix` — treat everything
+        // before it as an already-completed earlier sentence so it is kept.
+        if cue.contains("mean") {
+            let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let last = trimmedPrefix.last, last == "." || last == "!" || last == "?" {
+                return joinSentences(trimmedPrefix, suffix)
+            }
+        }
         // Separate any already-completed earlier sentences from the active clause
         // being corrected.
         let (earlierSentences, activeClause) = splitLastSentence(prefix)
@@ -608,30 +758,148 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     // MARK: - Stage 5: Stutter / Repetition Collapse
 
     private nonisolated static func removeStutters(_ input: String) -> String {
-        var text = input
-        // Up to 4 passes handles triple stutters ("I I I think" -> "I think").
-        for _ in 0..<4 {
-            let ns = text as NSString
-            let full = NSRange(location: 0, length: ns.length)
-            let matches = stutterRegex.matches(in: text, options: [], range: full)
-            guard !matches.isEmpty else { break }
+        guard !input.isEmpty else { return input }
+        // Single-pass consecutive-word dedup that never crosses `\n` and
+        // supports curly apostrophe `\u{2019}` (preserving `allowedDoubles`).
+        struct WordSpan {
+            let start: String.Index
+            let end: String.Index
+            let norm: String
+            let lineIndex: Int
+            let separatorOnlySpacesOrComma: Bool
+        }
 
-            let mutable = NSMutableString(string: text)
-            var changed = false
-            for match in matches.reversed() {
-                guard match.numberOfRanges >= 2 else { continue }
-                let wordRange = match.range(at: 1)
-                let word = ns.substring(with: wordRange)
-                if allowedDoubles.contains(word.lowercased()) {
+        let chars = input
+        var words: [WordSpan] = []
+        var idx = chars.startIndex
+        var lineIndex = 0
+        var prevEnd: String.Index?
+
+        while idx < chars.endIndex {
+            let start = idx
+            var sawNewline = false
+            var sepValid = true
+            var sawComma = false
+            while idx < chars.endIndex {
+                let ch = chars[idx]
+                if ch.isLetter {
+                    break
+                }
+                if ch == "\n" || ch == "\r" {
+                    sawNewline = true
+                    lineIndex += 1
+                    sepValid = false
+                } else if ch == "," && !sawComma {
+                    sawComma = true
+                } else if ch != " " && ch != "\t" {
+                    sepValid = false
+                }
+                idx = chars.index(after: idx)
+            }
+            guard idx < chars.endIndex else { break }
+
+            // Check that the character right before this word isn't a digit/apostrophe/hyphen
+            // (matches `(?<![\p{L}\p{N}'\-])`).
+            let wordStart = idx
+            let leftOK: Bool
+            if wordStart == chars.startIndex {
+                leftOK = true
+            } else {
+                let prev = chars[chars.index(before: wordStart)]
+                leftOK = !(prev.isLetter || prev.isNumber || prev == "'" || prev == "\u{2019}" || prev == "-")
+            }
+
+            while idx < chars.endIndex {
+                let ch = chars[idx]
+                if ch.isLetter {
+                    idx = chars.index(after: idx)
+                } else if ch == "'" || ch == "\u{2019}" {
+                    let next = chars.index(after: idx)
+                    if next < chars.endIndex, chars[next].isLetter {
+                        idx = next
+                        while idx < chars.endIndex, chars[idx].isLetter {
+                            idx = chars.index(after: idx)
+                        }
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+            let wordEnd = idx
+            let rightOK: Bool
+            if wordEnd == chars.endIndex {
+                rightOK = true
+            } else {
+                let next = chars[wordEnd]
+                rightOK = !(next.isLetter || next.isNumber || next == "'" || next == "\u{2019}" || next == "-")
+            }
+
+            if leftOK && rightOK && wordStart < wordEnd {
+                let rawWord = chars[wordStart..<wordEnd]
+                let norm = rawWord.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
+                let validSep = prevEnd != nil && !sawNewline && sepValid && start == prevEnd
+                words.append(WordSpan(
+                    start: wordStart,
+                    end: wordEnd,
+                    norm: norm,
+                    lineIndex: lineIndex,
+                    separatorOnlySpacesOrComma: validSep
+                ))
+            }
+            prevEnd = wordEnd
+        }
+
+        guard words.count >= 2 else { return input }
+        var out = ""
+        var cursor = input.startIndex
+        var changed = false
+        var lastKept = words[0]
+
+        for i in 1..<words.count {
+            let curr = words[i]
+            if curr.lineIndex == lastKept.lineIndex
+                && curr.separatorOnlySpacesOrComma
+                && curr.norm == lastKept.norm
+                && !allowedDoubles.contains(curr.norm)
+            {
+                // Ensure the gap between `lastKept.end` and `curr.start` really is
+                // just spaces/tabs and at most one comma.
+                let gap = input[lastKept.end..<curr.start]
+                var commas = 0
+                var gapOK = !gap.isEmpty
+                for ch in gap {
+                    if ch == "," {
+                        commas += 1
+                        if commas > 1 { gapOK = false; break }
+                    } else if ch != " " && ch != "\t" {
+                        gapOK = false
+                        break
+                    }
+                }
+                if gapOK {
+                    if !changed {
+                        out.reserveCapacity(input.count)
+                        changed = true
+                    }
+                    out.append(contentsOf: input[cursor..<lastKept.end])
+                    cursor = curr.end
+                    lastKept = WordSpan(
+                        start: lastKept.start,
+                        end: curr.end,
+                        norm: lastKept.norm,
+                        lineIndex: lastKept.lineIndex,
+                        separatorOnlySpacesOrComma: false
+                    )
                     continue
                 }
-                mutable.replaceCharacters(in: match.range, with: word)
-                changed = true
             }
-            if !changed { break }
-            text = mutable as String
+            lastKept = curr
         }
-        return text
+
+        guard changed else { return input }
+        out.append(contentsOf: input[cursor..<input.endIndex])
+        return out
     }
 
     // MARK: - Stage 6: Automatic Punctuation & Casing
@@ -649,21 +917,205 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     private static let missingSpaceAfterSet: Set<Character> = [",", ";", "!", "?"]
     private static let afterNewlineDropSet: Set<Character> = [",", ";", ":"]
 
+    private nonisolated static func needsSpaceAfterPunct(at nextIdx: Int, in chars: [Character]) -> Bool {
+        guard nextIdx < chars.count else { return false }
+        let ch = chars[nextIdx]
+        if ch.isLetter || ch.isNumber || ch == "(" || ch == "[" || ch == "{" || ch == "“" || ch == "‘" || ch == "\u{E000}" {
+            return true
+        }
+        if ch == "\"" || ch == "'" {
+            // Opening quote precedes word content; closing quote precedes whitespace/punct/end.
+            if nextIdx + 1 < chars.count {
+                let after = chars[nextIdx + 1]
+                return after.isLetter || after.isNumber || after == "\u{E000}"
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func needsSpaceAfterPunctASCII(at nextIdx: Int, in bytes: [UInt8]) -> Bool {
+        guard nextIdx < bytes.count else { return false }
+        let b = bytes[nextIdx]
+        if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
+            || b == 0x28 || b == 0x5B || b == 0x7B // ( [ {
+        {
+            return true
+        }
+        if b == 0x22 || b == 0x27 { // " '
+            if nextIdx + 1 < bytes.count {
+                let a = bytes[nextIdx + 1]
+                return (a >= 0x41 && a <= 0x5A) || (a >= 0x61 && a <= 0x7A) || (a >= 0x30 && a <= 0x39)
+            }
+        }
+        return false
+    }
+
+    @inline(__always)
+    private nonisolated static func isASCIIHorizontalWS(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09
+    }
+
+    @inline(__always)
+    private nonisolated static func isASCIIWS(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+    }
+
+    @inline(__always)
+    private nonisolated static func isASCIILeadingStrip(_ b: UInt8) -> Bool {
+        b == 0x2C || b == 0x3B || b == 0x3A || b == 0x2D // , ; : -
+    }
+
+    @inline(__always)
+    private nonisolated static func isASCIISpaceBeforePunct(_ b: UInt8) -> Bool {
+        b == 0x2C || b == 0x2E || b == 0x3B || b == 0x3A || b == 0x21 || b == 0x3F // , . ; : ! ?
+    }
+
+    @inline(__always)
+    private nonisolated static func isASCIIMissingSpaceAfter(_ b: UInt8) -> Bool {
+        b == 0x2C || b == 0x3B || b == 0x21 || b == 0x3F // , ; ! ?
+    }
+
+    @inline(__always)
+    private nonisolated static func isASCIIAfterNewlineDrop(_ b: UInt8) -> Bool {
+        b == 0x2C || b == 0x3B || b == 0x3A // , ; :
+    }
+
     private nonisolated static func repairSpacingAndOrphanPunctuation(_ input: String) -> String {
+        guard !input.isEmpty else { return "" }
+
+        // Fast pure-ASCII UTF-8 path (zero Character decoding on common prose).
+        var isASCII = true
+        for b in input.utf8 where b >= 0x80 {
+            isASCII = false
+            break
+        }
+        if isASCII {
+            let bytes = Array(input.utf8)
+            let count = bytes.count
+            var out: [UInt8] = []
+            out.reserveCapacity(count)
+            var idx = 0
+
+            while idx < count {
+                let b = bytes[idx]
+                if isASCIIWS(b) {
+                    idx += 1
+                    continue
+                }
+                if isASCIILeadingStrip(b) {
+                    // Preserve negative numbers ("-5") and CLI flags ("--help").
+                    if b == 0x2D, idx + 1 < count {
+                        let next = bytes[idx + 1]
+                        if (next >= 0x30 && next <= 0x39) || next == 0x2D {
+                            break
+                        }
+                    }
+                    idx += 1
+                    continue
+                }
+                break
+            }
+
+            var pendingSpace = false
+            while idx < count {
+                let b = bytes[idx]
+                if b == 0x20 || b == 0x09 {
+                    pendingSpace = true
+                    idx += 1
+                    continue
+                }
+                if b == 0x0A {
+                    if pendingSpace { out.append(0x20); pendingSpace = false }
+                    out.append(0x0A)
+                    idx += 1
+                    while true {
+                        var j = idx
+                        while j < count && isASCIIHorizontalWS(bytes[j]) { j += 1 }
+                        var k = j
+                        while k < count && isASCIIAfterNewlineDrop(bytes[k]) { k += 1 }
+                        if k > j {
+                            while k < count && isASCIIHorizontalWS(bytes[k]) { k += 1 }
+                            idx = k
+                        } else {
+                            break
+                        }
+                    }
+                    continue
+                }
+                if b == 0x2C { // ','
+                    var commas = 0
+                    var probe = idx
+                    while probe < count && bytes[probe] == 0x2C {
+                        commas += 1
+                        probe += 1
+                        while probe < count && isASCIIHorizontalWS(bytes[probe]) { probe += 1 }
+                    }
+                    let isTerminal = probe < count && (bytes[probe] == 0x2E || bytes[probe] == 0x21 || bytes[probe] == 0x3F)
+                    if isTerminal {
+                        let term = bytes[probe]
+                        pendingSpace = false
+                        out.append(term)
+                        if isASCIIMissingSpaceAfter(term) && needsSpaceAfterPunctASCII(at: probe + 1, in: bytes) {
+                            out.append(0x20)
+                        }
+                        idx = probe + 1
+                    } else {
+                        pendingSpace = false
+                        out.append(0x2C)
+                        if commas >= 2 {
+                            if needsSpaceAfterPunctASCII(at: probe, in: bytes) {
+                                out.append(0x20)
+                            }
+                            idx = probe
+                        } else {
+                            if needsSpaceAfterPunctASCII(at: idx + 1, in: bytes) {
+                                out.append(0x20)
+                            }
+                            idx += 1
+                        }
+                    }
+                    continue
+                }
+                if isASCIISpaceBeforePunct(b) {
+                    pendingSpace = false
+                    out.append(b)
+                    if isASCIIMissingSpaceAfter(b) && needsSpaceAfterPunctASCII(at: idx + 1, in: bytes) {
+                        out.append(0x20)
+                    }
+                    idx += 1
+                    continue
+                }
+                if pendingSpace {
+                    out.append(0x20)
+                    pendingSpace = false
+                }
+                out.append(b)
+                idx += 1
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+
         let chars = Array(input)
         let count = chars.count
-        guard count > 0 else { return "" }
-
         var out = ""
         out.reserveCapacity(count)
         var idx = 0
 
         // Leading purge (only when the text opens with a strippable char).
-        let first = chars[0]
-        if first.isWhitespace || leadingStripSet.contains(first) {
-            while idx < count, chars[idx].isWhitespace || leadingStripSet.contains(chars[idx]) {
+        while idx < count {
+            let ch = chars[idx]
+            if ch.isWhitespace {
                 idx += 1
+                continue
             }
+            if leadingStripSet.contains(ch) {
+                if ch == "-", idx + 1 < count, chars[idx + 1].isNumber || chars[idx + 1] == "-" {
+                    break
+                }
+                idx += 1
+                continue
+            }
+            break
         }
 
         var pendingSpace = false
@@ -705,17 +1157,13 @@ nonisolated enum SpeechCleanupEngine: Sendable {
             }
 
             if ch == "," {
-                // Scan the comma run: commas separated by whitespace.
+                // Scan the comma run: commas separated by horizontal whitespace only (never `\n`).
                 var commas = 0
                 var probe = idx
-                while probe < count {
-                    if chars[probe] == "," {
-                        commas += 1
-                        probe += 1
-                        while probe < count, chars[probe].isWhitespace { probe += 1 }
-                    } else {
-                        break
-                    }
+                while probe < count, chars[probe] == "," {
+                    commas += 1
+                    probe += 1
+                    while probe < count, chars[probe] == " " || chars[probe] == "\t" { probe += 1 }
                 }
                 let isTerminal = probe < count && (chars[probe] == "." || chars[probe] == "!" || chars[probe] == "?")
                 if isTerminal {
@@ -723,7 +1171,7 @@ nonisolated enum SpeechCleanupEngine: Sendable {
                     let term = chars[probe]
                     pendingSpace = false
                     out.append(term)
-                    if missingSpaceAfterSet.contains(term), probe + 1 < count, chars[probe + 1].isLetter {
+                    if missingSpaceAfterSet.contains(term), needsSpaceAfterPunct(at: probe + 1, in: chars) {
                         out.append(" ")
                     }
                     idx = probe + 1
@@ -732,15 +1180,12 @@ nonisolated enum SpeechCleanupEngine: Sendable {
                     pendingSpace = false
                     out.append(",")
                     if commas >= 2 {
-                        // Trailing whitespace of the run was consumed by the
-                        // pattern; missing-space inserts before a letter.
-                        if probe < count, chars[probe].isLetter {
+                        if needsSpaceAfterPunct(at: probe, in: chars) {
                             out.append(" ")
                         }
                         idx = probe
                     } else {
-                        // Single comma: missing-space only on DIRECT adjacency.
-                        if idx + 1 < count, chars[idx + 1].isLetter {
+                        if needsSpaceAfterPunct(at: idx + 1, in: chars) {
                             out.append(" ")
                         }
                         idx += 1
@@ -752,7 +1197,7 @@ nonisolated enum SpeechCleanupEngine: Sendable {
             if spaceBeforePunctSet.contains(ch) {
                 pendingSpace = false
                 out.append(ch)
-                if missingSpaceAfterSet.contains(ch), idx + 1 < count, chars[idx + 1].isLetter {
+                if missingSpaceAfterSet.contains(ch), needsSpaceAfterPunct(at: idx + 1, in: chars) {
                     out.append(" ")
                 }
                 idx += 1
@@ -764,8 +1209,6 @@ nonisolated enum SpeechCleanupEngine: Sendable {
             idx += 1
         }
 
-        // Trailing pending space is the old final trim's trailing half
-        // (leading was stripped above when applicable).
         return out
     }
 
@@ -848,7 +1291,7 @@ nonisolated enum SpeechCleanupEngine: Sendable {
     }
 
     private static let whQuestionWords: Set<String> = [
-        "what", "where", "when", "why", "how", "which",
+        "who", "what", "where", "when", "why", "how", "which",
     ]
     private static let cleftSubjectWords: Set<String> = [
         "i", "i'm", "i've", "i'll", "i'd", "we", "we're", "we've", "we'll",
@@ -876,13 +1319,47 @@ nonisolated enum SpeechCleanupEngine: Sendable {
             }
             return true
         }
-        for tag in trailingQuestionTags where lowerSentence.hasSuffix(", \(tag)") || lowerSentence.hasSuffix(" \(tag)") {
-            return true
+        for tag in trailingQuestionTags {
+            if lowerSentence.hasSuffix(", \(tag)") {
+                return true
+            }
+            if !commaRequiredQuestionTags.contains(tag), lowerSentence.hasSuffix(" \(tag)") {
+                return true
+            }
         }
         return false
     }
 
     // MARK: - Helpers
+
+    private nonisolated static func containsASCIIKeyword(_ text: String, _ lowerKeyword: StaticString) -> Bool {
+        let keyLen = lowerKeyword.utf8CodeUnitCount
+        guard keyLen > 0 else { return false }
+        let bytes = text.utf8
+        guard bytes.count >= keyLen else { return false }
+        return lowerKeyword.withUTF8Buffer { kw in
+            let first = kw[0]
+            let firstUpper = first &- 32
+            var idx = bytes.startIndex
+            while idx < bytes.endIndex {
+                let b = bytes[idx]
+                if b == first || b == firstUpper {
+                    var matched = true
+                    var p = idx
+                    for k in 0..<keyLen {
+                        if p >= bytes.endIndex { matched = false; break }
+                        let c = bytes[p]
+                        let lc = (c >= 0x41 && c <= 0x5A) ? (c &+ 32) : c
+                        if lc != kw[k] { matched = false; break }
+                        p = bytes.index(after: p)
+                    }
+                    if matched { return true }
+                }
+                idx = bytes.index(after: idx)
+            }
+            return false
+        }
+    }
 
     private nonisolated static func resolvedLanguageCode(for locale: Locale?) -> String {
         guard let locale else { return "en" }

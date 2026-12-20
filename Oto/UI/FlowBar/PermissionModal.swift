@@ -113,7 +113,6 @@ final class PermissionCardView: NSView {
     /// lookalike. Masked by `bg`'s capsule so the two silhouettes cannot
     /// disagree.
     private let ramp = CAGradientLayer()
-    private let capsule = CAShapeLayer()
     /// GPU-composited reveal silhouette masking the root layer during the
     /// pill → card expansion. Animating the mask path instead of scaling the
     /// root layer keeps `NSGlassEffectView`, text, and the "Allow Microphone"
@@ -158,16 +157,20 @@ final class PermissionCardView: NSView {
 
         // The pill's hierarchy, verbatim: a real glass capsule whose content
         // view carries the scrim, the ramp and every subview.
+        let darkAppearance = NSAppearance(named: .darkAqua)
+        ink.appearance = darkAppearance
         ink.wantsLayer = true
         ink.layer?.backgroundColor = NSColor.clear.cgColor
         bg.fillColor = PillPalette(color: Self.paletteColor).scrim
         ink.layer?.addSublayer(bg)
-        capsule.fillColor = NSColor.black.cgColor
         ramp.startPoint = CGPoint(x: 0.0, y: 0.5)
         ramp.endPoint = CGPoint(x: 1.0, y: 0.5)
-        ramp.mask = capsule
+        ramp.cornerRadius = Self.cardRadius
+        ramp.cornerCurve = .circular
+        ramp.masksToBounds = true
         ink.layer?.addSublayer(ramp)
-        glass.style = .regular
+        glass.appearance = darkAppearance
+        glass.style = .clear
         glass.effectIsInteractive = true
         glass.contentView = ink
         addSubview(glass)
@@ -227,7 +230,7 @@ final class PermissionCardView: NSView {
     private func applyAppearance() {
         let palette = PillPalette(color: Self.paletteColor)
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        glass.tintColor = palette.tint
+        glass.tintColor = palette.tint?.withAlphaComponent(PillChrome.glassTintAlpha)
         glass.cornerRadius = Self.cardRadius
         bg.fillColor = palette.scrim
         bg.opacity = reduceTransparency ? 1 : Float(PillChrome.scrimAlpha)
@@ -301,9 +304,8 @@ final class PermissionCardView: NSView {
             roundedRect: CGRect(x: inset, y: inset, width: innerW, height: innerH),
             cornerWidth: innerR, cornerHeight: innerR, transform: nil
         )
-        capsule.path = path
-        capsule.frame = rect
         ramp.frame = rect
+        ramp.cornerRadius = Self.cardRadius
         revealMask.frame = bounds
         if !isMorphing {
             revealMask.path = path
@@ -442,6 +444,11 @@ final class PermissionCardView: NSView {
         morphFinishTask?.cancel()
         morphFinishTask = nil
         isMorphing = false
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            title.animator().alphaValue = 1
+            button.animator().alphaValue = 1
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         revealMask.removeAnimation(forKey: Self.morphAnimationKey)
@@ -607,7 +614,7 @@ final class PermissionModalController {
         hideTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(duration))
             guard let self, !Task.isCancelled, generation == self.showGeneration else { return }
-            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            if reduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 self.panel?.orderOut(nil)
                 return
             }

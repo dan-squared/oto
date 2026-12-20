@@ -115,7 +115,10 @@ actor TransformRunner {
         guard let rewritten = await racePolishText(
             polish: polish, text: selection,
             job: .transform(preset), timeout: Self.transformTimeout
-        ), rewritten != selection else { return }
+        ),
+            !rewritten.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            rewritten != selection
+        else { return }
         guard !Task.isCancelled else { return }
         guard await targetService.isAlive(target) else { return }
         switch await inserter.replaceSelection(rewritten, into: target) {

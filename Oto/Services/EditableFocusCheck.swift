@@ -342,24 +342,41 @@ enum EditableFocus: Equatable, Sendable {
     /// `AXTabGroup`, `AXScrollBar`, `AXList`, `AXOutline`, etc.) and empty
     /// `AXWebArea` backgrounds still divert honestly to the catcher, while
     /// `AXGroup` composers continue to fail open via `classify()`.
-    nonisolated static func webContentHidesEditable(element: AXUIElement) -> Bool {
+    nonisolated static func webContentHidesEditable(element: AXUIElement, role knownRole: String? = nil) -> Bool {
         AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
-        let batch = AXBatchRead.values(element, [
-            kAXRoleAttribute,
-            kAXEditableAncestorAttribute as String,
-            "AXHighestEditableAncestor",
-            "AXIsEditable",
-        ])
-        for index in 1...2 {
-            let value = batch[index] as AnyObject
-            if CFGetTypeID(value) == AXUIElementGetTypeID() {
-                return true
+        let role: String?
+        let hasEditableAncestor: Bool
+        let isEditableFlag: Bool
+        if let knownRole {
+            // Reuse the already-fetched role from `liveRead` instead of paying
+            // an extra `kAXRoleAttribute` fetch in the same pass.
+            let batch = AXBatchRead.values(element, [
+                kAXEditableAncestorAttribute as String,
+                "AXHighestEditableAncestor",
+                "AXIsEditable",
+            ])
+            role = knownRole
+            hasEditableAncestor = (0...1).contains { idx in
+                CFGetTypeID(batch[idx] as AnyObject) == AXUIElementGetTypeID()
             }
+            isEditableFlag = (batch[2] as? NSNumber)?.boolValue ?? false
+        } else {
+            let batch = AXBatchRead.values(element, [
+                kAXRoleAttribute,
+                kAXEditableAncestorAttribute as String,
+                "AXHighestEditableAncestor",
+                "AXIsEditable",
+            ])
+            role = batch[0] as? String
+            hasEditableAncestor = (1...2).contains { idx in
+                CFGetTypeID(batch[idx] as AnyObject) == AXUIElementGetTypeID()
+            }
+            isEditableFlag = (batch[3] as? NSNumber)?.boolValue ?? false
         }
-        if let number = batch[3] as? NSNumber, number.boolValue {
+        if hasEditableAncestor || isEditableFlag {
             return true
         }
-        guard (batch[0] as? String) == kAXButtonRole as String else {
+        guard role == kAXButtonRole as String else {
             return false
         }
         // Walk ancestors one batched IPC per hop (role + parent together).
@@ -400,7 +417,7 @@ enum EditableFocus: Equatable, Sendable {
     /// returns `NSNotFound` (`Int.max`) even when nothing editable is focused.
     nonisolated static func hasPositiveEditableSignal(element: AXUIElement, role: String?) -> Bool {
         AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
-        if webContentHidesEditable(element: element) {
+        if webContentHidesEditable(element: element, role: role) {
             return true
         }
         var selectedTextSettable: DarwinBoolean = false
@@ -538,9 +555,36 @@ struct FocusRead: Equatable, Sendable {
     }
 }
 
+/// Lightweight seed captured during `LiveFocusCheck` so an immediately
+/// following `SmartSpacing.caretContext` reuses the focused `AXUIElement` and
+/// its already-read role/subrole/selection range without repeating those IPCs.
+nonisolated struct CaretElementSeed: Sendable {
+    let pid: pid_t
+    let element: CaretElementBox
+    let role: String?
+    let subrole: String?
+    let selectionLocation: Int?
+    let selectionLength: Int?
+}
+
+nonisolated struct FocusCheckResult: Sendable {
+    let verdict: EditableFocus
+    let caretSeed: CaretElementSeed?
+}
+
 /// Seam: the insertion path injects this; tests stub verdicts without AX.
 protocol FocusChecking: Sendable {
     nonisolated func editableFocus(for pid: pid_t) async -> EditableFocus
+    /// Same focus verdict plus an optional pre-fetched AX element/attribute
+    /// seed for `SmartSpacing.caretContext`. Defaults to `nil` seed so test
+    /// fakes and legacy conformers require no changes.
+    nonisolated func editableFocusWithCaretSeed(for pid: pid_t) async -> FocusCheckResult
+}
+
+extension FocusChecking {
+    nonisolated func editableFocusWithCaretSeed(for pid: pid_t) async -> FocusCheckResult {
+        FocusCheckResult(verdict: await editableFocus(for: pid), caretSeed: nil)
+    }
 }
 
 struct LiveFocusCheck: FocusChecking {
@@ -552,9 +596,16 @@ struct LiveFocusCheck: FocusChecking {
     /// Injectable reader for deterministic tests. Production uses the live
     /// system-wide read; tests script a `FocusRead` without AX.
     var reader: @Sendable (pid_t) -> FocusRead
+    private let usesLiveReader: Bool
 
-    init(reader: @Sendable @escaping (pid_t) -> FocusRead = { LiveFocusCheck.liveRead(pid: $0) }) {
+    init() {
+        self.reader = { LiveFocusCheck.liveRead(pid: $0) }
+        self.usesLiveReader = true
+    }
+
+    init(reader: @Sendable @escaping (pid_t) -> FocusRead) {
         self.reader = reader
+        self.usesLiveReader = false
     }
 
     /// One-shot resume gate: the AX worker and the timeout race, and
@@ -599,6 +650,10 @@ struct LiveFocusCheck: FocusChecking {
     }
 
     nonisolated func editableFocus(for pid: pid_t) async -> EditableFocus {
+        await editableFocusWithCaretSeed(for: pid).verdict
+    }
+
+    nonisolated func editableFocusWithCaretSeed(for pid: pid_t) async -> FocusCheckResult {
         // Unstructured by necessity: the blocking AX call cannot honor
         // cooperative cancellation, so a structured group would await a
         // hung worker forever and the "timeout" would be a lie. The worker
@@ -613,12 +668,13 @@ struct LiveFocusCheck: FocusChecking {
             let bundleID = FocusBundle.bundleID(for: pid)
             let read = await MainActor.run { reader(pid) }
             Self.logVerdict(pid: pid, read: read, timedOut: false, bundleID: bundleID)
-            return read.verdict
+            return FocusCheckResult(verdict: read.verdict, caretSeed: nil)
         }
         return await withCheckedContinuation { continuation in
             let gate = ResumeGate()
             let reader = self.reader
             let bundleID = FocusBundle.bundleID(for: pid)
+            let usesLiveReader = self.usesLiveReader
             let timeoutTask = Task {
                 try? await Task.sleep(nanoseconds: Self.timeoutNanoseconds)
                 guard !Task.isCancelled else { return }
@@ -628,14 +684,23 @@ struct LiveFocusCheck: FocusChecking {
                 if gate.claim() {
                     let read = FocusRead(verdict: .unknown, source: .timeout)
                     Self.logVerdict(pid: pid, read: read, timedOut: true, bundleID: bundleID)
-                    continuation.resume(returning: .unknown)
+                    continuation.resume(returning: FocusCheckResult(verdict: .unknown, caretSeed: nil))
                 }
             }
             DispatchQueue.global(qos: .userInitiated).async {
-                let read = reader(pid)
-                timeoutTask.cancel()
-                Self.logVerdict(pid: pid, read: read, timedOut: false, bundleID: bundleID)
-                if gate.claim() { continuation.resume(returning: read.verdict) }
+                let result: FocusCheckResult
+                if usesLiveReader {
+                    let live = Self.liveReadWithSeed(pid: pid)
+                    result = FocusCheckResult(verdict: live.read.verdict, caretSeed: live.caretSeed)
+                    timeoutTask.cancel()
+                    Self.logVerdict(pid: pid, read: live.read, timedOut: false, bundleID: bundleID)
+                } else {
+                    let read = reader(pid)
+                    result = FocusCheckResult(verdict: read.verdict, caretSeed: nil)
+                    timeoutTask.cancel()
+                    Self.logVerdict(pid: pid, read: read, timedOut: false, bundleID: bundleID)
+                }
+                if gate.claim() { continuation.resume(returning: result) }
             }
         }
     }
@@ -646,12 +711,16 @@ struct LiveFocusCheck: FocusChecking {
     /// is not a positive text answer, a positive app-level answer wins — the
     /// weaker read can no longer veto a live field (Shape D).
     nonisolated static func liveRead(pid: pid_t) -> FocusRead {
+        liveReadWithSeed(pid: pid).read
+    }
+
+    nonisolated static func liveReadWithSeed(pid: pid_t) -> (read: FocusRead, caretSeed: CaretElementSeed?) {
         let bundle = FocusBundle.bundleID(for: pid)
         // Terminals and custom-rendered editors (Ghostty, iTerm2, Warp, VS Code,
         // Cursor, Zed, JetBrains, etc.) do not publish standard AX text focus;
         // never divert them to the catcher.
         if CaretOpaqueApps.isOpaque(bundle) {
-            return FocusRead(verdict: .unknown, source: .app)
+            return (FocusRead(verdict: .unknown, source: .app), nil)
         }
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, EditableFocus.axTimeoutSeconds)
@@ -660,15 +729,20 @@ struct LiveFocusCheck: FocusChecking {
             allowWake: true, reuse: nil
         )
         let wide = wideDetailed.read
-        if wide.verdict == .editable || wide.verdict == .secureField { return wide }
+        if wide.verdict == .editable || wide.verdict == .secureField {
+            return (wide, wide.verdict == .editable ? wideDetailed.caretSeed : nil)
+        }
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, EditableFocus.axTimeoutSeconds)
-        let reuse = wideDetailed.element.map { (element: $0, read: wide) }
-        let app = readFocusedElementDetailed(
+        let reuse = wideDetailed.element.map { (element: $0, read: wide, caretSeed: wideDetailed.caretSeed) }
+        let appDetailed = readFocusedElementDetailed(
             appElement, source: .app, pid: pid, bundleID: bundle,
             allowWake: false, reuse: reuse
-        ).read
-        if app.verdict == .editable || app.verdict == .secureField { return app }
+        )
+        let app = appDetailed.read
+        if app.verdict == .editable || app.verdict == .secureField {
+            return (app, app.verdict == .editable ? appDetailed.caretSeed : nil)
+        }
         // Shape D trail: the two reads disagreeing is the one thing that
         // explains a divert when the system-wide read looked innocent. Log
         // the loser so a device run needs no second pass.
@@ -680,9 +754,9 @@ struct LiveFocusCheck: FocusChecking {
         // found a live overlay like Spotlight/Raycast or an opaque AXUnknown
         // custom surface).
         if wide.verdict == .unknown, wide.role == nil, wide.axError != nil, app.verdict == .noField {
-            return app
+            return (app, nil)
         }
-        return wide
+        return (wide, wide.verdict == .unknown ? wideDetailed.caretSeed : nil)
     }
 
     /// One element read. Every failure shape — error code, missing element,
@@ -703,8 +777,8 @@ struct LiveFocusCheck: FocusChecking {
         pid: pid_t,
         bundleID: String?,
         allowWake: Bool,
-        reuse: (element: AXUIElement, read: FocusRead)?
-    ) -> (read: FocusRead, element: AXUIElement?) {
+        reuse: (element: AXUIElement, read: FocusRead, caretSeed: CaretElementSeed?)?
+    ) -> (read: FocusRead, element: AXUIElement?, caretSeed: CaretElementSeed?) {
         AXUIElementSetMessagingTimeout(root, EditableFocus.axTimeoutSeconds)
         var focused: CFTypeRef?
         var focusError = AXUIElementCopyAttributeValue(
@@ -747,11 +821,12 @@ struct LiveFocusCheck: FocusChecking {
                     axError: focusError,
                     source: source
                 ),
+                nil,
                 nil
             )
         }
         guard let raw = focused, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
-            return (FocusRead(verdict: .unknown, source: source), nil)
+            return (FocusRead(verdict: .unknown, source: source), nil, nil)
         }
         // Safe: type ID verified above (conditional casts are trivially true
         // for CF types; unconditional `as` is unexpressible).
@@ -762,7 +837,7 @@ struct LiveFocusCheck: FocusChecking {
             guard AXUIElementGetPid(element, &owner) == .success, owner == pid else {
                 // Focus lives in another app: ambiguity, not a void — the
                 // frontmostPID race guard owns that failure mode.
-                return (FocusRead(verdict: .unknown, source: source), nil)
+                return (FocusRead(verdict: .unknown, source: source), nil, nil)
             }
         }
         if let reuse, CFEqual(reuse.element, element) {
@@ -776,7 +851,7 @@ struct LiveFocusCheck: FocusChecking {
                 role: known.role,
                 source: source
             )
-            return (read, element)
+            return (read, element, reuse.caretSeed)
         }
         // One batched IPC for role + subrole + selection range (preserving
         // per-attribute AXError so liveRead's system-wide fallback stays exact).
@@ -793,11 +868,21 @@ struct LiveFocusCheck: FocusChecking {
                     hasSelectedText: selectedTextPresent(element: element),
                     source: source
                 ),
-                element
+                element,
+                nil
             )
         }
         let batchedSubrole = batch[1] as? String
-        let rangePresent = Self.liveRangePresent(batch[2])
+        let decodedRange = Self.decodeLiveRange(batch[2])
+        let rangePresent = decodedRange != nil
+        let seed = CaretElementSeed(
+            pid: pid,
+            element: CaretElementBox(element),
+            role: role,
+            subrole: batchedSubrole,
+            selectionLocation: decodedRange?.location,
+            selectionLength: decodedRange?.length
+        )
         if EditableFocus.textCapableRoles.contains(role) {
             let verdict = EditableFocus.classify(
                 role: role,
@@ -813,7 +898,8 @@ struct LiveFocusCheck: FocusChecking {
                     role: role,
                     source: source
                 ),
-                element
+                element,
+                verdict == .editable ? seed : nil
             )
         }
         let editableSignal = EditableFocus.hasPositiveEditableSignal(element: element, role: role)
@@ -838,20 +924,29 @@ struct LiveFocusCheck: FocusChecking {
                 role: role,
                 source: source
             ),
-            element
+            element,
+            (verdict == .editable || verdict == .unknown) ? seed : nil
         )
+    }
+
+    /// Decodes a batched `kAXSelectedTextRangeAttribute` value when it is a
+    /// live AXValue CFRange (location >= 0, not kCFNotFound).
+    nonisolated static func decodeLiveRange(_ value: Any) -> CFRange? {
+        let object = value as AnyObject
+        guard CFGetTypeID(object) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(unsafeDowncast(object, to: AXValue.self), .cfRange, &range),
+              range.location >= 0,
+              range.location != kCFNotFound
+        else { return nil }
+        return range
     }
 
     /// Decodes a batched `kAXSelectedTextRangeAttribute` value: true when
     /// it is a live AXValue CFRange (location >= 0, not kCFNotFound).
     /// Presence only — settability stays `selectedTextPresent`'s call.
     nonisolated static func liveRangePresent(_ value: Any) -> Bool {
-        let object = value as AnyObject
-        guard CFGetTypeID(object) == AXValueGetTypeID() else { return false }
-        var range = CFRange()
-        return AXValueGetValue(unsafeDowncast(object, to: AXValue.self), .cfRange, &range)
-            && range.location >= 0
-            && range.location != kCFNotFound
+        decodeLiveRange(value) != nil
     }
 
     /// True ONLY when `element` publishes a live, editable `CFRange` via

@@ -317,11 +317,15 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     private func tearDown(closeNative: Bool) {
         let shouldNotify = self.isPresented && !self.didNotifyClose
+        let wasFinishing = self.finishing
         self.isPresented = false
         self.didNotifyClose = true
         self.generation = UUID() // Invalidate queued handoff callbacks.
         OnboardingHandoff.cancelIfNeeded()
         OnboardingStage.shared.markInFlight = false
+        if wasFinishing {
+            OnboardingStage.shared.reset()
+        }
         self.flow?.disarm()
         self.window?.delegate = nil
         if closeNative { self.window?.close() }

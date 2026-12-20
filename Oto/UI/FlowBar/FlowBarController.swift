@@ -148,6 +148,7 @@ final class FlowBarController {
         refreshTask?.cancel()
         deadlineTask?.cancel()
         hideTask?.cancel()
+        liveSettleTask?.cancel()
         if let workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
         }
@@ -203,12 +204,17 @@ final class FlowBarController {
             }
         }
 
+        lastDefaultsPosition = FlowBarPosition.current()
+        lastDefaultsStreaming = LiveStreamingSettings.isEnabled()
+        lastDefaultsNoTarget = NoTargetModalSettings.isEnabled()
+        lastDefaultsPillColor = PillColor.current()
+
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.triggerRefresh()
             }
         }
@@ -218,7 +224,7 @@ final class FlowBarController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 // Only the four defaults the pill actually reads matter;
                 // unrelated defaults writes must not schedule a refresh.
@@ -769,7 +775,7 @@ final class FlowBarController {
     private func scheduleHide(after delay: UInt64, parked: Bool, fade: Bool = true) {
         let generation = hideGeneration
         parkedForAdoption = parked
-        if fade {
+        if fade && !model.motionFrozen {
             panel?.fadeContentOut()
         }
         hideTask = Task { [weak self] in

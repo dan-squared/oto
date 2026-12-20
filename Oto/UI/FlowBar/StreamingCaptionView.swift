@@ -142,24 +142,26 @@ enum StreamingCaptionLayout {
         let rawCommitted = committed.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawVolatile = volatile.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // O(1) tail slice on committed text so a 10,000-word speech lays out in microseconds.
+        // O(1) tail slice on volatile & committed text so a 10,000-word speech
+        // or runaway volatile partial lays out in microseconds.
         var didTruncateTop = false
         let workingCommitted: String
-        if rawCommitted.count > maxTailCharacters {
-            let cutStart = rawCommitted.index(rawCommitted.endIndex, offsetBy: -maxTailCharacters)
-            if CohereStreamingStabilizer.isSpaceless(rawCommitted[cutStart]) {
-                workingCommitted = String(rawCommitted[cutStart...])
-            } else if let nextSpace = rawCommitted[cutStart...].firstIndex(where: \.isWhitespace) {
-                workingCommitted = String(rawCommitted[rawCommitted.index(after: nextSpace)...])
-            } else {
-                workingCommitted = String(rawCommitted[cutStart...])
-            }
+        let workingVolatile: String
+        if rawVolatile.count > maxTailCharacters {
+            workingCommitted = ""
+            workingVolatile = Self.tailSlice(rawVolatile)
             didTruncateTop = true
         } else {
-            workingCommitted = rawCommitted
+            workingVolatile = rawVolatile
+            if rawCommitted.count > maxTailCharacters {
+                workingCommitted = Self.tailSlice(rawCommitted)
+                didTruncateTop = true
+            } else {
+                workingCommitted = rawCommitted
+            }
         }
 
-        let (combined, splitUTF16) = joinForDisplay(committed: workingCommitted, volatile: rawVolatile)
+        let (combined, splitUTF16) = joinForDisplay(committed: workingCommitted, volatile: workingVolatile)
         guard !combined.isEmpty else {
             let empty = StreamingCaptionMetrics(
                 pillWidth: VisualizerMath.dictationWidth,
@@ -211,7 +213,7 @@ enum StreamingCaptionLayout {
         }
 
         var visibleCommitted = workingCommitted
-        var visibleVolatile = rawVolatile
+        var visibleVolatile = workingVolatile
         var keptCount = lineCharRanges.count
         var measuredTextWidth: CGFloat = 0
         var measuredTextHeight: CGFloat = 0
@@ -227,7 +229,7 @@ enum StreamingCaptionLayout {
                 visibleCommitted = nsCombined
                     .substring(with: NSRange(location: visibleStartUTF16, length: cLen))
                     .trimmingCharacters(in: .whitespaces)
-                visibleVolatile = rawVolatile
+                visibleVolatile = workingVolatile
             } else {
                 visibleCommitted = ""
                 let vStart = min(visibleStartUTF16, combinedUTF16Len)
@@ -272,6 +274,17 @@ enum StreamingCaptionLayout {
         return metrics
     }
 
+    nonisolated private static func tailSlice(_ text: String) -> String {
+        let cutStart = text.index(text.endIndex, offsetBy: -maxTailCharacters)
+        if CohereStreamingStabilizer.isSpaceless(text[cutStart]) {
+            return String(text[cutStart...])
+        } else if let nextSpace = text[cutStart...].firstIndex(where: \.isWhitespace) {
+            return String(text[text.index(after: nextSpace)...])
+        } else {
+            return String(text[cutStart...])
+        }
+    }
+
     nonisolated static func joinForDisplay(committed: String, volatile: String) -> (combined: String, splitUTF16: Int) {
         if committed.isEmpty {
             return (volatile, 0)
@@ -297,6 +310,7 @@ enum StreamingCaptionLayout {
 nonisolated struct StreamingWordRevealTracker: Sendable {
     struct WordSlice: Equatable, Sendable {
         let text: String
+        let normalized: String
         let utf16Range: NSRange
     }
 
@@ -361,7 +375,7 @@ nonisolated struct StreamingWordRevealTracker: Sendable {
         }
 
         let newWords = Self.tokenize(trimmed)
-        let (shift, matchedCount) = Self.alignOverlap(previous: words.map(\.text), current: newWords.map(\.text))
+        let (shift, matchedCount) = Self.alignOverlap(previousSlices: words, currentSlices: newWords)
 
         // Preserve any still-animating bursts inside the surviving matched prefix
         // (shifted if older lines scrolled off the top of the 3-line window).
@@ -470,11 +484,41 @@ nonisolated struct StreamingWordRevealTracker: Sendable {
     ///   settled and animates only genuinely newly revealed trailing words.
     static func alignOverlap(previous: [String], current: [String]) -> (shift: Int, matchedCount: Int) {
         guard !previous.isEmpty, !current.isEmpty else { return (0, 0) }
+        let prevNorm = previous.map(LiveTranscriptStabilizer.normalizeWord)
+        let currNorm = current.map(LiveTranscriptStabilizer.normalizeWord)
+        return alignOverlapPrepared(
+            previous: previous, prevNorm: prevNorm,
+            current: current, currNorm: currNorm
+        )
+    }
+
+    private static func alignOverlap(previousSlices: [WordSlice], currentSlices: [WordSlice]) -> (shift: Int, matchedCount: Int) {
+        guard !previousSlices.isEmpty, !currentSlices.isEmpty else { return (0, 0) }
+        return alignOverlapPrepared(
+            previous: previousSlices.map(\.text), prevNorm: previousSlices.map(\.normalized),
+            current: currentSlices.map(\.text), currNorm: currentSlices.map(\.normalized)
+        )
+    }
+
+    private static func alignOverlapPrepared(
+        previous: [String],
+        prevNorm: [String],
+        current: [String],
+        currNorm: [String]
+    ) -> (shift: Int, matchedCount: Int) {
+        guard !previous.isEmpty, !current.isEmpty else { return (0, 0) }
+
+        @inline(__always)
+        func matches(_ p: Int, _ c: Int) -> Bool {
+            if previous[p] == current[c] { return true }
+            let np = prevNorm[p]
+            return !np.isEmpty && np == currNorm[c]
+        }
 
         let directLimit = min(previous.count, current.count)
-        let firstMatches = LiveTranscriptStabilizer.wordsMatch(previous[0], current[0])
+        let firstMatches = matches(0, 0)
         var directMatches = 0
-        for i in 0..<directLimit where LiveTranscriptStabilizer.wordsMatch(previous[i], current[i]) {
+        for i in 0..<directLimit where matches(i, i) {
             directMatches += 1
         }
 
@@ -487,21 +531,20 @@ nonisolated struct StreamingWordRevealTracker: Sendable {
         var bestScore = directMatches
 
         if previous.count >= 2, current.count >= 2 {
-            for shift in 1..<(previous.count - 1) {
-                guard LiveTranscriptStabilizer.wordsMatch(previous[shift], current[0]) else { continue }
+            // Cap scroll shift search so dense CJK/Thai windows (~360 chars)
+            // never scan quadratically on every partial update.
+            let maxShift = min(previous.count - 1, 80)
+            for shift in 1..<maxShift {
+                guard matches(shift, 0) else { continue }
                 let limit = min(previous.count - shift, current.count)
                 var leadingConsecutive = 0
-                while leadingConsecutive < limit
-                    && LiveTranscriptStabilizer.wordsMatch(previous[shift + leadingConsecutive], current[leadingConsecutive])
-                {
+                while leadingConsecutive < limit && matches(shift + leadingConsecutive, leadingConsecutive) {
                     leadingConsecutive += 1
                 }
                 guard leadingConsecutive >= 2 else { continue }
                 var totalMatches = leadingConsecutive
                 if leadingConsecutive < limit {
-                    for i in leadingConsecutive..<limit
-                        where LiveTranscriptStabilizer.wordsMatch(previous[shift + i], current[i])
-                    {
+                    for i in leadingConsecutive..<limit where matches(shift + i, i) {
                         totalMatches += 1
                     }
                 }
@@ -529,7 +572,12 @@ nonisolated struct StreamingWordRevealTracker: Sendable {
                 let next = text.index(after: idx)
                 let nsRange = NSRange(idx..<next, in: text)
                 if nsRange.location + nsRange.length <= ns.length {
-                    slices.append(WordSlice(text: String(text[idx]), utf16Range: nsRange))
+                    let word = String(text[idx])
+                    slices.append(WordSlice(
+                        text: word,
+                        normalized: LiveTranscriptStabilizer.normalizeWord(word),
+                        utf16Range: nsRange
+                    ))
                 }
                 idx = next
                 continue
@@ -541,7 +589,11 @@ nonisolated struct StreamingWordRevealTracker: Sendable {
             let word = String(text[start..<idx])
             let nsRange = NSRange(start..<idx, in: text)
             if nsRange.location + nsRange.length <= ns.length {
-                slices.append(WordSlice(text: word, utf16Range: nsRange))
+                slices.append(WordSlice(
+                    text: word,
+                    normalized: LiveTranscriptStabilizer.normalizeWord(word),
+                    utf16Range: nsRange
+                ))
             }
         }
         return slices
@@ -606,21 +658,24 @@ private final class CaptionPassView: NSView {
 
         if textChanged {
             storedText = text
-            let attr = NSMutableAttributedString(string: text, attributes: [
+            let attr = NSAttributedString(string: text, attributes: [
                 .font: StreamingCaptionLayout.font,
                 .paragraphStyle: StreamingCaptionLayout.paragraphStyle(for: text),
                 .foregroundColor: NSColor.white,
             ])
             let fullLen = attr.length
-            for style in burstStyles {
-                for range in style.ranges where range.location >= 0 && NSMaxRange(range) <= fullLen {
-                    attr.addAttribute(.foregroundColor, value: style.color, range: range)
-                }
-            }
-            hadBurstColors = !burstStyles.isEmpty
             lastContainerWidth = safeWidth
             textContainer.size = NSSize(width: safeWidth, height: CGFloat.greatestFiniteMagnitude)
             textStorage.setAttributedString(attr)
+            if fullLen > 0 {
+                layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: fullLen))
+                for style in burstStyles {
+                    for range in style.ranges where range.location >= 0 && NSMaxRange(range) <= fullLen {
+                        layoutManager.addTemporaryAttribute(.foregroundColor, value: style.color, forCharacterRange: range)
+                    }
+                }
+            }
+            hadBurstColors = !burstStyles.isEmpty
             layoutManager.textContainerChangedGeometry(textContainer)
             needsDisplay = true
             return
@@ -633,19 +688,20 @@ private final class CaptionPassView: NSView {
             needsDisplay = true
         }
 
-        // Fast color-only update during reveal bursts: avoids glyph re-layout.
+        // Fast color-only update using temporary attributes: skips
+        // NSTextStorage.processEditing() completely while keeping single-pass rendering.
         if !burstStyles.isEmpty || hadBurstColors {
             let fullLen = textStorage.length
-            textStorage.beginEditing()
-            if hadBurstColors && fullLen > 0 {
-                textStorage.addAttribute(.foregroundColor, value: NSColor.white, range: NSRange(location: 0, length: fullLen))
-            }
-            for style in burstStyles {
-                for range in style.ranges where range.location >= 0 && NSMaxRange(range) <= fullLen {
-                    textStorage.addAttribute(.foregroundColor, value: style.color, range: range)
+            if fullLen > 0 {
+                if hadBurstColors {
+                    layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: fullLen))
+                }
+                for style in burstStyles {
+                    for range in style.ranges where range.location >= 0 && NSMaxRange(range) <= fullLen {
+                        layoutManager.addTemporaryAttribute(.foregroundColor, value: style.color, forCharacterRange: range)
+                    }
                 }
             }
-            textStorage.endEditing()
             hadBurstColors = !burstStyles.isEmpty
             needsDisplay = true
         }
@@ -703,8 +759,18 @@ private final class CaptionPassView: NSView {
         )
         let lineRect = layoutManager.lineFragmentRect(forGlyphAt: targetGlyph, effectiveRange: nil)
 
+        var bidiLevel: UInt8 = 0
+        let filled = layoutManager.getGlyphs(
+            in: NSRange(location: targetGlyph, length: 1),
+            glyphs: nil,
+            properties: nil,
+            characterIndexes: nil,
+            bidiLevels: &bidiLevel
+        )
+        let glyphIsRTL = filled > 0 ? (bidiLevel % 2 == 1) : isRTL
+
         let rawX: CGFloat
-        if isRTL {
+        if glyphIsRTL {
             rawX = glyphRect.minX - StreamingCaptionLayout.caretLeadingGap - halfW
         } else {
             rawX = glyphRect.maxX + StreamingCaptionLayout.caretLeadingGap + halfW
@@ -765,6 +831,9 @@ final class StreamingCaptionView: NSView {
     private var currentCaretPosition: CGPoint = .zero
     private var targetCaretPosition: CGPoint = .zero
     private var lastPaintedHadBursts = false
+    /// Prevents `layout()` from triggering a wasted stale-text TextKit pass
+    /// when `PillContentView` resizes the caption frame right before `update(...)`.
+    var suppressLayoutPaint = false
 
     private nonisolated static let caretBlinkKey = "oto.stream.caret.blink"
 
@@ -822,6 +891,7 @@ final class StreamingCaptionView: NSView {
         didTruncateTop: Bool,
         reduceMotion: Bool
     ) {
+        suppressLayoutPaint = false
         let (combined, _) = StreamingCaptionLayout.joinForDisplay(
             committed: committed,
             volatile: volatile
@@ -857,6 +927,7 @@ final class StreamingCaptionView: NSView {
     }
 
     func stopAnimations() {
+        suppressLayoutPaint = false
         stopRevealLink()
         caretLayer.removeAnimation(forKey: Self.caretBlinkKey)
         isCaretBlinking = false
@@ -870,7 +941,7 @@ final class StreamingCaptionView: NSView {
         super.layout()
         let textRect = bounds
         if captionView.frame != textRect { captionView.frame = textRect }
-        if abs(bounds.width - lastLayoutWidth) > 0.5 {
+        if !suppressLayoutPaint, abs(bounds.width - lastLayoutWidth) > 0.5 {
             lastLayoutWidth = bounds.width
             paintCaption(at: CACurrentMediaTime())
             updateCaretTarget(reduceMotion: lastReduceMotion)
@@ -886,7 +957,8 @@ final class StreamingCaptionView: NSView {
     private func syncRevealLinkIfNeeded() {
         let caretMoving = hasCaretPosition
             && !caretLayer.isHidden
-            && abs(targetCaretPosition.x - currentCaretPosition.x) > 0.25
+            && (abs(targetCaretPosition.x - currentCaretPosition.x) > 0.25
+                || abs(targetCaretPosition.y - currentCaretPosition.y) > 0.25)
         let needsFrames = !tracker.bursts.isEmpty || caretMoving
         guard needsFrames, window != nil else {
             if !needsFrames { stopRevealLink() }
@@ -921,12 +993,14 @@ final class StreamingCaptionView: NSView {
         var caretStillMoving = false
         if hasCaretPosition && !caretLayer.isHidden {
             let dx = targetCaretPosition.x - currentCaretPosition.x
-            if abs(dx) > 0.25 {
+            let dy = targetCaretPosition.y - currentCaretPosition.y
+            if abs(dx) > 0.25 || abs(dy) > 0.25 {
                 let factor = CGFloat(1.0 - exp(-dt * 28.0))
                 currentCaretPosition.x += dx * factor
-                currentCaretPosition.y = targetCaretPosition.y
+                currentCaretPosition.y += dy * factor
                 applyCaretPosition(currentCaretPosition)
                 caretStillMoving = abs(targetCaretPosition.x - currentCaretPosition.x) > 0.25
+                    || abs(targetCaretPosition.y - currentCaretPosition.y) > 0.25
             } else if currentCaretPosition != targetCaretPosition {
                 currentCaretPosition = targetCaretPosition
                 applyCaretPosition(currentCaretPosition)
@@ -992,19 +1066,19 @@ final class StreamingCaptionView: NSView {
 
     private func updateTopFadeMask() {
         if lastTruncatedTop, bounds.height > 44 {
-            let targetFrame = bounds.insetBy(dx: -8, dy: -4)
-            let needsMask = layer?.mask !== topFadeMask
+            let targetFrame = captionView.bounds.insetBy(dx: -8, dy: -4)
+            let needsMask = captionView.layer?.mask !== topFadeMask
             let needsFrame = topFadeMask.frame != targetFrame
             guard needsMask || needsFrame else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             if needsFrame { topFadeMask.frame = targetFrame }
-            if needsMask { layer?.mask = topFadeMask }
+            if needsMask { captionView.layer?.mask = topFadeMask }
             CATransaction.commit()
-        } else if layer?.mask != nil {
+        } else if captionView.layer?.mask != nil {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            layer?.mask = nil
+            captionView.layer?.mask = nil
             CATransaction.commit()
         }
     }

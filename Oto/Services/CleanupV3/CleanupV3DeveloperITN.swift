@@ -35,10 +35,20 @@ nonisolated enum CleanupV3DeveloperITN {
         guard text.range(of: "dot", options: [.caseInsensitive, .literal]) != nil else {
             return text
         }
-        return text
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map { normalizeDeveloperLine(String($0)) }
-            .joined(separator: "\n")
+        if !text.contains("\n") {
+            return normalizeDeveloperLine(text)
+        }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var changed = false
+        var out: [String] = []
+        out.reserveCapacity(lines.count)
+        for lineSub in lines {
+            let line = String(lineSub)
+            let normalized = normalizeDeveloperLine(line)
+            if normalized != line { changed = true }
+            out.append(normalized)
+        }
+        return changed ? out.joined(separator: "\n") : text
     }
 
     private struct SpacePiece {
@@ -50,28 +60,46 @@ nonisolated enum CleanupV3DeveloperITN {
         let pieces = splitPreservingSpaces(line)
         guard pieces.count >= 3 else { return line }
         var out = ""
-        out.reserveCapacity(line.count)
+        var changed = false
         var index = 0
         while index < pieces.count {
             let piece = pieces[index]
             let tail = pieces[index...]
             if let (joined, consumed) = trySpokenVersion(tail) {
+                if !changed {
+                    out.reserveCapacity(line.count)
+                    for prev in 0..<index {
+                        out.append(pieces[prev].gap)
+                        out.append(pieces[prev].token)
+                    }
+                    changed = true
+                }
                 out.append(piece.gap)
                 out.append(joined)
                 index += consumed
                 continue
             }
             if let (joined, consumed) = trySpokenExtension(tail) {
+                if !changed {
+                    out.reserveCapacity(line.count)
+                    for prev in 0..<index {
+                        out.append(pieces[prev].gap)
+                        out.append(pieces[prev].token)
+                    }
+                    changed = true
+                }
                 out.append(piece.gap)
                 out.append(joined)
                 index += consumed
                 continue
             }
-            out.append(piece.gap)
-            out.append(piece.token)
+            if changed {
+                out.append(piece.gap)
+                out.append(piece.token)
+            }
             index += 1
         }
-        return out
+        return changed ? out : line
     }
 
     private static func splitPreservingSpaces(_ line: String) -> [SpacePiece] {

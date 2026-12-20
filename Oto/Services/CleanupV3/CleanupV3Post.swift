@@ -117,9 +117,10 @@ nonisolated enum CleanupV3Post {
     private static func vocabularyLetters(_ text: String) -> String {
         var out = String.UnicodeScalarView()
         for ch in text.unicodeScalars {
-            if (ch.value >= 0x41 && ch.value <= 0x5A) || (ch.value >= 0x61 && ch.value <= 0x7A) {
-                out.append(contentsOf: String(ch).lowercased().unicodeScalars)
-            } else if (ch.value >= 0x30 && ch.value <= 0x39) || ch.value > 0x7F {
+            let v = ch.value
+            if v >= 0x41 && v <= 0x5A {
+                out.append(Unicode.Scalar(UInt8(v) | 0x20))
+            } else if (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) || v > 0x7F {
                 out.append(ch)
             }
         }
@@ -230,18 +231,35 @@ nonisolated enum CleanupV3Post {
     }
 
     struct CompoundVocabulary: Sendable {
+        private static let trimChars: Set<Character> = [",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "\u{201d}"]
+        private static let cacheLimit = 8
+
         private let byAlnum: [String: String]
 
-        /// Single-entry cache keyed by the exact terms array (rebuilt per
-        /// clean otherwise — see CleanupV3ProtectedTerms.cached).
-        private static let cache = Mutex<(terms: [String], value: CompoundVocabulary)?>(nil)
+        /// Small 8-entry LRU cache keyed by the exact terms array.
+        private static let cache = Mutex<[(terms: [String], value: CompoundVocabulary)]>([])
 
         static func cached(terms: [String]) -> CompoundVocabulary {
-            if let hit = cache.withLock({ $0 }), hit.terms == terms {
-                return hit.value
+            if let hit = cache.withLock({ entries -> CompoundVocabulary? in
+                guard let idx = entries.firstIndex(where: { $0.terms == terms }) else { return nil }
+                let entry = entries[idx]
+                if idx != 0 {
+                    entries.remove(at: idx)
+                    entries.insert(entry, at: 0)
+                }
+                return entry.value
+            }) {
+                return hit
             }
             let built = CompoundVocabulary(terms: terms)
-            cache.withLock { $0 = (terms, built) }
+            cache.withLock { entries in
+                if let idx = entries.firstIndex(where: { $0.terms == terms }) {
+                    entries.remove(at: idx)
+                } else if entries.count >= cacheLimit {
+                    entries.removeLast()
+                }
+                entries.insert((terms, built), at: 0)
+            }
             return built
         }
 
@@ -278,64 +296,84 @@ nonisolated enum CleanupV3Post {
 
         func join(_ rendered: String) -> String {
             guard !byAlnum.isEmpty, !rendered.isEmpty else { return rendered }
-            return rendered
-                .split(separator: "\n", omittingEmptySubsequences: false)
-                .map { joinSubline(String($0)) }
-                .joined(separator: "\n")
+            if !rendered.contains("\n") {
+                return joinSubline(rendered[...])
+            }
+            var changed = false
+            let lines = rendered.split(separator: "\n", omittingEmptySubsequences: false)
+            var out: [String] = []
+            out.reserveCapacity(lines.count)
+            for line in lines {
+                let joined = joinSubline(line)
+                if joined != line { changed = true }
+                out.append(joined)
+            }
+            return changed ? out.joined(separator: "\n") : rendered
         }
 
-        private func joinSubline(_ line: String) -> String {
+        private func joinSubline(_ line: Substring) -> String {
             let leadingSpaces = line.prefix(while: { $0 == " " })
-            let trimmed = String(line.dropFirst(leadingSpaces.count))
-            guard !trimmed.isEmpty else { return line }
-            let tokens = trimmed.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+            let trimmed = line.dropFirst(leadingSpaces.count)
+            guard !trimmed.isEmpty else { return String(line) }
+            let tokens = trimmed.split(separator: " ", omittingEmptySubsequences: false)
             var out: [String] = []
-            out.reserveCapacity(tokens.count)
+            var changed = false
             var index = 0
             while index < tokens.count {
                 var matched: (String, Int)?
                 for span in [3, 2] where index + span <= tokens.count {
-                    if let joined = trySpan(Array(tokens[index..<(index + span)])) {
+                    if let joined = trySpan(tokens[index..<(index + span)]) {
                         matched = (joined, span)
                         break
                     }
                 }
                 if let (joined, span) = matched {
+                    if !changed {
+                        out.reserveCapacity(tokens.count)
+                        for prev in 0..<index {
+                            out.append(String(tokens[prev]))
+                        }
+                        changed = true
+                    }
                     out.append(joined)
                     index += span
                 } else {
-                    out.append(tokens[index])
+                    if changed {
+                        out.append(String(tokens[index]))
+                    }
                     index += 1
                 }
             }
+            guard changed else { return String(line) }
             return String(leadingSpaces) + out.joined(separator: " ")
         }
 
-        private func trySpan(_ span: [String]) -> String? {
+        private func trySpan(_ span: ArraySlice<Substring>) -> String? {
             guard let first = span.first, let last = span.last, span.count >= 2 else { return nil }
-            let lead = String(first.prefix(while: { CleanupV3Post.openQuotesBrackets.contains($0) }))
-            let firstCore = String(first.dropFirst(lead.count))
+            let lead = first.prefix(while: { CleanupV3Post.openQuotesBrackets.contains($0) })
+            let firstCore = first.dropFirst(lead.count)
             guard CleanupV3Post.isPlainAlnum(firstCore) else { return nil }
             var key = CleanupV3Post.alnumLower(firstCore)
             if span.count > 2 {
-                for middle in span[1..<(span.count - 1)] {
+                let midStart = span.index(after: span.startIndex)
+                let midEnd = span.index(before: span.endIndex)
+                for middle in span[midStart..<midEnd] {
                     guard CleanupV3Post.isPlainAlnum(middle) else { return nil }
                     key.append(CleanupV3Post.alnumLower(middle))
                 }
             }
-            let trimChars: Set<Character> = [",", ".", "?", "!", ";", ":", ")", "]", "}", "\"", "\u{201d}"]
             var trimmedLast = last
-            while let ch = trimmedLast.last, trimChars.contains(ch) {
-                trimmedLast.removeLast()
+            while let ch = trimmedLast.last, Self.trimChars.contains(ch) {
+                trimmedLast = trimmedLast.dropLast()
             }
-            let trail = String(last.dropFirst(trimmedLast.count))
-            let lastCore: String
+            let trail = last.dropFirst(trimmedLast.count)
+            let lastCore: Substring
             let possessive: String
             if trimmedLast.hasSuffix("'s") {
-                lastCore = String(trimmedLast.dropLast(2))
+                lastCore = trimmedLast.dropLast(2)
                 possessive = "'s"
             } else if trimmedLast.hasSuffix("\u{2019}s") {
-                lastCore = String(trimmedLast.dropLast(2))
+                lastCore = trimmedLast.dropLast(2)
                 possessive = "\u{2019}s"
             } else {
                 lastCore = trimmedLast
@@ -344,16 +382,29 @@ nonisolated enum CleanupV3Post {
             guard CleanupV3Post.isPlainAlnum(lastCore) else { return nil }
             key.append(CleanupV3Post.alnumLower(lastCore))
             if key.unicodeScalars.count < 5 {
-                var cores = [firstCore]
-                if span.count > 2 {
-                    cores.append(contentsOf: span[1..<(span.count - 1)])
+                var hasProseWord = false
+                var allSingleChars = true
+                var coreCount = 0
+                for idx in span.indices {
+                    let core: Substring
+                    if idx == span.startIndex {
+                        core = firstCore
+                    } else if idx == span.index(before: span.endIndex) {
+                        core = lastCore
+                    } else {
+                        core = span[idx]
+                    }
+                    coreCount += 1
+                    let scalarCount = core.unicodeScalars.count
+                    if scalarCount >= 2 && CleanupV3Post.isShortEnglishStopword(String(core)) {
+                        hasProseWord = true
+                        break
+                    }
+                    if scalarCount != 1 {
+                        allSingleChars = false
+                    }
                 }
-                cores.append(lastCore)
-                let hasProseWord = cores.contains { core in
-                    core.unicodeScalars.count >= 2 && CleanupV3Post.isShortEnglishStopword(core)
-                }
-                let allSingleChars = cores.allSatisfy { $0.unicodeScalars.count == 1 }
-                if hasProseWord || (allSingleChars && cores.count < 3) {
+                if hasProseWord || (allSingleChars && coreCount < 3) {
                     return nil
                 }
             }
@@ -362,13 +413,13 @@ nonisolated enum CleanupV3Post {
         }
     }
 
-    private static func isPlainAlnum(_ token: String) -> Bool {
+    private static func isPlainAlnum(_ token: Substring) -> Bool {
         !token.isEmpty && token.unicodeScalars.allSatisfy {
             $0.properties.isAlphabetic || CleanupV3ProtectedTermsIsNumeric($0)
         }
     }
 
-    private static func alnumLower(_ text: String) -> String {
+    private static func alnumLower<S: StringProtocol>(_ text: S) -> String {
         var view = String.UnicodeScalarView()
         for ch in text.unicodeScalars where ch.properties.isAlphabetic || CleanupV3ProtectedTermsIsNumeric(ch) {
             view.append(ch)
@@ -483,6 +534,7 @@ nonisolated enum CleanupV3Post {
 
         var out = ""
         var cursor = text.startIndex
+        var changed = false
         for match in matches {
             guard let fullRange = Range(match.range, in: text),
                   let firstRange = Range(match.range(at: 1), in: text),
@@ -490,7 +542,6 @@ nonisolated enum CleanupV3Post {
                   let domainRange = Range(match.range(at: 3), in: text) else {
                 continue
             }
-            out.append(contentsOf: text[cursor..<fullRange.lowerBound])
             let rawFirst = String(text[firstRange])
             let rawLast = String(text[lastRange])
             let domain = String(text[domainRange])
@@ -498,28 +549,28 @@ nonisolated enum CleanupV3Post {
             let lastLower = rawLast.lowercased()
 
             if spokenNames.contains(where: { $0.first == firstLower && $0.last == lastLower }) {
-                out.append(contentsOf: text[fullRange])
-            } else {
-                var candidate: String?
-                var ambiguous = false
-                for entry in spokenNames where entry.first == firstLower {
-                    if editDistance(lastLower, entry.last) == 1 {
-                        if let existing = candidate, existing != entry.last {
-                            ambiguous = true
-                            break
-                        }
-                        candidate = entry.last
+                continue
+            }
+            var candidate: String?
+            var ambiguous = false
+            for entry in spokenNames where entry.first == firstLower {
+                if editDistance(lastLower, entry.last) == 1 {
+                    if let existing = candidate, existing != entry.last {
+                        ambiguous = true
+                        break
                     }
-                }
-                if let targetLast = candidate, !ambiguous {
-                    let alignedLast = matchCase(rawLast, lowerValue: targetLast)
-                    out.append("\(rawFirst).\(alignedLast)@\(domain)")
-                } else {
-                    out.append(contentsOf: text[fullRange])
+                    candidate = entry.last
                 }
             }
-            cursor = fullRange.upperBound
+            if let targetLast = candidate, !ambiguous {
+                let alignedLast = matchCase(rawLast, lowerValue: targetLast)
+                out.append(contentsOf: text[cursor..<fullRange.lowerBound])
+                out.append("\(rawFirst).\(alignedLast)@\(domain)")
+                cursor = fullRange.upperBound
+                changed = true
+            }
         }
+        guard changed else { return text }
         out.append(contentsOf: text[cursor...])
         return out
     }

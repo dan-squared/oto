@@ -69,11 +69,12 @@ nonisolated final class CoreAudioBluetoothStereoHAL: BluetoothStereoHAL, @unchec
     private static let stereoHFPSupportedSelector: AudioObjectPropertySelector = fourCC("shsp")
     private static let bluetoothFormatSelector: AudioObjectPropertySelector = fourCC("btfo")
 
-    private var warmHold: (deviceID: AudioObjectID, procID: AudioDeviceIOProcID)?
+    private let warmHold = Mutex<(deviceID: AudioObjectID, procID: AudioDeviceIOProcID)?>(nil)
 
     deinit {
-        if let held = warmHold {
-            releaseWarmInput(inputID: held.deviceID)
+        if let held = warmHold.withLock({ let h = $0; $0 = nil; return h }) {
+            AudioDeviceStop(held.deviceID, held.procID)
+            AudioDeviceDestroyIOProcID(held.deviceID, held.procID)
         }
     }
 
@@ -104,17 +105,18 @@ nonisolated final class CoreAudioBluetoothStereoHAL: BluetoothStereoHAL, @unchec
             return false
         }
         let dict: NSDictionary = ["kBluetoothAudioDevicePropertyFormat": NSNumber(value: enabled ? 1 : 0)]
-        var cfDict: Unmanaged<CFDictionary>? = Unmanaged.passUnretained(dict as CFDictionary)
+        let cfDict = dict as CFDictionary
+        var unmanagedDict: Unmanaged<CFDictionary>? = Unmanaged.passUnretained(cfDict)
         var address = AudioObjectPropertyAddress(
             mSelector: Self.bluetoothFormatSelector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        // Keep the bridged dictionary alive for the whole HAL call: it is
+        // Keep the bridged CFDictionary alive for the whole HAL call: it is
         // passed unretained, and the size must be the pointer's, not the
         // (opaque) CFDictionary struct's.
-        let status = withExtendedLifetime(dict) {
-            withUnsafePointer(to: &cfDict) { ptr in
+        let status = withExtendedLifetime(cfDict) {
+            withUnsafePointer(to: &unmanagedDict) { ptr in
                 AudioObjectSetPropertyData(
                     outputID,
                     &address,
@@ -129,11 +131,21 @@ nonisolated final class CoreAudioBluetoothStereoHAL: BluetoothStereoHAL, @unchec
     }
 
     func holdWarmInput(inputID: AudioObjectID) -> Bool {
-        if let held = warmHold, held.deviceID == inputID {
+        enum Action { case alreadyHeld, proceed((deviceID: AudioObjectID, procID: AudioDeviceIOProcID)?) }
+        let action: Action = warmHold.withLock { current in
+            if let held = current, held.deviceID == inputID {
+                return .alreadyHeld
+            }
+            let old = current
+            current = nil
+            return .proceed(old)
+        }
+        guard case .proceed(let previous) = action else {
             return true
         }
-        if let held = warmHold {
-            releaseWarmInput(inputID: held.deviceID)
+        if let previous {
+            AudioDeviceStop(previous.deviceID, previous.procID)
+            AudioDeviceDestroyIOProcID(previous.deviceID, previous.procID)
         }
         var procID: AudioDeviceIOProcID?
         let createStatus = AudioDeviceCreateIOProcID(
@@ -150,15 +162,33 @@ nonisolated final class CoreAudioBluetoothStereoHAL: BluetoothStereoHAL, @unchec
             AudioDeviceDestroyIOProcID(inputID, procID)
             return false
         }
-        warmHold = (inputID, procID)
+        let duplicate = warmHold.withLock { current -> (deviceID: AudioObjectID, procID: AudioDeviceIOProcID)? in
+            if let existing = current {
+                if existing.deviceID == inputID {
+                    return (inputID, procID)
+                }
+                current = (inputID, procID)
+                return existing
+            }
+            current = (inputID, procID)
+            return nil
+        }
+        if let duplicate {
+            AudioDeviceStop(duplicate.deviceID, duplicate.procID)
+            AudioDeviceDestroyIOProcID(duplicate.deviceID, duplicate.procID)
+        }
         return true
     }
 
     func releaseWarmInput(inputID: AudioObjectID) {
-        guard let held = warmHold, held.deviceID == inputID else { return }
+        let held = warmHold.withLock { current -> (deviceID: AudioObjectID, procID: AudioDeviceIOProcID)? in
+            guard let existing = current, existing.deviceID == inputID else { return nil }
+            current = nil
+            return existing
+        }
+        guard let held else { return }
         AudioDeviceStop(held.deviceID, held.procID)
         AudioDeviceDestroyIOProcID(held.deviceID, held.procID)
-        warmHold = nil
     }
 
     // MARK: - CoreAudio helpers
